@@ -159,6 +159,8 @@ struct FontPickerDialog::Impl {
 
     fluent::CaptionBar caption;
     fluent::ControlMotion motion{kMotionTimer};
+    D2D1_RECT_F titleRect{};
+    D2D1_RECT_F subtitleRect{};
     D2D1_RECT_F filterRect{};
     D2D1_RECT_F weightLabelRect{};
     D2D1_RECT_F weightSliderRect{};
@@ -1507,7 +1509,13 @@ struct FontPickerDialog::Impl {
         const float pad = fluent::metrics::pagePadding;
         const float gap = fluent::metrics::controlGap;
 
-        const float filterY = caption.contentTop(pad);
+        const float contentTop = caption.contentTop(pad);
+        const float titleH = fluent::metrics::titleHeight;
+        const float subtitleH = fluent::metrics::subtitleHeight;
+        titleRect = D2D1::RectF(pad, contentTop, std::max(pad, w - pad), contentTop + titleH);
+        subtitleRect = D2D1::RectF(pad, contentTop + titleH, std::max(pad, w - pad),
+                                   contentTop + titleH + subtitleH);
+        const float filterY = contentTop + titleH + subtitleH + gap;
         filterRect = D2D1::RectF(pad, filterY, std::max(pad, w - pad),
                                  filterY + fluent::metrics::controlHeight);
 
