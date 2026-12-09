@@ -10,12 +10,15 @@ namespace {
 struct WeightedToken {
     std::wstring text;
     double weight = 1.0;
+    double units = 0.0; // 计入行时长上限的发音单位
+    bool vocal = false;
 };
 
 constexpr double kWhitespaceWeight = 0.08;
 constexpr double kOtherPunctuationWeight = 0.08;
 constexpr double kPausePunctuationWeight = 0.40;
 constexpr double kPauseVocalUnits = 0.30;
+constexpr double kSilentSyllableWeight = 0.25;
 
 constexpr double kMaxMsPerUnit = 650.0;
 constexpr double kMaxLineBaseMs = 1200.0;
@@ -53,6 +56,11 @@ bool isWordCoreChar(wchar_t c) {
 
 bool isWordJoiner(wchar_t c) {
     return c == L'\'' || c == 0x2019 || c == L'-';
+}
+
+bool isKana(wchar_t c) {
+    return (c >= 0x3041 && c <= 0x30FF) || (c >= 0x31F0 && c <= 0x31FF) ||
+           (c >= 0xFF66 && c <= 0xFF9F);
 }
 
 bool isPausePunctuation(wchar_t c) {
@@ -124,7 +132,7 @@ std::vector<WeightedToken> tokenizeLine(const std::wstring& text, double& vocalU
             const double wordUnits = std::max(1.0, static_cast<double>(coreCount) * 0.35);
             const double weight = std::clamp(wordUnits, 1.0, 3.2);
             vocalUnitsOut += wordUnits;
-            tokens.push_back({text.substr(i, end - i), weight});
+            tokens.push_back({text.substr(i, end - i), weight, wordUnits, true});
             i = end;
             continue;
         }
@@ -132,17 +140,35 @@ std::vector<WeightedToken> tokenizeLine(const std::wstring& text, double& vocalU
         const size_t end = nextClusterEnd(text, i);
         if (isPausePunctuation(ch)) {
             vocalUnitsOut += kPauseVocalUnits;
-            tokens.push_back({text.substr(i, end - i), kPausePunctuationWeight});
+            tokens.push_back({text.substr(i, end - i), kPausePunctuationWeight, kPauseVocalUnits});
         } else if (isGeneralPunctuation(ch)) {
             tokens.push_back({text.substr(i, end - i), kOtherPunctuationWeight});
         } else {
             vocalUnitsOut += 1.0;
-            tokens.push_back({text.substr(i, end - i), 1.0});
+            tokens.push_back({text.substr(i, end - i), 1.0, 1.0, true});
         }
         i = end;
     }
 
     return tokens;
+}
+
+// 数量与发音词元不一致时视为过期结果，保留本地权重。
+void applySyllableCounts(std::vector<WeightedToken>& tokens, const std::vector<uint8_t>& counts,
+                         double& vocalUnitsOut) {
+    const auto vocalCount = static_cast<size_t>(std::count_if(
+        tokens.begin(), tokens.end(), [](const WeightedToken& token) { return token.vocal; }));
+    if (counts.empty() || counts.size() != vocalCount)
+        return;
+    vocalUnitsOut = 0.0;
+    size_t next = 0;
+    for (auto& token : tokens) {
+        if (token.vocal) {
+            token.units = counts[next++];
+            token.weight = std::max(token.units, kSilentSyllableWeight);
+        }
+        vocalUnitsOut += token.units;
+    }
 }
 
 int64_t resolveEffectiveLineDurationMs(const std::vector<LyricLine>& lines, size_t lineIndex,
@@ -189,6 +215,7 @@ std::vector<LyricChar> synthesizeSimulatedKaraokeChars(const std::vector<LyricLi
     std::vector<WeightedToken> tokens = tokenizeLine(line.text, vocalUnits);
     if (tokens.empty())
         return {};
+    applySyllableCounts(tokens, line.syllableCounts, vocalUnits);
 
     double totalWeight = 0.0;
     for (const auto& token : tokens)
@@ -224,6 +251,24 @@ std::vector<LyricLine> buildSimulatedKaraokeLines(const std::vector<LyricLine>& 
     for (size_t i = 0; i < result.size(); ++i) {
         if (result[i].chars.empty())
             result[i].chars = synthesizeSimulatedKaraokeChars(lines, i, trackDurationMs);
+    }
+    return result;
+}
+
+bool needsSyllableEstimate(const std::wstring& text) {
+    return std::any_of(text.begin(), text.end(), [](wchar_t c) {
+        return isKana(c) || (c >= L'A' && c <= L'Z') || (c >= L'a' && c <= L'z') ||
+               (c >= 0x00C0 && c <= 0x024F) || (c >= 0x0370 && c <= 0x03FF) ||
+               (c >= 0x0400 && c <= 0x04FF);
+    });
+}
+
+std::vector<std::wstring> vocalTokens(const std::wstring& text) {
+    double vocalUnits = 0.0;
+    std::vector<std::wstring> result;
+    for (auto& token : tokenizeLine(text, vocalUnits)) {
+        if (token.vocal)
+            result.push_back(std::move(token.text));
     }
     return result;
 }

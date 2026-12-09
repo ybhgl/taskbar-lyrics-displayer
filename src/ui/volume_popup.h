@@ -28,6 +28,8 @@ public:
     void showNear(const RECT& anchorRect, bool verticalTaskbar, bool popupOnRight);
     void hide();
     bool isVisible() const;
+    // 浮窗可见且光标位于浮窗上，或浮窗正持有鼠标捕获（拖动滑块中）。
+    bool holdsPointer(POINT screenPoint) const;
 
     // 锚点（音量按钮）悬停状态，配合浮窗自身悬停决定延迟隐藏
     void onAnchorEnter();

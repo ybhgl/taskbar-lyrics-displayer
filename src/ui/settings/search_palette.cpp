@@ -35,6 +35,12 @@ void SettingsSearchPalette::refreshSearch() {
                                std::move(text)});
         }
     }
+    for (const auto& row : owner_.sections.scopeRows) {
+        if (!owner_.sections.scopeRowOnPage(kTaskbarModePage, row.id))
+            continue;
+        const std::wstring path = owner_.pageTitles[kTaskbarModePage] + L" › 显示器";
+        entries.push_back({kTaskbarModePage, row.id, path, path + L" " + row.text + L" " + row.hint});
+    }
     searchModel_.refresh(settingsSearch.text(), entries);
     selectedSearchResult = searchModel_.results().empty() ? -1 : 0;
     searchPaletteScroll = 0.0f;

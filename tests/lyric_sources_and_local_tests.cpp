@@ -1,8 +1,11 @@
 #include "test_support.h"
 
+#include "lyric/ai_easter_eggs.h"
+#include "lyric/ai_syllable_timing.h"
 #include "lyric/custom_local_lyric_index.h"
 #include "lyric/local_lyric_index.h"
 #include "lyric/lyric_matching.h"
+#include "lyric/simulated_karaoke.h"
 #include "lyric/sources/kugou_lyric_source.h"
 #include "lyric/sources/netease_lyric_source.h"
 
@@ -121,6 +124,52 @@ TEST_CASE("lyric_sources.yrc_and_krc_parsing") {
     EXPECT_EQ(krcLines[0].chars.size(), 2u);
     EXPECT_EQ(krcLines[0].translation, std::wstring(L"世界"));
     EXPECT_EQ(krcLines[0].romanization, std::wstring(L"shi jie"));
+}
+
+TEST_CASE("simulated_karaoke.vocal_tokens_and_ai_syllable_weights") {
+    const auto tokens = lyric_timing::vocalTokens(L"I can't stop, ちょっと");
+    EXPECT_EQ(tokens.size(), 7u);
+    EXPECT_EQ(tokens[1], std::wstring(L"can't"));
+    EXPECT_EQ(tokens[4], std::wstring(L"ょ"));
+    EXPECT_TRUE(lyric_timing::needsSyllableEstimate(L"Hello"));
+    EXPECT_TRUE(lyric_timing::needsSyllableEstimate(L"ありがとう"));
+    EXPECT_FALSE(lyric_timing::needsSyllableEstimate(L"你好世界"));
+    EXPECT_FALSE(lyric_timing::needsSyllableEstimate(L"사랑해"));
+
+    std::vector<LyricLine> lines{{0, L"beautiful strength"}, {4000, L"next"}};
+    const auto duration = [](const LyricChar& value) { return value.endMs - value.startMs; };
+    const auto local = lyric_timing::synthesizeSimulatedKaraokeChars(lines, 0, 0);
+    EXPECT_EQ(local.size(), 3u);
+    EXPECT_TRUE(duration(local[0]) < 2 * duration(local[2]));
+
+    lines[0].syllableCounts = {3, 1};
+    const auto estimated = lyric_timing::synthesizeSimulatedKaraokeChars(lines, 0, 0);
+    EXPECT_EQ(estimated.size(), 3u);
+    EXPECT_TRUE(duration(estimated[0]) > 2 * duration(estimated[2]));
+    EXPECT_EQ(estimated[2].endMs, 3800);
+
+    lines[0].syllableCounts = {3};
+    const auto mismatched = lyric_timing::synthesizeSimulatedKaraokeChars(lines, 0, 0);
+    EXPECT_EQ(mismatched[0].endMs, local[0].endMs);
+}
+
+TEST_CASE("ai_syllable_timing.response_parsing") {
+    const std::vector<std::vector<std::wstring>> lines{
+        {L"beautiful", L"strength"}, {}, {L"ち", L"ょ"}};
+    std::vector<std::vector<uint8_t>> counts;
+    EXPECT_TRUE(ai_syllable_timing::parseResponse(
+        "```json\n{\"lines\":[{\"i\":0,\"counts\":[3,1]},{\"i\":1,\"counts\":[1]},"
+        "{\"i\":2,\"counts\":[1]}]}\n```",
+        lines, counts));
+    EXPECT_EQ(counts.size(), 3u);
+    EXPECT_EQ(counts[0].size(), 2u);
+    EXPECT_EQ(static_cast<int>(counts[0][0]), 3);
+    EXPECT_TRUE(counts[1].empty());
+    EXPECT_TRUE(counts[2].empty());
+
+    EXPECT_FALSE(ai_syllable_timing::parseResponse(
+        "{\"lines\":[{\"i\":0,\"counts\":[3,-1]}]}", lines, counts));
+    EXPECT_FALSE(ai_syllable_timing::parseResponse("无法估算", lines, counts));
 }
 
 TEST_CASE("local_lyric_index.filename_parsing_indexing_and_order_override") {
@@ -322,4 +371,46 @@ TEST_CASE("custom_local_lyric_index.single_level_matching_embedded_audio_and_ord
     EXPECT_TRUE(provider.isCustomLocalEnabledFor(SmtcPlayerType::SaltPlayer,
                                                  L"Salt Player for Windows.exe"));
     EXPECT_FALSE(provider.isCustomLocalEnabledFor(SmtcPlayerType::QQMusic, L"QQMusic.exe"));
+}
+
+TEST_CASE("ai_easter_eggs.candidates_and_response_parsing") {
+    // 排除词不生成候选，常规意象与城市地标正常生成候选
+    const auto excluded = ai_easter_eggs::keywordCandidates(L"花费太多时间看明星");
+    EXPECT_TRUE(excluded.empty());
+
+    const auto candidates = ai_easter_eggs::keywordCandidates(L"东方明珠下的花朵");
+    EXPECT_EQ(candidates.size(), 2u);
+    EXPECT_EQ(candidates[0].kind, LyricEggKind::City);
+    EXPECT_EQ(candidates[0].city, LyricEggCity::Shanghai);
+    EXPECT_EQ(candidates[1].kind, LyricEggKind::Flowers);
+
+    // 解析模型回复：支持重复片段顺次定位、以“花”结尾地标附带花朵，并丢弃非法条目
+    const std::vector<std::wstring> lines = {
+        L"风吹过风筝也起飞",
+        L"紫荆花盛开在东方明珠旁",
+    };
+    const std::string reply =
+        "{\"eggs\":["
+        "{\"i\":0,\"text\":\"风\",\"kind\":\"wind\"},"
+        "{\"i\":0,\"text\":\"风\",\"kind\":\"wind\"},"
+        "{\"i\":1,\"text\":\"东方明珠\",\"kind\":\"city\",\"city\":\"shanghai\"},"
+        "{\"i\":1,\"text\":\"紫荆花\",\"kind\":\"hongkong\"},"
+        "{\"i\":1,\"text\":\"东方明珠\",\"kind\":\"city\",\"city\":\"unknown\"},"
+        "{\"i\":9,\"text\":\"风\",\"kind\":\"wind\"},"
+        "{\"i\":0,\"text\":\"不存在\",\"kind\":\"snow\"}"
+        "]}";
+    std::vector<std::vector<LyricEggCue>> parsed;
+    EXPECT_TRUE(ai_easter_eggs::parseResponse(reply, lines, parsed));
+    EXPECT_EQ(parsed.size(), 2u);
+    EXPECT_EQ(parsed[0].size(), 2u);
+    EXPECT_EQ(parsed[0][0].offset, 0u);
+    EXPECT_EQ(parsed[0][1].offset, 3u);
+    EXPECT_EQ(parsed[1].size(), 3u);
+    EXPECT_EQ(parsed[1][0].offset, 0u);
+    EXPECT_EQ(parsed[1][0].kind, LyricEggKind::ChinaHongKongFlags);
+    EXPECT_EQ(parsed[1][1].offset, 2u);
+    EXPECT_EQ(parsed[1][1].kind, LyricEggKind::Flowers);
+    EXPECT_EQ(parsed[1][2].offset, 6u);
+    EXPECT_EQ(parsed[1][2].kind, LyricEggKind::City);
+    EXPECT_EQ(parsed[1][2].city, LyricEggCity::Shanghai);
 }

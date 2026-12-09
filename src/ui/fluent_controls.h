@@ -2,6 +2,7 @@
 
 #include "graphics/bitmap_renderer.h"
 #include "ui/font_sizes.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_theme.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/settings_icons.h"
@@ -81,6 +82,8 @@ private:
     bool hover_ = false;
     bool pressed_ = false;
     bool focused_ = false;
+    // 悬停底色淡入淡出；按钮是独立子窗口，动效时钟挂在自身窗口上。
+    ControlMotion motion_{1};
 };
 
 // 圆角输入框卡片，使用无边框真 EDIT（保留 IME/选中/剪贴板）；

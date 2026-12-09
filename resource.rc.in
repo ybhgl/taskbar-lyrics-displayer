@@ -1,3 +1,6 @@
+#pragma code_page(65001)
+#include <winver.h>
+
 // 深浅主题 ICO 图标；运行时由 src/ui/app_icon.cpp 按主题选择。
 101 ICON "@CMAKE_CURRENT_SOURCE_DIR@/asset/logo-dark.ico"
 102 ICON "@CMAKE_CURRENT_SOURCE_DIR@/asset/logo-light.ico"
@@ -5,5 +8,37 @@
 // Dock 电子宠物像素动作图集
 103 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/asset/dock_pet_sprites.png"
 
+// 系统通知注册用原始 ICO 字节（运行时按需导出至用户配置目录供 AUMID IconUri 引用）
+104 RCDATA "@CMAKE_CURRENT_SOURCE_DIR@/asset/logo-dark.ico"
+
 // 应用程序清单（comctl32 v6 主题、supportedOS）
 1 24 "@CMAKE_CURRENT_SOURCE_DIR@/app.manifest"
+
+// 可执行文件版本与显示名称元数据（通知归属、任务管理器、属性面板等读取）
+VS_VERSION_INFO VERSIONINFO
+    FILEVERSION @APP_VERSION_MAJOR@,@APP_VERSION_MINOR@,@APP_VERSION_PATCH@,0
+    PRODUCTVERSION @APP_VERSION_MAJOR@,@APP_VERSION_MINOR@,@APP_VERSION_PATCH@,0
+    FILEFLAGSMASK 0x3fL
+    FILEFLAGS 0x0L
+    FILEOS VOS_NT_WINDOWS32
+    FILETYPE VFT_APP
+    FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "000004b0"
+        BEGIN
+            VALUE "CompanyName", "H0308\0"
+            VALUE "FileDescription", "Windows 任务栏歌词\0"
+            VALUE "FileVersion", "@APP_VERSION_STRING@.0\0"
+            VALUE "InternalName", "WindowsTaskbarLyrics\0"
+            VALUE "OriginalFilename", "WindowsTaskbarLyrics.exe\0"
+            VALUE "ProductName", "Windows 任务栏歌词\0"
+            VALUE "ProductVersion", "@APP_VERSION_STRING@\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0000, 1200
+    END
+END

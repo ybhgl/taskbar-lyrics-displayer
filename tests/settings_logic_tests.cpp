@@ -1,5 +1,6 @@
 #include "test_support.h"
 
+#include "idle/holiday_festival.h"
 #include "model/taskbar_appearance.h"
 #include "settings/app_settings.h"
 #include "settings/display_rules.h"
@@ -17,15 +18,16 @@ TEST_CASE("display_rules.constraints_and_lyric_conflict_resolution") {
     settings.spectrumOn_ = true;
     settings.taskbarViewMode_ = TaskbarViewMode::Embedded;
 
-    const auto normalHorizontal =
-        display_rules::resolveConstraints(settings, RenderMode::Normal, false);
+    const auto normalHorizontal = display_rules::resolveConstraints(
+        settings, RenderMode::Normal, false, settings.taskbarViewMode_);
     EXPECT_FALSE(normalHorizontal.vertical);
     EXPECT_FALSE(normalHorizontal.minimal);
     EXPECT_TRUE(normalHorizontal.spectrumAllowed);
-    EXPECT_TRUE(display_rules::spectrumRequested(settings, RenderMode::Normal, false));
+    EXPECT_TRUE(display_rules::spectrumRequested(settings, RenderMode::Normal, false,
+                                                 settings.taskbarViewMode_));
 
-    const auto normalVertical =
-        display_rules::resolveConstraints(settings, RenderMode::Normal, true);
+    const auto normalVertical = display_rules::resolveConstraints(
+        settings, RenderMode::Normal, true, settings.taskbarViewMode_);
     EXPECT_TRUE(normalVertical.vertical);
     EXPECT_FALSE(normalVertical.minimal);
 
@@ -36,20 +38,34 @@ TEST_CASE("display_rules.constraints_and_lyric_conflict_resolution") {
     EXPECT_EQ(display_rules::effectiveTaskbarViewMode(TaskbarViewMode::AppBar, true),
               TaskbarViewMode::AppBar);
     EXPECT_FALSE(normalVertical.spectrumAllowed);
-    EXPECT_FALSE(display_rules::spectrumRequested(settings, RenderMode::Normal, true));
+    EXPECT_FALSE(display_rules::spectrumRequested(settings, RenderMode::Normal, true,
+                                                  settings.taskbarViewMode_));
 
     // AppBar 模式固定水平，不受原任务栏竖向影响
     settings.taskbarViewMode_ = TaskbarViewMode::AppBar;
-    const auto appBarOnVertical =
-        display_rules::resolveConstraints(settings, RenderMode::Normal, true);
+    const auto appBarOnVertical = display_rules::resolveConstraints(
+        settings, RenderMode::Normal, true, settings.taskbarViewMode_);
     EXPECT_FALSE(appBarOnVertical.vertical);
     EXPECT_TRUE(appBarOnVertical.spectrumAllowed);
 
-    const auto minimalMode =
-        display_rules::resolveConstraints(settings, RenderMode::Minimal, false);
+    // 多显示器：主屏为 AppBar 时，副屏的竖向任务栏依然应用竖向限制且不显示频谱
+    const auto secondaryVertical = display_rules::resolveConstraints(
+        settings, RenderMode::Normal, true, TaskbarViewMode::Embedded);
+    EXPECT_TRUE(secondaryVertical.vertical);
+    EXPECT_FALSE(secondaryVertical.spectrumAllowed);
+    EXPECT_FALSE(display_rules::spectrumRequested(settings, RenderMode::Normal, true,
+                                                  TaskbarViewMode::Embedded));
+    // 悬浮模式（含透明条与胶囊）始终不显示频谱，但不覆盖用户偏好
+    EXPECT_FALSE(display_rules::spectrumRequested(settings, RenderMode::Normal, false,
+                                                  TaskbarViewMode::Floating));
+    EXPECT_TRUE(settings.spectrumOn_);
+
+    const auto minimalMode = display_rules::resolveConstraints(
+        settings, RenderMode::Minimal, false, settings.taskbarViewMode_);
     EXPECT_TRUE(minimalMode.minimal);
     EXPECT_FALSE(minimalMode.spectrumAllowed);
-    EXPECT_FALSE(display_rules::spectrumRequested(settings, RenderMode::Minimal, false));
+    EXPECT_FALSE(display_rules::spectrumRequested(settings, RenderMode::Minimal, false,
+                                                  settings.taskbarViewMode_));
 
     // 星尘与逐字浮波互斥
     uint32_t effects = withLyricEffect(0u, LyricEffect::Stardust, true);
@@ -59,6 +75,16 @@ TEST_CASE("display_rules.constraints_and_lyric_conflict_resolution") {
     EXPECT_NE(effects & lyricEffectBit(LyricEffect::WordWave), 0u);
     effects = withLyricEffect(effects, LyricEffect::Stardust, true);
     EXPECT_NE(effects & lyricEffectBit(LyricEffect::Stardust), 0u);
+    EXPECT_EQ(effects & lyricEffectBit(LyricEffect::WordWave), 0u);
+
+    // 逐字弹入与逐字浮波互斥，且不影响星尘
+    effects = withLyricEffect(effects, LyricEffect::PopIn, true);
+    EXPECT_NE(effects & lyricEffectBit(LyricEffect::PopIn), 0u);
+    EXPECT_NE(effects & lyricEffectBit(LyricEffect::Stardust), 0u);
+    effects = withLyricEffect(effects, LyricEffect::WordWave, true);
+    EXPECT_EQ(effects & lyricEffectBit(LyricEffect::PopIn), 0u);
+    EXPECT_EQ(effects & lyricEffectBit(LyricEffect::Stardust), 0u);
+    effects = withLyricEffect(effects, LyricEffect::PopIn, true);
     EXPECT_EQ(effects & lyricEffectBit(LyricEffect::WordWave), 0u);
 
     // 星尘与辅助歌词冲突按最后一次用户操作优先级裁决
@@ -189,6 +215,10 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
         {L"builtin:saltplayer", L"Salt Player for Windows.exe", L"", L"椒盐音乐"},
         {L"", L"foobar2000.exe", L"", L"foobar2000"},
     };
+    original.aiTrackMatchEnabled_ = true;
+    original.aiTrackMatchFirstPlayers_ = {
+        {L"", L"msedge.exe", L"", L"Microsoft Edge"},
+    };
 
     const nlohmann::json dumped = original.toJson();
     AppSettings loaded;
@@ -227,6 +257,9 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
     EXPECT_EQ(loaded.customLocalLyricsPlayers_.size(), 2u);
     EXPECT_EQ(loaded.customLocalLyricsPlayers_[0].sourceId, std::wstring(L"builtin:saltplayer"));
     EXPECT_EQ(loaded.customLocalLyricsPlayers_[1].processName, std::wstring(L"foobar2000.exe"));
+    EXPECT_TRUE(loaded.aiTrackMatchEnabled_);
+    EXPECT_EQ(loaded.aiTrackMatchFirstPlayers_.size(), 1u);
+    EXPECT_EQ(loaded.aiTrackMatchFirstPlayers_[0].processName, std::wstring(L"msedge.exe"));
 
     // 验证旧版字段迁移、越界钳制与欢迎语规则
     nlohmann::json legacy = {
@@ -345,6 +378,8 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     disp1.embeddedResourceMonitor = true;
     disp1.dockResourcePlacement = ResourcePlacement::Start;
     disp1.dockResourceGpuUsage = true;
+    disp1.embeddedWidthPercent = 150;
+    disp1.embeddedVerticalLengthPercent = 80;
     multi.syncLegacyTaskbarFieldsFromMonitor(disp1);
 
     auto& disp2 = multi.ensureMonitorTaskbarSettings(L"\\\\.\\DISPLAY2", false);
@@ -357,6 +392,8 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     disp2.dockResourceMemoryUsage = false;
     disp2.dockResourceDownload = false;
     disp2.dockResourceCpuFrequency = true;
+    disp2.embeddedWidthPercent = 999;
+    disp2.embeddedVerticalLengthPercent = 1;
 
     const nlohmann::json serialized = multi.toJson();
     AppSettings loaded;
@@ -373,6 +410,8 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     EXPECT_TRUE(loadedDisp1.dockResourceCpuUsage);
     EXPECT_TRUE(loadedDisp1.dockResourceMemoryUsage);
     EXPECT_TRUE(loadedDisp1.dockResourceGpuUsage);
+    EXPECT_EQ(loadedDisp1.embeddedWidthPercent, 150);
+    EXPECT_EQ(loadedDisp1.embeddedVerticalLengthPercent, 80);
 
     const auto loadedDisp2 = loaded.monitorTaskbarSettingsFor(L"\\\\.\\DISPLAY2", false);
     EXPECT_TRUE(loadedDisp2.enabled);
@@ -384,6 +423,9 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     EXPECT_FALSE(loadedDisp2.dockResourceMemoryUsage);
     EXPECT_FALSE(loadedDisp2.dockResourceDownload);
     EXPECT_TRUE(loadedDisp2.dockResourceCpuFrequency);
+    // 越界值读取时收敛到允许范围
+    EXPECT_EQ(loadedDisp2.embeddedWidthPercent, kEmbeddedWidthPercentMax);
+    EXPECT_EQ(loadedDisp2.embeddedVerticalLengthPercent, kEmbeddedVerticalLengthPercentMin);
 
     // 3. resolveTaskbarAppearance 按显示器独立覆盖背景与资源监视
     AppearanceContext ctx1;
@@ -395,6 +437,10 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     EXPECT_TRUE(app1.dockResourceVisibility.hasAnyMetric());
     EXPECT_EQ(app1.dockResourceVisibility.placement, ResourcePlacement::Start);
     EXPECT_TRUE(app1.dockResourceVisibility.gpuUsage);
+    EXPECT_EQ(app1.embeddedWidthPercent, 150);
+    EXPECT_EQ(app1.embeddedVerticalLengthPercent, 80);
+    EXPECT_EQ(resolveTaskbarAppearance(loaded, AppearanceContext{}).embeddedWidthPercent,
+              kEmbeddedLengthPercentDefault);
 
     AppearanceContext ctx2;
     ctx2.monitorSettings = &loadedDisp2;
@@ -482,4 +528,105 @@ TEST_CASE("dock_resource_order.reorder_persist_and_invalid_fallback") {
     EXPECT_EQ(fallback.dockResourceOrder_, defaultDockResourceOrder());
     EXPECT_EQ(fallback.monitorTaskbarSettingsFor(L"ORDER-DISPLAY", true).dockResourceOrder,
               monitor.dockResourceOrder);
+TEST_CASE("app_settings.update_check_state_persistence_and_sanitization") {
+    AppSettings original;
+    original.autoCheckOnStartup_ = false;
+    original.useGiteeUpdateSource_ = true;
+    original.useSystemUpdateNotification_ = true;
+    original.updateLastCheckUnixSec_ = 1796377757;
+    original.updateGithubEtag_ = "W/\"gh-2250\"";
+    original.updateGithubEtagVersion_ = L"2.25.0";
+    original.updateGiteeEtag_ = "\"gt-2250\"";
+    original.updateGiteeEtagVersion_ = L"2.25.0";
+    original.skippedUpdateVersion_ = L"2.25.0";
+
+    const nlohmann::json serialized = original.toJson();
+    AppSettings loaded;
+    bool migrateLog = false;
+    loaded.readJson(serialized, false, migrateLog);
+    EXPECT_FALSE(loaded.autoCheckOnStartup_);
+    EXPECT_TRUE(loaded.useGiteeUpdateSource_);
+    EXPECT_TRUE(loaded.useSystemUpdateNotification_);
+    EXPECT_EQ(loaded.updateLastCheckUnixSec_, 1796377757);
+    EXPECT_EQ(loaded.updateGithubEtag_, std::string("W/\"gh-2250\""));
+    EXPECT_EQ(loaded.updateGithubEtagVersion_, std::wstring(L"2.25.0"));
+    EXPECT_EQ(loaded.updateGiteeEtag_, std::string("\"gt-2250\""));
+    EXPECT_EQ(loaded.updateGiteeEtagVersion_, std::wstring(L"2.25.0"));
+    EXPECT_EQ(loaded.skippedUpdateVersion_, std::wstring(L"2.25.0"));
+
+    nlohmann::json dirty = serialized;
+    dirty["updateNotifyStyle"] = "unknown";
+    dirty["updateLastCheckTime"] = -42;
+    dirty["updateGithubEtag"] = std::string(300, 'a');
+    AppSettings sanitized;
+    sanitized.readJson(dirty, false, migrateLog);
+    EXPECT_FALSE(sanitized.useSystemUpdateNotification_);
+    EXPECT_EQ(sanitized.updateLastCheckUnixSec_, 0);
+    EXPECT_TRUE(sanitized.updateGithubEtag_.empty());
+}
+
+TEST_CASE("taskbar_appearance.ai_easter_eggs_gating_and_retired_bit") {
+    AppSettings original;
+    EXPECT_FALSE(original.aiEasterEggsEnabled_);
+    original.aiEasterEggsEnabled_ = true;
+    original.lyricEffects_ = lyricEffectBit(LyricEffect::FollowLight);
+
+    nlohmann::json serialized = original.toJson();
+    serialized["lyricEffects"] =
+        lyricEffectBit(LyricEffect::FollowLight) | lyricEffectBit(LyricEffect::RetiredEasterEggs);
+    AppSettings loaded;
+    bool migrateLog = false;
+    loaded.readJson(serialized, false, migrateLog);
+    EXPECT_TRUE(loaded.aiEasterEggsEnabled_);
+    EXPECT_EQ(loaded.lyricEffects_, lyricEffectBit(LyricEffect::FollowLight));
+
+    MonitorTaskbarSettings monitor;
+    monitor.viewMode = TaskbarViewMode::Embedded;
+    AppearanceContext context;
+    context.monitorSettings = &monitor;
+    context.festival = LyricEggFestival::MidAutumn;
+
+    loaded.aiServiceEnabled_ = true;
+    const auto enabled = resolveTaskbarAppearance(loaded, context);
+    EXPECT_TRUE(enabled.lyricEasterEggs);
+    EXPECT_EQ(enabled.lyricEggFestival, LyricEggFestival::MidAutumn);
+
+    // 关闭 AI 总开关后有效外观立即停用彩蛋与节日外观，但保留子开关偏好
+    loaded.aiServiceEnabled_ = false;
+    const auto serviceOff = resolveTaskbarAppearance(loaded, context);
+    EXPECT_FALSE(serviceOff.lyricEasterEggs);
+    EXPECT_EQ(serviceOff.lyricEggFestival, LyricEggFestival::None);
+    EXPECT_TRUE(loaded.aiEasterEggsEnabled_);
+
+    // 恢复总开关后，悬浮胶囊仍临时停用彩蛋；切回透明歌词条后自动恢复
+    loaded.aiServiceEnabled_ = true;
+    monitor.viewMode = TaskbarViewMode::Floating;
+    monitor.floating.style = FloatingStyle::Capsule;
+    const auto capsule = resolveTaskbarAppearance(loaded, context);
+    EXPECT_FALSE(capsule.lyricEasterEggs);
+    EXPECT_EQ(capsule.lyricEggFestival, LyricEggFestival::None);
+
+    monitor.floating.style = FloatingStyle::LyricBar;
+    const auto lyricBar = resolveTaskbarAppearance(loaded, context);
+    EXPECT_TRUE(lyricBar.lyricEasterEggs);
+    EXPECT_EQ(lyricBar.lyricEggFestival, LyricEggFestival::MidAutumn);
+}
+
+TEST_CASE("holiday_festival.continuous_holiday_resolution") {
+    const int holiday = static_cast<int>(IdleDayType::Holiday);
+    const int workday = static_cast<int>(IdleDayType::Workday);
+    const std::vector<HolidayDayInfo> days = {
+        {"2026-02-15", workday, L""},
+        {"2026-02-16", holiday, L"除夕"},
+        {"2026-02-17", holiday, L""},
+        {"2026-02-18", holiday, L"春节假期"},
+        {"2026-02-19", workday, L""},
+        {"2026-09-25", holiday, L""},
+        {"2026-09-26", holiday, L"中秋节"},
+    };
+    EXPECT_EQ(holiday_festival::festivalOn(days, "2026-02-15"), LyricEggFestival::None);
+    EXPECT_EQ(holiday_festival::festivalOn(days, "2026-02-16"), LyricEggFestival::SpringFestival);
+    EXPECT_EQ(holiday_festival::festivalOn(days, "2026-02-17"), LyricEggFestival::SpringFestival);
+    EXPECT_EQ(holiday_festival::festivalOn(days, "2026-09-25"), LyricEggFestival::MidAutumn);
+    EXPECT_EQ(holiday_festival::festivalOn(days, "2026-10-01"), LyricEggFestival::None);
 }

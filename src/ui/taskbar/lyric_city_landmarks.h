@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lyric/lyric_easter_egg_types.h"
 #include <d2d1_1.h>
 #include <wrl/client.h>
 #include <array>
@@ -8,8 +9,7 @@
 // 城市彩蛋的矢量资源；只借用本次绘制的上下文与画刷。
 class LyricCityLandmarks {
 public:
-    enum class City { Shanghai, NewYork, Paris, Tokyo, London, Beijing,
-                      Guangzhou, Wuhan, Sydney, Singapore, SanFrancisco, LosAngeles, Miami, Count };
+    using City = LyricEggCity;
     static constexpr size_t kCityCount = static_cast<size_t>(City::Count);
     void clear();
     void draw(ID2D1DeviceContext* target, ID2D1SolidColorBrush* brush,

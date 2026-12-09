@@ -64,6 +64,8 @@ enum class ThemeMode {
 enum class AlbumCoverEffect {
     Default,
     Vinyl,
+    Glow,
+    Stack,
 };
 
 enum class LyricAlignment {
@@ -249,17 +251,58 @@ enum class IdleQuoteBackgroundScope {
 };
 
 // 任务栏歌词的承载方式。嵌入模式只占用任务栏中的一段空闲区，沉浸模式
-// 覆盖当前任务栏客户区，AppBar 作为独立顶栏/底栏保留桌面工作区。
+// 覆盖当前任务栏客户区，AppBar 作为独立顶栏/底栏保留桌面工作区，
+// 悬浮模式脱离任务栏，以置顶窗口显示在当前显示器的工作区内。
 enum class TaskbarViewMode {
     Embedded,
     Immersive,
     AppBar,
+    Floating,
 };
 
 enum class AppBarEdge {
     Top,
     Bottom,
 };
+
+// 悬浮模式外观：透明歌词条只显示歌词；胶囊保留封面与歌曲信息。两者都可自由拖动。
+enum class FloatingStyle {
+    LyricBar,
+    Capsule,
+};
+
+// 悬浮模式的偏好。位置保存窗口中心相对工作区的比例，跨分辨率与 DPI 后仍能还原；
+// 胶囊开启贴边自动折叠后，横向胶囊贴住顶部或底部、竖向胶囊贴住左侧或右侧时折叠。
+// 锁定后窗口鼠标穿透，只能从托盘菜单或设置解除。
+struct FloatingLayout {
+    FloatingStyle style = FloatingStyle::LyricBar;
+    bool capsuleVertical = false;
+    double barCenterX = 0.5;
+    double barCenterY = 0.86;
+    double capsuleCenterX = 0.5;
+    double capsuleCenterY = 0.04;
+    int barScalePercent = 100;
+    int barBackgroundOpacity = 0;
+    int capsuleBackgroundOpacity = 92;
+    bool capsuleAutoHide = false;
+    // 与任务栏深浅色相反：浅色背景改为深色、深色背景改为浅色，文字与歌词配色随之反转。
+    bool invertBackground = false;
+    bool topmost = true;
+    bool ignoreFullscreenRenderMode = false;
+    bool locked = false;
+    bool operator==(const FloatingLayout&) const = default;
+};
+
+inline constexpr int kFloatingBarScaleMin = 50;
+inline constexpr int kFloatingBarScaleMax = 200;
+
+// 内嵌模式歌词区长度占默认值的百分比：横向调宽度，竖向调高度。只改变放置的最大长度，
+// 避让、压缩下限与迁移规则不变；下限保证缩到最小时仍不低于原有的标准最小长度。
+inline constexpr int kEmbeddedLengthPercentDefault = 100;
+inline constexpr int kEmbeddedWidthPercentMin = 60;
+inline constexpr int kEmbeddedWidthPercentMax = 200;
+inline constexpr int kEmbeddedVerticalLengthPercentMin = 70;
+inline constexpr int kEmbeddedVerticalLengthPercentMax = 150;
 
 enum class RenderMode {
     Normal = 0,

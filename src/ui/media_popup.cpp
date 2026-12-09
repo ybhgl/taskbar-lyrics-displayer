@@ -3525,7 +3525,7 @@ struct MediaPopup::Impl {
     }
 };
 
-MediaPopup::MediaPopup() : thread_(std::make_unique<UiThread>()) {
+MediaPopup::MediaPopup() : thread_(std::make_unique<UiThread>(L"media-popup")) {
     thread_->invoke([this] {
         impl_ = std::make_unique<Impl>();
         runtime_log::writef(L"[ui][thread] role=media-popup thread=%lu", GetCurrentThreadId());

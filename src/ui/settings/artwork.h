@@ -1,4 +1,5 @@
 #pragma once
+#include "model/display_types.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/lyric_star.h"
 #include "ui/spectrum_effects.h"
@@ -17,7 +18,7 @@ public:
     void drawSpectrumBackgroundArtwork(fluent::FluentDialogSurface::Painter& painter,
                                        const D2D1_RECT_F& bounds, bool enabled);
     void drawCoverEffectArtwork(fluent::FluentDialogSurface::Painter& painter,
-                                const D2D1_RECT_F& bounds, bool vinyl, bool enabled);
+                                const D2D1_RECT_F& bounds, AlbumCoverEffect effect, bool enabled);
     void drawSongToastPositionArtwork(fluent::FluentDialogSurface::Painter& painter,
                                       const D2D1_RECT_F& bounds, bool top, bool enabled);
     void drawHoverControlStyleArtwork(fluent::FluentDialogSurface::Painter& painter,

@@ -5,6 +5,7 @@
 #include "media/player_source.h"
 #include "ui/taskbar/vinyl_animation.h"
 #include "ui/taskbar/vinyl_renderer.h"
+#include "ui/taskbar/cover_effects.h"
 #include "ui/taskbar/idle_background_renderer.h"
 #include "ui/taskbar/lyric_transition.h"
 #include "ui/taskbar/scene_transition.h"
@@ -17,6 +18,11 @@
 #include "ui/taskbar/appbar_registration.h"
 #include "ui/taskbar/placement.h"
 #include "ui/taskbar/placement_probe.h"
+#include "ui/taskbar/floating_controller.h"
+#include "ui/taskbar/floating_renderer.h"
+using taskbar_detail::FloatingController;
+using taskbar_detail::FloatingDockEdge;
+using taskbar_detail::FloatingRenderer;
 using taskbar_detail::WindowPlacement;
 #include "ui/taskbar/spectrum_renderer.h"
 #include "ui/taskbar/animation_clock.h"
@@ -76,6 +82,7 @@ using taskbar_detail::VerticalLayout;
 #include <dwrite.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shellscalingapi.h>
 #include <uiautomation.h>
 #include <windowsx.h>
 
@@ -135,6 +142,12 @@ constexpr float kLyricEdgeFadeDip = 18.0f;
 constexpr float kSongInfoDividerWidth = 1.0f;
 constexpr float kSongInfoDividerInset = 5.0f;
 constexpr float kCornerRadius = 8.0f;
+// 悬停填充不透明度：落在 WinUI 的 SubtleFillColorSecondary（浅 #09000000≈3.5%、
+// 深 #0FFFFFFF≈5.9%）到 ControlFillColorSecondary（深 #15FFFFFF≈8.2%）之间，
+// 也与 Windows 11 任务栏按钮自带的 hover 量级一致。
+constexpr float kHoverFillAlpha = 0.09f;
+// 按压时在悬停填充上加深的倍数，与内嵌控件按钮的按压反馈保持一致。
+constexpr float kPressedFillAlphaScale = 1.8f;
 constexpr float kVerticalMinLengthDip = 220.0f;
 
 constexpr float kLyricTransitionMs = 280.0f;         // 相邻歌词上下切换时长
@@ -158,6 +171,8 @@ constexpr int kImmersiveControlMenu = 8;
 constexpr int kImmersiveControlProgress = 9;
 constexpr int kExpandedControlCount = 10;
 constexpr float kAppBarHeightDip = 48.0f;
+// 悬浮模式光标轮询定时器（逻辑与延迟常量归属 FloatingController）。
+constexpr UINT_PTR kFloatingPollTimerId = 8;
 constexpr float kImmersiveControlRadiusFactor = 0.24f;
 constexpr float kImmersiveControlMinRadius = 8.0f;
 constexpr float kImmersiveControlMaxRadius = 12.0f;
@@ -165,6 +180,8 @@ constexpr float kImmersiveControlPitchFactor = 3.0f;
 constexpr float kLyricPreviewScale =
     fluent::font_sizes::taskbar::previewScale / fluent::font_sizes::taskbar::mainScale;
 constexpr float kCompactTaskbarHeightDip = 36.0f;
+constexpr float kTaskbarCrossMarginDip = 2.0f;
+constexpr float kNativeTaskbarCrossMarginDip = 4.0f;
 
 
 constexpr float kImmersiveSpectrumClockGap = 10.0f;
@@ -177,7 +194,9 @@ constexpr float kPetLaneMinWidthDip = 44.0f;
 
 bool sameLyricLine(const LyricLine& a, const LyricLine& b) {
     if (a.ms != b.ms || a.text != b.text || a.translation != b.translation ||
-        a.romanization != b.romanization || a.chars.size() != b.chars.size())
+        a.romanization != b.romanization || a.translationAi != b.translationAi ||
+        a.romanizationAi != b.romanizationAi || a.syllableCounts != b.syllableCounts ||
+        a.easterEggs != b.easterEggs || a.chars.size() != b.chars.size())
         return false;
     for (size_t i = 0; i < a.chars.size(); ++i) {
         const LyricChar& ac = a.chars[i];
@@ -238,6 +257,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         context.target = target;
         context.lines = &lines;
         context.effects = lyricEffects_;
+        context.easterEggs = lyricEasterEggs_;
+        context.festival = lyricEggFestival_;
         context.animations = clientAnimations_;
         context.scene = scene_;
         context.currentLine = lyricEffectLayoutLine_;
@@ -265,6 +286,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     LyricTypesetter typesetter_;
     LyricTransition transition_;
     VinylAnimation vinyl_;
+    taskbar_detail::CoverEffectAnimation coverEffect_;
     RenderState renderState_;
     std::optional<TaskbarAppearance> appearance_;
     unsigned updateDepth_ = 0;
@@ -274,6 +296,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     bool brushesPending_ = false;
     bool formatsPending_ = false;
     bool paintPending_ = false;
+    bool themePending_ = false;
+    bool floatingWindowStylePending_ = false;
+    bool visibilityPending_ = false;
+    bool visibilityPrewarmPending_ = false;
+    bool floatingZOrderPending_ = false;
+    std::optional<bool> floatingIslandTargetPending_;
 
     // 完整状态写入期间只收集副作用，最外层提交统一执行资源、定位和绘制。
     class UpdateScope {
@@ -291,14 +319,26 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
     void commitPendingUpdates() {
         committingUpdates_ = true;
-        // 定位产生的同步窗口消息可能追加设置更新；先处理完资源与位置，再画一帧。
-        while (formatsPending_ || brushesPending_ || positionPending_) {
+        // 定位产生的同步窗口消息可能追加设置更新；先处理完主题、资源、样式、灵动岛与位置，再显窗和绘制。
+        while (themePending_ || formatsPending_ || brushesPending_ ||
+               floatingWindowStylePending_ || floatingIslandTargetPending_.has_value() ||
+               positionPending_ || floatingZOrderPending_ || visibilityPending_) {
+            if (std::exchange(themePending_, false))
+                syncEffectiveTheme();
             if (std::exchange(formatsPending_, false))
                 recreateFormats();
             if (std::exchange(brushesPending_, false))
                 createLyricBrushes();
+            if (std::exchange(floatingWindowStylePending_, false))
+                syncFloatingWindowStyle();
+            if (const auto target = std::exchange(floatingIslandTargetPending_, std::nullopt))
+                startFloatingIslandAnimation(*target);
             if (std::exchange(positionPending_, false))
                 adjustPosition();
+            if (std::exchange(floatingZOrderPending_, false))
+                ensureFloatingFallbackZOrder(true);
+            if (std::exchange(visibilityPending_, false))
+                reconcileWindowVisibility(std::exchange(visibilityPrewarmPending_, false));
         }
         committingUpdates_ = false;
         if (std::exchange(paintPending_, false))
@@ -336,6 +376,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             setSimulateWordByWordLyrics(value.simulateWordByWordLyrics);
         if (!appearance_ || appearance_->lyricEffects != value.lyricEffects)
             setLyricEffects(value.lyricEffects);
+        if (!appearance_ || appearance_->lyricEasterEggs != value.lyricEasterEggs)
+            setLyricEasterEggs(value.lyricEasterEggs);
+        if (!appearance_ || appearance_->lyricEggFestival != value.lyricEggFestival) {
+            lyricEggFestival_ = value.lyricEggFestival;
+            requestFrame();
+        }
         if (!appearance_ || appearance_->lyricAlignment != value.lyricAlignment)
             setLyricAlignment(value.lyricAlignment);
         if (!appearance_ || appearance_->idleQuoteAlignment != value.idleQuoteAlignment)
@@ -415,6 +461,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             setDockBackgroundBlur(value.dockBackgroundBlur);
         if (!appearance_ || appearance_->dockResourceVisibility != value.dockResourceVisibility)
             setDockResourceVisibility(value.dockResourceVisibility);
+        if (!appearance_ || appearance_->floatingLayout != value.floatingLayout)
+            setFloatingLayout(value.floatingLayout);
+        if (!appearance_ || appearance_->embeddedWidthPercent != value.embeddedWidthPercent ||
+            appearance_->embeddedVerticalLengthPercent != value.embeddedVerticalLengthPercent)
+            setEmbeddedLength(value.embeddedWidthPercent, value.embeddedVerticalLengthPercent);
     }
 
     void applyCoverAndFontAppearance(const TaskbarAppearance& value) {
@@ -616,6 +667,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     int lyricEffectLayoutLine_ = -1;
     int outgoingLyricEffectLine_ = -1;
     uint32_t lyricEffects_ = 0;
+    bool lyricEasterEggs_ = false;
+    LyricEggFestival lyricEggFestival_ = LyricEggFestival::None;
     bool lyricFxWasAnimating_ = false;
 
     // 侧边任务栏使用独立的竖排布局；中文/符号逐字排列，连续英文片段整组旋转。
@@ -661,6 +714,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     int repeatHintTarget_ = -1;       // 本次点击期望的模式；>=0 表示正在等结果
     ULONGLONG repeatHintUntil_ = 0;   // 提示词消失时刻（0 表示未激活）
     taskbar_detail::TaskbarVinylRenderer vinylRenderer_;
+    taskbar_detail::TaskbarCoverEffectRenderer coverEffectRenderer_;
     COLORREF lyricColor_ = RGB(49, 194, 124);         // 已播放颜色，默认 QQ 绿
     COLORREF lyricUnplayedColor_ = RGB(49, 194, 124); // 逐字未播放颜色
     int lyricUnplayedAlphaPct_ = 45;                  // 逐字未播放不透明度（%）
@@ -707,6 +761,14 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushBackground_;
     // 沉浸模式使用完整任务栏客户区；AppBar 使用独立的 Shell 工作区协议。
     TaskbarViewMode viewMode_ = TaskbarViewMode::Embedded;
+    // 悬浮模式的位置、灵动岛与交互态由 FloatingController 与 FloatingRenderer 持有；宿主只负责桥接。
+    FloatingController floating_;
+    FloatingRenderer floatingRenderer_;
+    // 内嵌模式歌词区长度百分比（横向宽度 / 竖向高度），由应用层按显示器下发。
+    int embeddedWidthPercent_ = kEmbeddedLengthPercentDefault;
+    int embeddedVerticalLengthPercent_ = kEmbeddedLengthPercentDefault;
+    std::function<void(FloatingLayout)> onFloatingLayoutChanged_;
+    std::function<void(FloatingToolAction)> onFloatingTool_;
     int immersiveBackgroundBlurPct_ = 88;
     int dockBackgroundBlurPct_ = 88;
     int immersiveBackgroundAdjustment_ = 0;
@@ -841,6 +903,38 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
     bool isAppBarView() const { return viewMode_ == TaskbarViewMode::AppBar; }
 
+    bool isFloatingView() const { return viewMode_ == TaskbarViewMode::Floating; }
+
+    // 任务栏内容的深浅色；悬浮窗口开启背景颜色反转时与任务栏主题相反。
+    bool effectiveLightTheme() const {
+        const bool light = !fluent::isDarkMode(fluent::ThemeTarget::Taskbar);
+        return isFloatingView() && floating_.invertBackground() ? !light : light;
+    }
+
+    // 反转开关或展示模式变化后原地刷新主题画刷，避免整套销毁设备链造成闪烁。
+    void syncEffectiveTheme() {
+        if (updateDepth_ != 0) {
+            themePending_ = true;
+            return;
+        }
+        const bool light = effectiveLightTheme();
+        if (light == lightTheme_)
+            return;
+        lightTheme_ = light;
+        updateBackdropSolidColor();
+        if (brushBg_.Get()) {
+            applyThemeBrushColors();
+            songInfoDividerBrush_.Reset();
+            lyricTextRenderer_.invalidate();
+        }
+        requestInvalidation(RenderInvalidation::Paint);
+    }
+
+    bool isFloatingBar() const { return floating_.isBar(isFloatingView()); }
+
+    // Dock 与悬浮模式脱离任务栏，不参与任务栏附着、避让探测和紧凑高度适配。
+    bool isDetachedView() const { return isAppBarView() || isFloatingView(); }
+
     bool resourceMonitoringEnabled() const {
         return resourcePanel_.visibility().hasAnyMetric() &&
                (isAppBarView() || (viewMode_ == TaskbarViewMode::Embedded &&
@@ -876,7 +970,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
     float embeddedResourceExtra() const {
         if (embeddedResourceOnly())
-            return resourceZoneWidth() + kDockResourceRightPadding;
+            return resourceZoneWidth() + 2.0f * kTextPadding;
         return embeddedResourceVisible() ? resourceZoneWidth() + kDockResourceZoneGap : 0.0f;
     }
 
@@ -924,6 +1018,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     bool reconcileWindowVisibility(bool prewarmBeforeShow = false) {
+        if (updateDepth_ != 0) {
+            visibilityPending_ = true;
+            visibilityPrewarmPending_ |= prewarmBeforeShow;
+            return false;
+        }
         const bool wantVisible = shouldShowWindow();
         const bool nativeVisible = hwnd && IsWindowVisible(hwnd);
         const bool appBarRegistrationMismatch =
@@ -968,7 +1067,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     float dip(int px) const { return static_cast<float>(px) / scale(); }
 
     bool isVerticalTaskbar() const {
-        return !isAppBarView() && isVerticalTaskbarEdge(taskbarEdge_);
+        // 悬浮窗口不跟随系统任务栏方向，只有竖向胶囊使用竖排布局。
+        if (isFloatingView())
+            return floatingVerticalCapsule();
+        return !isDetachedView() && isVerticalTaskbarEdge(taskbarEdge_);
     }
 
     void clientPixelSize(int& width, int& height) const {
@@ -1086,7 +1188,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             targetMonitorDeviceName_ = display->deviceName;
         taskbar_ = display->taskbarWindow;
         placementProbe_.setTaskbar(taskbar_); // 同步给探测工作线程
-        if (!taskbar_ && !isAppBarView())
+        if (!taskbar_ && !isDetachedView())
             return false;
         notify_ = taskbar_ ? FindWindowExW(taskbar_, nullptr, L"TrayNotifyWnd", nullptr) : nullptr;
         notifyIsSecondaryClock_ = false;
@@ -1095,11 +1197,21 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             notifyIsSecondaryClock_ = notify_ != nullptr;
         }
         start_ = taskbar_ ? FindWindowExW(taskbar_, nullptr, L"Start", nullptr) : nullptr;
-        dpi_ = taskbar_ ? GetDpiForWindow(taskbar_) : GetDpiForSystem();
+        if (isFloatingView()) {
+            UINT dpiX = 0;
+            UINT dpiY = 0;
+            if (SUCCEEDED(GetDpiForMonitor(appBarMonitor(), MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) &&
+                dpiX != 0)
+                dpi_ = dpiX;
+            else
+                dpi_ = GetDpiForSystem();
+        } else {
+            dpi_ = taskbar_ ? GetDpiForWindow(taskbar_) : GetDpiForSystem();
+        }
         if (dpi_ == 0)
             dpi_ = 96;
         centerAlign_ = isTaskbarCenterAlign();
-        lightTheme_ = !fluent::isDarkMode(fluent::ThemeTarget::Taskbar);
+        lightTheme_ = effectiveLightTheme();
         updateRects();
         if (taskbar_)
             taskbarEdge_ = queryTaskbarEdge(taskbar_, rcTaskbar_);
@@ -1211,7 +1323,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     void unregisterAppBar() { appBar_.unregisterWindow(hwnd); }
 
     void retryTaskbarAttach() {
-        if (!hwnd || isAppBarView())
+        if (!hwnd || isDetachedView())
             return;
         if (!findTaskbar())
             return;
@@ -1273,7 +1385,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const bool immersiveBackdropPrepared = viewMode_ == TaskbarViewMode::Immersive;
         if (immersiveBackdropPrepared)
             initializeBackdropForCurrentViewMode();
-        if (isAppBarView()) {
+        if (isDetachedView()) {
             attachment_.reset();
             renderState_.setVisibilitySuppressed(false);
             setPlacementStatus(TaskbarPlacementStatus::Safe);
@@ -1282,6 +1394,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
         if (!immersiveBackdropPrepared)
             initializeBackdropForCurrentViewMode();
+        syncFloatingWindowStyle();
+        syncFloatingPollTimer();
         if (!mediaPopup.create(inst, hwnd))
             runtime_log::writef(L"[taskbar] media popup creation failed");
         if (!volumePopup_.create(inst))
@@ -1294,7 +1408,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         });
         updateResourceColumnWidths();
         adjustPosition();
-        startProbe(); // 避让探测（阻塞型跨进程调用）全程在工作线程执行
+        if (!isDetachedView())
+            startProbe(); // 避让探测（阻塞型跨进程调用）全程在工作线程执行
         if (resourceMonitoringEnabled() && !isStoppedMode())
             startResourceMonitoring();
         if (renderState_.visibilitySuppressed() && !isStoppedMode())
@@ -1399,7 +1514,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     void show() {
-        if (isAppBarView()) {
+        if (isDetachedView()) {
             renderState_.setVisibilitySuppressed(false);
             setPlacementStatus(TaskbarPlacementStatus::Safe);
             renderState_.setSessionVisible(true);
@@ -1475,7 +1590,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
         const bool vertical = isVerticalTaskbar();
         const int taskbarCross = taskbarCrossPixels(rcTaskbar_, taskbarEdge_);
-        const int crossMargin = std::max(2, (int)std::lround(2.0f * scale()));
+        const int crossMargin = taskbarCrossMarginPixels();
         int crossPx = taskbarCross - crossMargin * 2;
         if (crossPx < 16)
             crossPx = taskbarCross;
@@ -1485,8 +1600,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
         int gap = std::max(4, (int)std::lround(4.0f * scale()));
         const std::vector<std::pair<int, int>> occupied = occupiedIntervals();
-        float minWidthDip = vertical ? kVerticalMinLengthDip : kMinWidthDip;
-        float maxWidthDip = vertical ? taskbar_detail::kVerticalBaseLengthDip : kMaxWidthDip;
+        // 用户长度只缩放基准最大长度；标准最小长度不超过它，压缩下限与避让规则保持不变。
+        float maxWidthDip = embeddedBaseLengthDip(vertical);
+        float minWidthDip =
+            std::min(vertical ? kVerticalMinLengthDip : kMinWidthDip, maxWidthDip);
         float compressedMinWidthDip = minWidthDip * kCompressedMinWidthRatio;
         if (embeddedResourceOnly()) {
             minWidthDip = 0.0f;
@@ -1592,11 +1709,611 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             onAnchorOptionsChanged_(publishedAnchorOptions_);
     }
 
+    // ---------- 悬浮模式 ----------
+
+    bool floatingWorkArea(RECT& work) const {
+        MONITORINFO info{};
+        info.cbSize = sizeof(info);
+        if (!GetMonitorInfoW(appBarMonitor(), &info))
+            return false;
+        work = info.rcWork;
+        return work.right > work.left && work.bottom > work.top;
+    }
+
+    bool floatingVerticalCapsule() const { return floating_.isVerticalCapsule(isFloatingView()); }
+
+    bool verticalPopupOnRight() const {
+        return isFloatingView() ? floating_.verticalPopupOnRight() : taskbarEdge_ == ABE_LEFT;
+    }
+
+    float floatingHeightDip() const { return floating_.heightDip(isFloatingView()); }
+
+    float floatingToolsWidthDip() const { return floating_.toolsReserveDip(isFloatingView()); }
+
+    taskbar_detail::FloatingSizeMetrics floatingSizeMetrics() const {
+        taskbar_detail::FloatingSizeMetrics m;
+        m.songInfoVisible = songInfoVisible_;
+        m.albumCoverVisible = albumCoverVisible_;
+        m.idleScene = scene_ == DisplayScene::Idle;
+        m.mediaScene = isTaskbarMediaScene(scene_);
+        const float hDip = floating_.heightDip(isFloatingView());
+        m.coverSlotWidthDip = albumCoverVisible_ ? coverSlotWidth(hDip) : 0.0f;
+        m.spectrumExtraDip = spectrumExtraForScene(scene_);
+        if (pinnedInlineControlsForScene(scene_))
+            m.pinnedControlsWidthDip = taskbar_detail::pinnedInlineControlsIdealWidth(
+                hDip, media.canRepeat, pinnedInlineLyricFontSize(), media.canSwitchSource,
+                inlineProgressAvailable());
+        m.lyricHeightDip = lyricHeight_;
+        m.secondaryHeightDip = secondaryHeight_;
+        m.hasSecondaryLayout = typesetter_.resources().secondaryLayout_.Get() != nullptr;
+        return m;
+    }
+
+    bool calculateFloatingFullPlacement(WindowPlacement& placement) const {
+        RECT work{};
+        if (!floatingWorkArea(work))
+            return false;
+        placement =
+            floating_.calculateFullPlacement(isFloatingView(), work, scale(), floatingSizeMetrics());
+        return true;
+    }
+
+    bool calculateFloatingPlacement(WindowPlacement& placement) const {
+        RECT work{};
+        if (!floatingWorkArea(work))
+            return false;
+        placement =
+            floating_.calculatePlacement(isFloatingView(), work, scale(), floatingSizeMetrics());
+        return true;
+    }
+
+    // ---------- 胶囊贴边自动折叠（灵动岛） ----------
+
+    bool floatingIslandEnabled() const { return floating_.islandEnabled(isFloatingView()); }
+
+    bool floatingIslandAnimating() const { return floating_.islandAnimating(isFloatingView()); }
+
+    bool floatingIslandShrunk() const { return floating_.islandShrunk(isFloatingView()); }
+
+    void syncFloatingIslandDock() {
+        RECT work{};
+        WindowPlacement full{};
+        bool hasFull = false;
+        if (floatingWorkArea(work)) {
+            full = floating_.calculateFullPlacement(isFloatingView(), work, scale(),
+                                                    floatingSizeMetrics());
+            hasFull = true;
+        }
+        bool cursorInside = false;
+        if (hasFull && hwnd) {
+            POINT cursor{};
+            RECT bounds{};
+            cursorInside =
+                GetCursorPos(&cursor) && GetWindowRect(hwnd, &bounds) && PtInRect(&bounds, cursor);
+        }
+        const int tolerancePx = std::max(1, static_cast<int>(std::lround(2.0f * scale())));
+        if (floating_.syncDockEdge(isFloatingView() && hasFull, work, full, tolerancePx,
+                                   cursorInside, monotonicNowMs()))
+            requestInvalidation(toMask(RenderInvalidation::Layout) |
+                                toMask(RenderInvalidation::Paint));
+    }
+
+    void syncFloatingPollTimer() {
+        const bool wanted = hwnd && floating_.wantsPollTimer(isFloatingView());
+        if (wanted == floating_.pollTimerRunning())
+            return;
+        if (wanted) {
+            floating_.setPollTimerRunning(
+                SetTimer(hwnd, kFloatingPollTimerId, FloatingController::kPollMs, nullptr) != 0);
+        } else {
+            if (hwnd)
+                KillTimer(hwnd, kFloatingPollTimerId);
+            floating_.setPollTimerRunning(false);
+        }
+    }
+
+    void startFloatingIslandAnimation(bool expand) {
+        if (updateDepth_ != 0) {
+            floatingIslandTargetPending_ = expand;
+            return;
+        }
+        const auto start = floating_.startIslandAnimation(
+            isFloatingView(), expand, clientAnimations_ && !isMinimalMode(), monotonicNowMs());
+        if (!start.changed)
+            return;
+        if (start.collapsing) {
+            hoverTip_.hide();
+            inlineControlHover_ = -1;
+            volumeHover_ = false;
+            progressHover_ = false;
+            volumePopup_.hide();
+            hideProgressPopup();
+            mediaPopup.onAnchorLeave();
+        }
+        if (start.animating) {
+            refreshFrameTimer();
+        } else if (start.finishedImmediately) {
+            adjustPosition();
+            onFloatingIslandAnimationFinished(start.expanded, true);
+        }
+        requestFrameAndFlush();
+    }
+
+    void onFloatingIslandAnimationFinished(bool expanded, bool placementApplied) {
+        cancelSceneWindowResize();
+        const RenderInvalidationMask mask =
+            placementApplied
+                ? toMask(RenderInvalidation::Paint)
+                : (toMask(RenderInvalidation::Layout) | toMask(RenderInvalidation::Paint));
+        requestInvalidation(mask);
+        if (!expanded) {
+            refreshFrameTimer();
+            return;
+        }
+        // 封面按显示尺寸解码，收起态解码的小图在展开后重新按完整尺寸解码。
+        requestInvalidation(RenderInvalidation::Cover);
+        mediaPopup.setAnchor(hwnd);
+        if (floating_.islandCursorInside() && mouseOver_ && mediaPopupEnabledForScene())
+            mediaPopup.onAnchorEnter();
+        refreshFrameTimer();
+    }
+
+    void onFloatingPollTimer() {
+        if (floating_.locked())
+            updateFloatingPeek();
+        else
+            updateFloatingIsland();
+    }
+
+    bool floatingPeekAvailable() const { return isFloatingView() && floating_.locked(); }
+
+    void updateFloatingPeek() {
+        if (!floatingPeekAvailable() || !hwnd)
+            return;
+        const bool hiddenPhase = presence_.phase() == ImmersivePresence::Hidden;
+        const bool visible = isWindowVisible();
+        POINT cursor{};
+        RECT bounds{};
+        const bool inside = !hiddenPhase && visible && GetCursorPos(&cursor) &&
+                            GetWindowRect(hwnd, &bounds) && PtInRect(&bounds, cursor);
+        bool inToolZone = false;
+        if (inside) {
+            POINT client = cursor;
+            ScreenToClient(hwnd, &client);
+            inToolZone = floatingToolZoneContains(static_cast<float>(client.x),
+                                                  static_cast<float>(client.y));
+        }
+        const auto action = floating_.pollPeek(
+            isFloatingView(), monotonicNowMs(), visible, hiddenPhase,
+            immersiveYieldAllowedState(), inside, inToolZone, kImmersiveYieldDelayMs);
+        if (action.toolHotChanged) {
+            if (!action.toolHot) {
+                floating_.setToolHover(-1);
+                hoverTip_.hide();
+            }
+            syncFloatingWindowStyle();
+            requestFrameAndFlush();
+        }
+        if (action.cancelHide)
+            cancelImmersiveHide();
+        else if (action.beginHide)
+            beginImmersiveHide();
+    }
+
+    void updateFloatingIsland() {
+        if (!floating_.islandEnabled(isFloatingView()) || floating_.locked() || !isWindowVisible() ||
+            !hwnd)
+            return;
+        if (drag_.pressed() || drag_.dragging())
+            return;
+        POINT cursor{};
+        RECT bounds{};
+        if (!GetCursorPos(&cursor))
+            return;
+        const bool overWindow = GetWindowRect(hwnd, &bounds) && PtInRect(&bounds, cursor);
+        const bool overPopup =
+            volumePopup_.holdsPointer(cursor) || progressPopup_.holdsPointer(cursor);
+        const auto action = floating_.pollIsland(isFloatingView(), monotonicNowMs(), overWindow,
+                                                overPopup, mouseOver_);
+        if (action.needMouseLeave)
+            handleMouseLeave();
+        if (action.startAnimation)
+            startFloatingIslandAnimation(action.expand);
+    }
+
+    float floatingPanelAlpha() const {
+        return floating_.panelAlpha(isFloatingView(), mouseOver_, drag_.dragging());
+    }
+
+    int floatingToolRects(std::array<D2D1_RECT_F, FloatingController::kToolCount>& rects) const {
+        if (!isFloatingView() || !hwnd)
+            return 0;
+        int pxW = 0;
+        int pxH = 0;
+        clientPixelSize(pxW, pxH);
+        return floating_.toolRects(isFloatingView(), dip(pxW), dip(pxH), rects);
+    }
+
+    int hitFloatingTool(float clientX, float clientY) const {
+        if (!isFloatingView() || !hwnd)
+            return -1;
+        int pxW = 0;
+        int pxH = 0;
+        clientPixelSize(pxW, pxH);
+        return floating_.hitTool(isFloatingView(), clientX, clientY, dip(pxW), dip(pxH), scale());
+    }
+
+    bool floatingToolZoneContains(float clientX, float clientY) const {
+        if (!isFloatingView() || !hwnd)
+            return false;
+        int pxW = 0;
+        int pxH = 0;
+        clientPixelSize(pxW, pxH);
+        return floating_.toolZoneContains(isFloatingView(), clientX, clientY, dip(pxW), dip(pxH),
+                                          scale());
+    }
+
+    RECT floatingToolClientRect(int tool) const {
+        if (!isFloatingView() || !hwnd)
+            return {};
+        int pxW = 0;
+        int pxH = 0;
+        clientPixelSize(pxW, pxH);
+        return floating_.toolClientRect(isFloatingView(), tool, dip(pxW), dip(pxH), scale());
+    }
+
+    void activateFloatingTool(int tool) {
+        if (!onFloatingTool_)
+            return;
+        hoverTip_.hide();
+        if (tool == FloatingController::kToolSettings) {
+            prepareForExternalPopup();
+            onFloatingTool_(FloatingToolAction::OpenSettings);
+        } else if (tool == FloatingController::kToolLock) {
+            onFloatingTool_(FloatingToolAction::ToggleLock);
+        }
+    }
+
+    void drawFloatingTools(ID2D1DeviceContext* rt) {
+        if (!rt || !isFloatingView() || !brushBtn_.Get())
+            return;
+        if (!floating_.locked() && !mouseOver_ && floating_.toolPressed() < 0)
+            return;
+        std::array<D2D1_RECT_F, FloatingController::kToolCount> rects{};
+        const int count = floatingToolRects(rects);
+        if (count <= 0)
+            return;
+        floatingRenderer_.drawTools({
+            .rt = rt,
+            .factory = renderer.d2d(),
+            .brushBtn = brushBtn_.Get(),
+            .brushHover = brushHover_.Get(),
+            .rects = std::span<const D2D1_RECT_F>(rects.data(), static_cast<size_t>(count)),
+            .locked = floating_.locked(),
+            .hoverIndex = floating_.toolHover(),
+            .pressedIndex = floating_.toolPressed(),
+        });
+    }
+
+    // 收起态与展开前半段只绘制外形和一句歌词，内容整体随进度淡出。
+    void renderFloatingIsland(float w, float h, const InvalidationSnapshot& invalidation) {
+        auto* rt = renderer.renderTarget();
+        if (!rt)
+            return;
+        if (isInvalidated(RenderInvalidation::Text) || isInvalidated(RenderInvalidation::SongInfo))
+            buildTextLayouts(0.0f, 0.0f);
+        // 翻译/罗马音出现或消失会改变横向折叠态高度；排版在定位之后完成，下一帧再按新高度定位。
+        const bool hasSecondary = typesetter_.resources().secondaryLayout_.Get() != nullptr;
+        const float targetIslandH =
+            floating_.islandHeightDip(lyricHeight_, secondaryHeight_, hasSecondary);
+        if (!floatingVerticalCapsule() && !floatingIslandAnimating() &&
+            floating_.islandProgress() <= 0.0f &&
+            std::abs(targetIslandH - h) * scale() >= 1.0f) {
+            requestInvalidation(RenderInvalidation::Layout);
+            requestFrame();
+        }
+        advanceKaraokeFrame();
+        if (isLyricDCompActive() || isLyricDCompEndRequested()) {
+            renderer.clearTransitionLayers();
+            clearLyricDCompState();
+        }
+        ID2D1PathGeometry* geometry = floatingRenderer_.ensureIslandGeometry(
+            renderer.d2d(), w, h, floating_.islandProgress(), floating_.islandDockEdge());
+        const float areaX = floating_.islandLyricStart(isFloatingView(), w, h);
+        const float areaW = floating_.islandLyricWidth(isFloatingView(), w, h);
+        const float contentAlpha = floating_.islandFadeOutAlpha();
+        const bool idleScene = scene_ == DisplayScene::Idle;
+        ID2D1Brush* primaryBrush =
+            idleScene ? static_cast<ID2D1Brush*>(brushText_.Get())
+                      : static_cast<ID2D1Brush*>(brushLyric_.Get() ? brushLyric_.Get()
+                                                                   : brushText_.Get());
+        ID2D1Brush* outline = !idleScene && lyricOutline_ ? brushLyricOutline_.Get() : nullptr;
+        ID2D1Brush* glow = !idleScene && lyricGlow_ ? brushLyricGlow_.Get() : nullptr;
+
+        rt->BeginDraw();
+        rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        if (geometry && brushBg_.Get())
+            rt->FillGeometry(geometry, brushBg_.Get());
+        floatingRenderer_.fillPanel(rt, brushBackground_.Get(), geometry, nullptr, scale(),
+                                    floatingPanelAlpha(), lightTheme_);
+        if (geometry && contentAlpha > 0.0f) {
+            rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), geometry,
+                                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                 D2D1::Matrix3x2F::Identity(), contentAlpha),
+                          nullptr);
+            if (floatingVerticalCapsule()) {
+                // 竖向收起态只保留竖排歌词区，沿用侧边任务栏的竖排绘制与转场。
+                VerticalLayout lyricOnly;
+                lyricOnly.w = w;
+                lyricOnly.h = h;
+                lyricOnly.lyricY = areaX;
+                lyricOnly.lyricBottom = areaX + areaW;
+                drawVerticalLyrics(lyricOnly);
+            } else {
+                drawFloatingIslandLine(h, areaX, areaW, primaryBrush, outline, glow);
+            }
+            rt->PopLayer();
+        }
+        drawFloatingTools(rt);
+        if (finishTaskbarFrame(rt->EndDraw()))
+            renderState_.commitInvalidation(invalidation);
+    }
+
+    // 横向折叠态的一句歌词及其翻译/罗马音：保留逐字填充和上下换行转场，固定居中。
+    void drawFloatingIslandLine(float h, float areaX, float areaW, ID2D1Brush* primaryBrush,
+                                ID2D1Brush* outline, ID2D1Brush* glow) {
+        const auto& text = typesetter_.resources();
+        const float secondaryGap = text.secondaryLayout_.Get() ? 1.0f : 0.0f;
+        const float blockH = lyricHeight_ + secondaryGap + (secondaryGap > 0.0f ? secondaryHeight_ : 0.0f);
+        const float lyricY = (h - blockH) * 0.5f;
+        const bool karaoke = karaokeFillActive();
+        ID2D1Brush* baseBrush =
+            karaoke ? static_cast<ID2D1Brush*>(brushLyricDim_.Get()) : primaryBrush;
+        ID2D1Brush* karaokeBrush = karaoke ? brushLyric_.Get() : nullptr;
+        const float progX = karaoke ? karaokeFillX() : 0.0f;
+        if (isLyricTransitionActive() && text.outgoingLyricLayout_.Get()) {
+            const LyricTransitionSample sample = lyricTransitionSample();
+            const float outgoingGap = text.outgoingSecondaryLayout_.Get() ? 1.0f : 0.0f;
+            const float outgoingBlockH =
+                outgoingLyricHeight_ + outgoingGap + (outgoingGap > 0.0f ? outgoingSecondaryHeight_ : 0.0f);
+            const float outgoingY = (h - outgoingBlockH) * 0.5f;
+            const float travel = std::max(blockH, outgoingBlockH);
+            const float direction = static_cast<float>(transition_.direction());
+            const float oldShift = -direction * travel * sample.movement;
+            const float newShift = direction * travel * (1.0f - sample.movement);
+            drawScrollingText(text.outgoingLyricLayout_.Get(), outgoingLyricWidth_,
+                              outgoingLyricHeight_, areaW, areaX, outgoingY + oldShift,
+                              outgoingLyricScrollOffset_, primaryBrush, outline, glow, nullptr,
+                              0.0f, 1.0f - sample.fadeOut, LyricAlignment::Center);
+            if (text.outgoingSecondaryLayout_.Get())
+                drawScrollingText(text.outgoingSecondaryLayout_.Get(), outgoingSecondaryWidth_,
+                                  outgoingSecondaryHeight_, areaW, areaX,
+                                  outgoingY + outgoingLyricHeight_ + outgoingGap + oldShift,
+                                  outgoingSecondaryScrollOffset_, brushDim_.Get(), nullptr,
+                                  nullptr, nullptr, 0.0f, 1.0f - sample.fadeOut,
+                                  LyricAlignment::Center);
+            drawScrollingText(text.lyricLayout_.Get(), lyricWidth_, lyricHeight_, areaW, areaX,
+                              lyricY + newShift, scroll_.lyric(), baseBrush, outline, glow,
+                              karaokeBrush, progX, sample.fadeIn, LyricAlignment::Center);
+            if (text.secondaryLayout_.Get())
+                drawScrollingText(text.secondaryLayout_.Get(), secondaryWidth_, secondaryHeight_,
+                                  areaW, areaX, lyricY + lyricHeight_ + secondaryGap + newShift,
+                                  scroll_.secondary(), brushDim_.Get(), nullptr, nullptr, nullptr,
+                                  0.0f, sample.fadeIn, LyricAlignment::Center);
+            return;
+        }
+        drawScrollingText(text.lyricLayout_.Get(), lyricWidth_, lyricHeight_, areaW, areaX, lyricY,
+                          scroll_.lyric(), baseBrush, outline, glow, karaokeBrush, progX, 1.0f,
+                          LyricAlignment::Center);
+        // 翻译/罗马音只作整行附属文本，不参与逐字裁剪、描边或光晕。
+        if (text.secondaryLayout_.Get())
+            drawScrollingText(text.secondaryLayout_.Get(), secondaryWidth_, secondaryHeight_, areaW,
+                              areaX, lyricY + lyricHeight_ + secondaryGap, scroll_.secondary(),
+                              brushDim_.Get(), nullptr, nullptr, nullptr, 0.0f, 1.0f,
+                              LyricAlignment::Center);
+    }
+
+    // 悬浮窗口可能尚未移动到目标显示器，DPI 以目标显示器为准，而不是窗口当前所在位置。
+    void syncFloatingDpi() {
+        UINT dpiX = 0;
+        UINT dpiY = 0;
+        if (FAILED(GetDpiForMonitor(appBarMonitor(), MDT_EFFECTIVE_DPI, &dpiX, &dpiY)) ||
+            dpiX == 0 || dpiX == dpi_)
+            return;
+        dpi_ = dpiX;
+        renderer.setDpi(dpi_);
+        requestInvalidation(toMask(RenderInvalidation::Layout) | toMask(RenderInvalidation::Text) |
+                            toMask(RenderInvalidation::Cover));
+    }
+
+    // 锁定后整窗鼠标穿透；WS_EX_TRANSPARENT 只有配合 WS_EX_LAYERED 才会把命中交给下层窗口。
+    // 光标位于按钮区时只撤掉 WS_EX_TRANSPARENT，让锁定与设置按钮可以点击。
+    void syncFloatingWindowStyle() {
+        if (updateDepth_ != 0) {
+            floatingWindowStylePending_ = true;
+            return;
+        }
+        if (!hwnd)
+            return;
+        const bool locked = isFloatingView() && floating_.locked();
+        const bool clickThrough = locked && !floating_.toolHot();
+        const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        LONG_PTR next = locked ? (style | WS_EX_LAYERED) : (style & ~WS_EX_LAYERED);
+        next = clickThrough ? (next | WS_EX_TRANSPARENT) : (next & ~WS_EX_TRANSPARENT);
+        if (next == style)
+            return;
+        const bool layeredChanged = ((style ^ next) & WS_EX_LAYERED) != 0;
+        if (layeredChanged && locked) {
+            if (drag_.pressed() || drag_.dragging())
+                finishLyricDrag(false);
+            hoverTip_.hide();
+            mouseOver_ = false;
+            trackingLeave_ = false;
+            volumeHover_ = false;
+            progressHover_ = false;
+            inlineControlHover_ = -1;
+            volumePopup_.hide();
+            hideProgressPopup();
+            mediaPopup.onAnchorLeave();
+            mediaPopup.hideImmediate();
+        }
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        if (!layeredChanged)
+            return;
+        if (locked)
+            SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
+        SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+                     SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        runtime_log::writef(L"[floating] click-through=%d", locked ? 1 : 0);
+        requestFrame();
+    }
+
+    // 内嵌模式封面与歌词的基准长度；悬浮竖向胶囊与沉浸、Dock 模式不使用此设置。
+    float embeddedBaseLengthDip(bool vertical) const {
+        if (vertical)
+            return taskbar_detail::kVerticalBaseLengthDip *
+                   std::clamp(embeddedVerticalLengthPercent_, kEmbeddedVerticalLengthPercentMin,
+                              kEmbeddedVerticalLengthPercentMax) /
+                   100.0f;
+        return kMaxWidthDip *
+               std::clamp(embeddedWidthPercent_, kEmbeddedWidthPercentMin,
+                          kEmbeddedWidthPercentMax) /
+               100.0f;
+    }
+
+    // 只改变放置的最大长度：重新走现有定位入口，空间不足时仍按原规则压缩、迁移或隐藏。
+    void setEmbeddedLength(int widthPercent, int verticalLengthPercent) {
+        if (embeddedWidthPercent_ == widthPercent &&
+            embeddedVerticalLengthPercent_ == verticalLengthPercent)
+            return;
+        embeddedWidthPercent_ = widthPercent;
+        embeddedVerticalLengthPercent_ = verticalLengthPercent;
+        if (isFloatingView() || isExpandedView())
+            return;
+        requestInvalidation(RenderInvalidation::Text);
+        adjustPosition();
+        requestFrameAndFlush();
+    }
+
+    void setFloatingLayout(const FloatingLayout& layout) {
+        const auto change = floating_.applyLayout(layout, isFloatingView());
+        if (!change.changed)
+            return;
+        syncFloatingIslandDock();
+        syncFloatingPollTimer();
+        if (!isFloatingView())
+            return;
+        if (change.invertBackgroundChanged)
+            syncEffectiveTheme();
+        syncFloatingWindowStyle();
+        if (change.lockedChanged) {
+            // 解除锁定或刚锁定时都回到完全显示，避免停留在悬停隐藏状态。
+            floating_.clearPeekTimer();
+            resetImmersivePresence();
+            reconcileWindowVisibility(true);
+        }
+        if (change.topmostChanged)
+            ensureFloatingFallbackZOrder(true);
+        // 锁定后不再响应悬停，展开的胶囊收回灵动岛。
+        if (floatingIslandEnabled() && layout.locked)
+            startFloatingIslandAnimation(false);
+        if (change.styleChanged || change.barScaleChanged || change.orientationChanged) {
+            resetLyricTransition();
+            clearImmersiveSongContentTransition();
+            if (change.orientationChanged) {
+                resetRootVisual();
+                verticalLyricColumns_ = {};
+                scroll_.resetTitle();
+                scroll_.resetArtist();
+                scroll_.resetLyric();
+                requestInvalidation(toMask(RenderInvalidation::Text) |
+                                    toMask(RenderInvalidation::Layout));
+            }
+            recreateFormats();
+            requestInvalidation(toMask(RenderInvalidation::SongInfo) |
+                                toMask(RenderInvalidation::Geometry) |
+                                toMask(RenderInvalidation::Cover));
+        }
+        if (drag_.dragging()) {
+            requestFrameAndFlush();
+            return;
+        }
+        cancelSceneWindowResize();
+        requestInvalidation(RenderInvalidation::Layout);
+        adjustPosition();
+        requestFrameAndFlush();
+    }
+
+    void beginFloatingDrag() {
+        WindowPlacement current;
+        if (!currentWindowPlacement(current)) {
+            drag_.end();
+            if (GetCapture() == hwnd)
+                ReleaseCapture();
+            return;
+        }
+        const POINT cursor = drag_.cursor();
+        floating_.beginDrag(POINT{cursor.x - current.x, cursor.y - current.y});
+        drag_.begin(0, -1);
+        SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+        cancelSceneWindowResize();
+        hoverTip_.hide();
+        mouseOver_ = false;
+        trackingLeave_ = false;
+        volumeHover_ = false;
+        progressHover_ = false;
+        inlineControlHover_ = -1;
+        volumePopup_.hide();
+        hideProgressPopup();
+        mediaPopup.onAnchorLeave();
+        mediaPopup.hideImmediate();
+        requestFrameAndFlush();
+    }
+
+    void moveFloatingDrag() {
+        // 窗口随光标移动后，排队中的鼠标消息客户区坐标已按旧位置生成；直接读取屏幕坐标避免抖动。
+        POINT cursor{};
+        if (!GetCursorPos(&cursor))
+            return;
+        const POINT offset = floating_.dragOffset();
+        SetWindowPos(hwnd, nullptr, cursor.x - offset.x, cursor.y - offset.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+
+    // 松手后按窗口中心推导新位置并持久化；胶囊用尺寸时间轴平滑吸附到顶部或底部。
+    void finishFloatingDrag(bool commit) {
+        drag_.end();
+        drag_.clearPreview();
+        if (GetCapture() == hwnd)
+            ReleaseCapture();
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        trackingLeave_ = false;
+        mouseOver_ = false;
+        RECT work{};
+        WindowPlacement current;
+        if (commit && floatingWorkArea(work) && currentWindowPlacement(current)) {
+            if (floating_.commitDraggedLayout(work, current)) {
+                syncFloatingIslandDock();
+                if (onFloatingLayoutChanged_)
+                    onFloatingLayoutChanged_(floating_.layout());
+            }
+        }
+        if (!beginSceneWindowResize())
+            adjustPosition();
+        requestFrameAndFlush();
+    }
+
     TaskbarPlacementStatus calculateWindowPlacement(WindowPlacement& placement,
                                                     bool updateStatus = true) {
         auto finishStatus = [&](TaskbarPlacementStatus status) {
             return updateStatus ? setPlacementStatus(status) : status;
         };
+        if (isFloatingView()) {
+            if (!hwnd || !calculateFloatingPlacement(placement))
+                return finishStatus(TaskbarPlacementStatus::Unavailable);
+            return finishStatus(TaskbarPlacementStatus::Safe);
+        }
         if (!hwnd || !taskbar_)
             return finishStatus(TaskbarPlacementStatus::Unavailable);
 
@@ -1631,10 +2348,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         return finishStatus(status);
     }
 
-    void applyWindowPlacement(const WindowPlacement& placement, bool bringToFront = true,
-                              bool noRedraw = false) {
+    bool applyWindowPlacement(const WindowPlacement& placement, bool bringToFront = true,
+                              bool noRedraw = false, bool updatePopupAnchor = true) {
         if (!hwnd || placement.width <= 0 || placement.height <= 0)
-            return;
+            return false;
 
         WindowPlacement current;
         const bool hasCurrent = currentWindowPlacement(current);
@@ -1644,13 +2361,13 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const bool embedded = attachment_.embedded();
         if (!moved && !resized) {
             if (!bringToFront)
-                return;
+                return false;
             if (embedded) {
                 if (GetTopWindow(GetParent(hwnd)) == hwnd)
-                    return;
+                    return false;
             } else {
                 ensureFloatingFallbackZOrder(true);
-                return;
+                return false;
             }
         }
 
@@ -1674,7 +2391,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                      placement.width, placement.height, flags);
         if (bringToFront && !embedded)
             ensureFloatingFallbackZOrder(true);
-        mediaPopup.setAnchor(hwnd);
+        if (updatePopupAnchor)
+            mediaPopup.setAnchor(hwnd);
+        return true;
     }
 
     // TrafficMonitor 是任务栏的外部子窗口，刷新自身内容时可能重新进入任务栏
@@ -1693,7 +2412,41 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     // SetParent 无法嵌入任务栏时的顶层悬浮回退 Z 序维护：
     // 任务栏处于置顶层时，把窗口稳固在任务栏正上方且不抢占开始菜单、弹窗及其他置顶窗；
     // 全屏应用导致任务栏退出置顶层时，同步撤销置顶并退回到任务栏正上方，避免遮挡全屏画面。
+    // 悬浮模式不跟随任务栏：开启置顶时始终位于置顶层（含全屏应用上方），关闭时退回普通窗口层。
     void ensureFloatingFallbackZOrder(bool bypassCooldown = false) {
+        if (updateDepth_ != 0) {
+            floatingZOrderPending_ = true;
+            return;
+        }
+        if (isFloatingView() && hwnd && isWindowVisible()) {
+            const bool selfTopmost = (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_TOPMOST) != 0;
+            constexpr UINT kFlags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+            if (!floating_.topmost()) {
+                floating_.setLastForeground(nullptr);
+                if (selfTopmost)
+                    SetWindowPos(hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, kFlags);
+                return;
+            }
+            // 同为置顶的全屏播放器激活时会排到置顶层最前；前台窗口变化时重新提到最前，
+            // 只比较句柄，不在帧定时器里做窗口枚举。
+            // 本进程的菜单、弹窗处于前台时不抢占其上方，只记录前台句柄，待其关闭后再按变化恢复。
+            const HWND foreground = GetForegroundWindow();
+            DWORD foregroundProcess = 0;
+            if (foreground)
+                GetWindowThreadProcessId(foreground, &foregroundProcess);
+            const bool ownPopupForeground =
+                foreground && foreground != hwnd && foregroundProcess == GetCurrentProcessId();
+            if (selfTopmost && ownPopupForeground) {
+                floating_.setLastForeground(foreground);
+                return;
+            }
+            if (bypassCooldown || !selfTopmost ||
+                (foreground != floating_.lastForeground() && foreground != hwnd)) {
+                floating_.setLastForeground(foreground);
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, kFlags);
+            }
+            return;
+        }
         if (isAppBarView() || attachment_.embedded() || !isWindowVisible() || !hwnd || !taskbar_ ||
             !IsWindow(taskbar_))
             return;
@@ -1756,6 +2509,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return;
         }
         if (drag_.dragging()) {
+            if (isFloatingView())
+                return;
             if (refreshDragAnchors()) {
                 if (updateDragPreviewPlacement())
                     requestFrameAndFlush();
@@ -1769,6 +2524,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             if (appBar_.registered())
                 updateAppBarPosition();
             return;
+        }
+        if (isFloatingView()) {
+            syncFloatingDpi();
+            // 工作区或 DPI 变化可能让胶囊贴上或离开屏幕边缘。
+            syncFloatingIslandDock();
         }
         WindowPlacement placement;
         const TaskbarPlacementStatus status = calculateWindowPlacement(placement);
@@ -1849,6 +2609,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     void beginLyricDrag() {
         if (isExpandedView() || drag_.dragging())
             return;
+        if (isFloatingView()) {
+            beginFloatingDrag();
+            return;
+        }
         WindowPlacement current;
         const bool hasCurrent = currentWindowPlacement(current);
         const bool vertical = isVerticalTaskbar();
@@ -1909,6 +2673,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
     void finishLyricDrag(bool commit) {
         const bool wasDragging = drag_.dragging();
+        if (isFloatingView() && wasDragging) {
+            finishFloatingDrag(commit);
+            return;
+        }
         int committedIdx = -1;
         if (commit && wasDragging) {
             detectChanges();
@@ -1937,6 +2705,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             trackingLeave_ = false;
             if (inside) {
                 trackMouseLeave();
+                if (mouseOver_)
+                    requestFrameAndFlush();
             } else if (mouseOver_) {
                 mouseOver_ = false;
                 resourceHovered_ = false;
@@ -1966,6 +2736,15 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     bool detectChanges() {
+        if (isFloatingView()) {
+            const UINT oldDpi = dpi_;
+            syncFloatingDpi();
+            const bool dpiChanged = dpi_ != oldDpi;
+            const bool themeChanged = effectiveLightTheme() != lightTheme_;
+            if (themeChanged)
+                syncEffectiveTheme();
+            return dpiChanged || themeChanged;
+        }
         if (!taskbar_ || !IsWindow(taskbar_))
             return false;
 
@@ -1975,7 +2754,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             GetWindowRect(notify_, &rcNotify);
         UINT dpi = GetDpiForWindow(taskbar_);
         bool center = isTaskbarCenterAlign();
-        bool light = !fluent::isDarkMode(fluent::ThemeTarget::Taskbar);
+        bool light = effectiveLightTheme();
         const UINT edge = queryTaskbarEdge(taskbar_, rcTaskbar);
         const bool edgeChanged = edge != taskbarEdge_;
         bool themeChanged = light != lightTheme_;
@@ -2017,16 +2796,39 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             if (crossMetricsChanged)
                 recreateResourceFormat();
             requestInvalidation(RenderInvalidation::Layout);
-            if (themeChanged) {
-                lightTheme_ = light;
-                updateBackdropSolidColor();
-                discardDeviceResources();
-            }
+            if (themeChanged)
+                syncEffectiveTheme();
         }
         return changed;
     }
 
     // ---------- 资源 ----------
+
+    void applyThemeBrushColors() {
+        if (!brushBg_.Get())
+            return;
+        if (lightTheme_) {
+            brushBg_->SetColor(D2D1::ColorF(0.96f, 0.96f, 0.96f, 0.01f));
+            brushHover_->SetColor(D2D1::ColorF(0.0f, 0.0f, 0.0f, kHoverFillAlpha));
+            brushText_->SetColor(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.95f));
+            brushDim_->SetColor(D2D1::ColorF(0.30f, 0.30f, 0.30f, 0.75f));
+            brushBtn_->SetColor(D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.90f));
+            brushBtnDisabled_->SetColor(D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.30f));
+            brushIdleWarm_->SetColor(D2D1::ColorF(0.78f, 0.32f, 0.15f, 1.0f));
+            brushIdleCool_->SetColor(D2D1::ColorF(0.10f, 0.40f, 0.64f, 1.0f));
+            brushIdleAccent_->SetColor(D2D1::ColorF(0.08f, 0.47f, 0.34f, 1.0f));
+        } else {
+            brushBg_->SetColor(D2D1::ColorF(0.12f, 0.12f, 0.12f, 0.01f));
+            brushHover_->SetColor(D2D1::ColorF(1.0f, 1.0f, 1.0f, kHoverFillAlpha));
+            brushText_->SetColor(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.95f));
+            brushDim_->SetColor(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.65f));
+            brushBtn_->SetColor(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.90f));
+            brushBtnDisabled_->SetColor(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.35f));
+            brushIdleWarm_->SetColor(D2D1::ColorF(1.00f, 0.56f, 0.24f, 1.0f));
+            brushIdleCool_->SetColor(D2D1::ColorF(0.56f, 0.80f, 1.00f, 1.0f));
+            brushIdleAccent_->SetColor(D2D1::ColorF(0.38f, 0.95f, 0.70f, 1.0f));
+        }
+    }
 
     void createDeviceResources() {
         if (brushBg_.Get()) {
@@ -2039,58 +2841,23 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return;
         renderer.setDpi(dpi_);
 
-        // 根据任务栏深浅主题选择配色，贴近 Windows 11 原生媒体控件
-        // 背景使用极低的 alpha，视觉上透明但保证分层窗口命中测试覆盖整个区域
-        if (lightTheme_) {
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.96f, 0.96f, 0.96f, 0.01f),
-                                      brushBg_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.09f),
-                                      brushHover_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.08f, 0.08f, 0.95f),
-                                      brushText_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.30f, 0.30f, 0.30f, 0.75f),
-                                      brushDim_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.90f),
-                                      brushBtn_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.10f, 0.10f, 0.30f),
-                                      brushBtnDisabled_.ReleaseAndGetAddressOf());
-        } else {
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.12f, 0.12f, 0.12f, 0.01f),
-                                      brushBg_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.09f),
-                                      brushHover_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.95f),
-                                      brushText_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.65f),
-                                      brushDim_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.90f),
-                                      brushBtn_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.35f),
-                                      brushBtnDisabled_.ReleaseAndGetAddressOf());
-        }
+        const D2D1_COLOR_F transparent = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f);
+        rt->CreateSolidColorBrush(transparent, brushBg_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushHover_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushText_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushDim_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushBtn_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushBtnDisabled_.ReleaseAndGetAddressOf());
         // 歌词画刷与主题无关，单独创建（用户可换色，换色时只重建这四个）
         createLyricBrushes();
         // 进度背景颜色每帧经 SetColor 写入，这里只建空画刷
-        rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f),
-                                  brushProgressBg_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushProgressBg_.ReleaseAndGetAddressOf());
         // 纯色背景/封面模糊遮罩同样每帧 SetColor
-        rt->CreateSolidColorBrush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f),
-                                  brushBackground_.ReleaseAndGetAddressOf());
-        if (lightTheme_) {
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.78f, 0.32f, 0.15f, 1.0f),
-                                      brushIdleWarm_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.10f, 0.40f, 0.64f, 1.0f),
-                                      brushIdleCool_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.08f, 0.47f, 0.34f, 1.0f),
-                                      brushIdleAccent_.ReleaseAndGetAddressOf());
-        } else {
-            rt->CreateSolidColorBrush(D2D1::ColorF(1.00f, 0.56f, 0.24f, 1.0f),
-                                      brushIdleWarm_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.56f, 0.80f, 1.00f, 1.0f),
-                                      brushIdleCool_.ReleaseAndGetAddressOf());
-            rt->CreateSolidColorBrush(D2D1::ColorF(0.38f, 0.95f, 0.70f, 1.0f),
-                                      brushIdleAccent_.ReleaseAndGetAddressOf());
-        }
+        rt->CreateSolidColorBrush(transparent, brushBackground_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushIdleWarm_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushIdleCool_.ReleaseAndGetAddressOf());
+        rt->CreateSolidColorBrush(transparent, brushIdleAccent_.ReleaseAndGetAddressOf());
+        applyThemeBrushColors();
         rt->CreateLayer(coverLayer_.ReleaseAndGetAddressOf());
         lyricTextRenderer_.createDeviceResources(rt);
         recreateFormats();
@@ -2156,6 +2923,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             vinylRenderer_.createBrushes(rt);
         else
             vinylRenderer_.releaseResources();
+        if (coverEffectUsesRenderer())
+            coverEffectRenderer_.createBrushes(rt);
+        else
+            coverEffectRenderer_.releaseResources();
     }
 
     void setFontGlowColors(COLORREF glow, COLORREF outline) {
@@ -2589,10 +3360,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             ShowWindow(hwnd, SW_HIDE);
         resetImmersivePresence();
         const bool hadImmersivePress = immersiveControlPressed_ >= 0;
+        const bool hadToolPress = floating_.consumeToolPressed() >= 0;
         if (drag_.pressed() || drag_.dragging())
             finishLyricDrag(false);
         immersiveControlPressed_ = -1;
-        if (hadImmersivePress && GetCapture() == hwnd)
+        if ((hadImmersivePress || hadToolPress) && GetCapture() == hwnd)
             ReleaseCapture();
         resetRootVisual();
         clearImmersiveSongContentTransition();
@@ -2602,6 +3374,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return;
         stopResourceMonitoring();
         viewMode_ = mode;
+        // 背景颜色反转只作用于悬浮窗口，进出悬浮模式时按新的深浅色重建画刷。
+        syncEffectiveTheme();
         bool immersiveBackdropPrepared = false;
         if (mode == TaskbarViewMode::Immersive && !dockBackdrop_.available()) {
             if (!attachment_.embedded() || detachFromTaskbar())
@@ -2621,7 +3395,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         mediaPopup.hideImmediate();
         syncMediaPopupEnabled();
         cancelSceneWindowResize();
-        if (mode == TaskbarViewMode::AppBar) {
+        if (isDetachedView()) {
             detachFromTaskbar();
             renderState_.setVisibilitySuppressed(false);
             stopPlacementTimer();
@@ -2632,7 +3406,19 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 attachment_.reset();
             if (!attachToTaskbar(hwnd))
                 scheduleTaskbarAttachRetry();
+            if ((previousMode == TaskbarViewMode::Floating ||
+                 previousMode == TaskbarViewMode::AppBar) &&
+                !probeReady_) {
+                if (!allowOverlap_)
+                    renderState_.setVisibilitySuppressed(true);
+                placementProbe_.setFast(true);
+                startProbe();
+            }
         }
+        floating_.resetRuntime();
+        syncFloatingWindowStyle();
+        syncFloatingIslandDock();
+        syncFloatingPollTimer();
         if (!isStoppedMode() && resourceMonitoringEnabled())
             startResourceMonitoring();
         if (!immersiveBackdropPrepared)
@@ -2642,9 +3428,13 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (mode == TaskbarViewMode::Immersive && probeReady_ &&
             !renderState_.visibilitySuppressed())
             stopPlacementTimer();
-        else if (mode != TaskbarViewMode::AppBar && !isStoppedMode())
+        else if (!isDetachedView() && !isStoppedMode())
             startPlacementTimer();
-        recreateResourceFormat();
+        // 透明歌词条使用放大的歌词字号，进出悬浮模式时重建歌词排版格式。
+        if (previousMode == TaskbarViewMode::Floating || mode == TaskbarViewMode::Floating)
+            recreateFormats();
+        else
+            recreateResourceFormat();
         requestInvalidation(toMask(RenderInvalidation::Layout) | toMask(RenderInvalidation::Paint) |
                             toMask(RenderInvalidation::Text));
         adjustPosition();
@@ -2719,7 +3509,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     bool backgroundBlurAvailable() const { return backgroundBlurSupported_; }
 
     void updateBackdropSolidColor() {
-        if (viewMode_ == TaskbarViewMode::Embedded)
+        if (viewMode_ == TaskbarViewMode::Embedded || isFloatingView())
             return;
         const COLORREF color =
             fluent::isWindowsAppDarkMode() ? RGB(32, 32, 32) : RGB(243, 243, 243);
@@ -2729,7 +3519,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     void initializeBackdropForCurrentViewMode() {
-        if (viewMode_ == TaskbarViewMode::Embedded) {
+        // 悬浮模式自行绘制圆角面板，不使用铺满窗口的合成模糊层。
+        if (viewMode_ == TaskbarViewMode::Embedded || isFloatingView()) {
             dockBackdrop_.setVisible(false);
             backgroundBlurSupported_ = true;
             return;
@@ -2847,13 +3638,23 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         albumCoverEffect_ = effect;
         vinyl_.resetDisc();
         vinyl_.resetClock(monotonicNowMs());
+        coverEffect_.stopShuffle();
         requestInvalidation(RenderInvalidation::Geometry);
         if (effect == AlbumCoverEffect::Vinyl)
             vinylRenderer_.createBrushes(renderer.renderTarget());
         else
             vinylRenderer_.releaseResources();
+        if (coverEffectUsesRenderer())
+            coverEffectRenderer_.createBrushes(renderer.renderTarget());
+        else
+            coverEffectRenderer_.releaseResources();
         updateVinylRotation();
         requestFrameAndFlush();
+    }
+
+    bool coverEffectUsesRenderer() const {
+        return albumCoverEffect_ == AlbumCoverEffect::Glow ||
+               albumCoverEffect_ == AlbumCoverEffect::Stack;
     }
 
     void setSpectrumBands(const std::array<float, TaskbarHost::kSpectrumBands>& bands) {
@@ -3090,9 +3891,17 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             adjustPosition();
 
         // 只对已有曲目之间的切换做入场动画；首次显示、同曲刷新和会话关闭保持即时提交。
+        // 悬浮窗口切歌直接替换内容，不做入场动画。
         setSongTransitionPending(songChanged && frame.visible && !isMinimalMode() &&
-                                 !isStoppedMode() && clientAnimations_ &&
+                                 !isStoppedMode() && clientAnimations_ && !isFloatingView() &&
                                  (!appearance_ || appearance_->songTransitionEnabled));
+        // 叠放卡片只在封面槽内换卡；沉浸整卡转场使用合成层快照，期间不再单独换卡。
+        if (songChanged && frame.visible && albumCoverEffect_ == AlbumCoverEffect::Stack &&
+            albumCoverVisible_ && clientAnimations_ && !isStoppedMode() &&
+            !(isSongTransitionPending() && usesSongContentTransition())) {
+            coverEffect_.startShuffle(monotonicNowMs());
+            requestFrame();
+        }
 
         const bool sceneTransitionInProgress =
             transition_.kind() == LyricTransitionKind::Scene && isLyricTransitionInProgress();
@@ -3206,6 +4015,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     D2D1_RECT_F horizontalResourceRect(float hostW, float hostH) const {
         if (hostW <= 0.0f || hostH <= 0.0f)
             return {};
+        if (embeddedResourceOnly()) {
+            const float resourceW =
+                std::min(resourceZoneWidth(), std::max(1.0f, hostW - 2.0f * kTextPadding));
+            return D2D1::RectF(kTextPadding, 0.0f, kTextPadding + resourceW, hostH);
+        }
         const float resourceW =
             embeddedResourceVisible()
                 ? std::min(resourceZoneWidth(), std::max(1.0f, hostW - kDockResourceRightPadding))
@@ -3315,8 +4129,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
         if (scene == DisplayScene::Idle || !spectrumVisible_ || backgroundWaveEnabled() ||
             integratedSpectrum())
-            return embeddedResourceExtra();
-        return spectrumContentWForScene(scene, hostW) + kTextPadding + embeddedResourceExtra();
+            return embeddedResourceExtra() + floatingToolsWidthDip();
+        return spectrumContentWForScene(scene, hostW) + kTextPadding + embeddedResourceExtra() +
+               floatingToolsWidthDip();
     }
 
     float rightSideExtraForScene(DisplayScene scene, float hostW = -1.0f) const {
@@ -3686,6 +4501,54 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         });
     }
 
+    // 封面图按封面槽尺寸的圆角裁剪缩放到 size；没有封面时画占位图。
+    void drawCoverImage(ID2D1DeviceContext* rt, float x, float y, float size, float slotSize,
+                        float radius, float opacity) {
+        const D2D1_RECT_F rect = D2D1::RectF(x, y, x + size, y + size);
+        if (cover_.bitmap() && coverClip_.Get() && coverLayer_.Get()) {
+            const float scale = slotSize > 0.0f ? size / slotSize : 1.0f;
+            rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), coverClip_.Get(),
+                                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                 D2D1::Matrix3x2F::Scale(scale, scale) *
+                                                     D2D1::Matrix3x2F::Translation(x, y),
+                                                 opacity),
+                          coverLayer_.Get());
+            rt->DrawBitmap(cover_.bitmap(), rect, 1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            rt->PopLayer();
+        } else {
+            drawFallbackCover(rt, rect, radius);
+        }
+    }
+
+    void drawAlbumCover(ID2D1DeviceContext* rt, float coverX, float coverY, float s,
+                        float radius) {
+        const COLORREF effectColor = media.hasDominantColor ? media.dominantColor : lyricColor_;
+        switch (albumCoverEffect_) {
+        case AlbumCoverEffect::Vinyl:
+            drawVinylCover(coverX, coverY, s);
+            return;
+        case AlbumCoverEffect::Glow:
+            coverEffectRenderer_.drawGlow(rt, D2D1::RectF(coverX, coverY, coverX + s, coverY + s),
+                                          radius, coverEffect_.glowLevel(), effectColor,
+                                          lightTheme_);
+            drawCoverImage(rt, coverX, coverY, s, s, radius, 1.0f);
+            return;
+        case AlbumCoverEffect::Stack: {
+            const auto stack = taskbar_detail::coverStackLayout(coverX, coverY, s,
+                                                                coverEffect_.shuffleProgress());
+            const float cardRadius = s > 0.0f ? radius * stack.frontSize / s : radius;
+            coverEffectRenderer_.drawStackBackCards(rt, stack, cardRadius, effectColor,
+                                                    lightTheme_);
+            drawCoverImage(rt, stack.cards[0].left, stack.cards[0].top, stack.frontSize, s,
+                           cardRadius, stack.frontOpacity);
+            return;
+        }
+        case AlbumCoverEffect::Default:
+            break;
+        }
+        drawCoverImage(rt, coverX, coverY, s, s, radius, 1.0f);
+    }
+
     void drawPlatformIcon(float coverX, float coverY, float s) {
         auto* rt = drawTarget();
         if (!rt || !albumCoverVisible_ || !platformIconVisible_ || !platformIconBmp.Get() ||
@@ -3734,6 +4597,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                     cancelTaskbarAttachRetry();
                     if (isSessionVisible() && !isStoppedMode())
                         registerAppBar();
+                } else if (isFloatingView()) {
+                    // 悬浮窗口是顶层窗口，Explorer 重启不影响它，只需按新任务栏刷新 Z 序。
+                    cancelTaskbarAttachRetry();
                 } else {
                     attachment_.reset();
                     if (!attachToTaskbar(hwnd))
@@ -3748,7 +4614,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 requestFrameAndFlush();
             } else {
                 attachment_.reset();
-                if (!isAppBarView())
+                if (!isDetachedView())
                     scheduleTaskbarAttachRetry();
             }
             return;
@@ -3763,6 +4629,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         resetImmersivePresence();
         attachment_.reset();
         floatingZOrderCooldownUntilMs_ = 0;
+        floating_.resetRuntime();
         // Explorer 强制退出时旧窗口可能没有走 WM_DESTROY，Shell 侧与本地的
         // AppBar 注册状态都必须按已失效处理，避免重建窗口跳过 ABM_NEW。
         appBar_.forget();
@@ -3781,7 +4648,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         drag_.clearPreview();
         publishedAnchorOptions_.clear();
         if (createWindow(inst, targetMonitorDeviceName_, viewMode_)) {
-            if (isAppBarView()) {
+            if (isDetachedView()) {
                 renderState_.setVisibilitySuppressed(false);
                 setPlacementStatus(TaskbarPlacementStatus::Safe);
             }
@@ -3802,12 +4669,20 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                                (compactTaskbarHeight_ - 2.0f) * 0.44f));
     }
 
+    int taskbarCrossMarginPixels() const {
+        const float taskbarHeight = dip(rcTaskbar_.bottom - rcTaskbar_.top);
+        const float marginDip = !isVerticalTaskbar() && taskbarHeight >= kCompactTaskbarHeightDip
+                                    ? kNativeTaskbarCrossMarginDip
+                                    : kTaskbarCrossMarginDip;
+        return std::max(2, (int)std::lround(marginDip * scale()));
+    }
+
     float verticalResourceWidthDip() const {
         if (!isVerticalTaskbar())
             return 0.0f;
         const int taskbarCross = taskbarCrossPixels(rcTaskbar_, taskbarEdge_);
         if (taskbarCross > 0) {
-            const int crossMargin = std::max(2, (int)std::lround(2.0f * scale()));
+            const int crossMargin = taskbarCrossMarginPixels();
             int crossPx = taskbarCross - crossMargin * 2;
             if (crossPx < 16)
                 crossPx = taskbarCross;
@@ -3896,7 +4771,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const float taskbarHeight = dip(rcTaskbar_.bottom - rcTaskbar_.top);
         const bool vertical = isVerticalTaskbar();
         const float compactHeight =
-            !vertical && !isAppBarView() && taskbarHeight > 0.0f &&
+            !vertical && !isDetachedView() && taskbarHeight > 0.0f &&
                     taskbarHeight < kCompactTaskbarHeightDip && height > 0.0f
                 ? height
                 : 0.0f;
@@ -3925,6 +4800,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return;
         recreateClockFormats();
         const float lyricPad = lyricGlow_ ? 6.0f : lyricOutline_ ? 4.0f : 2.0f;
+        const float lyricScale = floating_.lyricFontScale(isFloatingView());
         LyricFontSizes sizes;
         sizes.title = fitCompactFontSize(fluent::font_sizes::taskbar::base * 1.05f,
                                          (compactTaskbarHeight_ - 6.0f) * 1.05f / 1.97f,
@@ -3932,10 +4808,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         sizes.artist = fitCompactFontSize(fluent::font_sizes::taskbar::base * 0.92f,
                                           (compactTaskbarHeight_ - 6.0f) * 0.92f / 1.97f);
         sizes.lyric =
-            fitCompactFontSize(fontSize_ * fluent::font_sizes::taskbar::mainScale,
+            fitCompactFontSize(fontSize_ * fluent::font_sizes::taskbar::mainScale * lyricScale,
                                compactTaskbarHeight_ - lyricPad);
-        sizes.next = fontSize_ * fluent::font_sizes::taskbar::previewScale;
-        sizes.secondary = fontSize_ * 0.78f;
+        sizes.next = fontSize_ * fluent::font_sizes::taskbar::previewScale * lyricScale;
+        sizes.secondary = fontSize_ * 0.78f * lyricScale;
         typesetter_.setFactory(dwrite);
         typesetter_.recreateLyricFormats(fontFamily_, fontStyle_, fontWeight_, sizes);
         requestInvalidation(RenderInvalidation::Text);
@@ -3970,6 +4846,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                    (translationEnabled_ || romanizationEnabled_)) {
             context.extraScale = 0.78f;
             context.gapDip = 1.0f;
+        }
+        if (isFloatingBar()) {
+            const float barLyricScale = floating_.lyricFontScale(isFloatingView());
+            context.mainScale *= barLyricScale;
+            context.extraScale *= barLyricScale;
         }
         context.star = lyricStarEnabled(lyricEffectLayoutLine_);
         return context;
@@ -4007,6 +4888,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     void releaseDeviceResources() {
+        floatingRenderer_.discardDeviceResources();
         lyricEffectsRenderer_.discardDeviceResources();
         spectrum_.discardDeviceResources();
         cancelSceneWindowResize();
@@ -4022,6 +4904,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         brushLyricGlow_.Reset();
         brushLyricOutline_.Reset();
         vinylRenderer_.releaseResources();
+        coverEffectRenderer_.releaseResources();
         brushProgressBg_.Reset();
         brushBackground_.Reset();
         brushIdleWarm_.Reset();
@@ -4064,7 +4947,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             if (deviceGeneration_ != 0)
                 releaseDeviceResources();
             deviceGeneration_ = renderer.deviceGeneration();
-            if (viewMode_ == TaskbarViewMode::Immersive) {
+            if (viewMode_ == TaskbarViewMode::Immersive || isFloatingView()) {
                 const ULONGLONG now = GetTickCount64();
                 const float opacity = immersivePresenceOpacity(now);
                 renderer.setRootOpacity(opacity);
@@ -4087,11 +4970,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     void refreshTheme() {
         app_icon::applyTaskbarIcon(hwnd);
         updateBackdropSolidColor();
-        const bool light = !fluent::isDarkMode(fluent::ThemeTarget::Taskbar);
-        if (light != lightTheme_) {
-            lightTheme_ = light;
-            discardDeviceResources();
-        }
+        syncEffectiveTheme();
         // 媒体卡片属于普通悬浮窗，使用 Window 主题，而不是任务栏主题。
         mediaPopup.refreshTheme();
         if (isWindowVisible())
@@ -4215,6 +5094,16 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (romanizationEnabled_)
             return line.romanization;
         return {};
+    }
+
+    bool selectedSecondaryFromAi(const LyricLine& line) const {
+        if (compactTaskbarHeight_ > 0.0f)
+            return false;
+        if (translationEnabled_)
+            return line.translationAi;
+        if (romanizationEnabled_)
+            return line.romanizationAi;
+        return false;
     }
 
     bool useDoubleLineLyricsForLine(int lineIndex) const {
@@ -4432,15 +5321,18 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         lyricEffectLayoutLine_ = displayLine;
         std::wstring lyric;
         std::wstring secondary;
+        bool secondaryAiMarker = false;
         if (displayLine >= 0) {
             lyric = lines[(size_t)displayLine].text;
             secondary = selectedSecondary(lines[(size_t)displayLine]);
+            secondaryAiMarker = selectedSecondaryFromAi(lines[(size_t)displayLine]);
         } else {
             lyric = statusText;
         }
         LyricTextInput input;
         input.lyric = lyric;
         input.secondary = secondary;
+        input.secondaryAiMarker = secondaryAiMarker;
         input.doubleLine = doubleLineLyrics;
         input.vertical = isVerticalTaskbar();
         if (input.vertical) {
@@ -4531,7 +5423,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     bool hitAlbumCover(float clientX, float clientY, RECT* bounds = nullptr) const {
         if (!albumCoverVisible_ || !isSessionVisible() || isStoppedMode() || !onSourceOpen ||
             media.sourceAppUserModelId.empty() || scene_ == DisplayScene::Idle ||
-            scene_ == DisplayScene::NoPlayback || drag_.dragging())
+            scene_ == DisplayScene::NoPlayback || drag_.dragging() || floatingIslandShrunk())
             return false;
         float x = embeddedResourceLeftOffset() + kCoverPadding;
         float y = kCoverPadding;
@@ -4584,14 +5476,18 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         int height = 0;
         clientPixelSize(width, height);
         const float widthDip = dip(width);
+        // 竖向胶囊底端留给锁定与设置按钮，内容布局只使用其上方的长度。
+        const float heightDip = std::max(0.0f, dip(height) - floatingToolsWidthDip());
         const float resourceHeight =
             resourceMonitoringEnabled() ? resourcePanel_.verticalHeight(widthDip) : 0.0f;
         return taskbar_detail::verticalLayout(
-            widthDip, dip(height), scene_, albumCoverVisible_,
+            widthDip, heightDip, scene_, albumCoverVisible_,
             hovered && controlsOnHover_ && hoverControlStyle_ == HoverControlStyle::Inline,
             media.canSwitchSource, resourceHeight, songInfoVisible_,
             resourcePanel_.visibility().placement, verticalResourceOnly(),
-            inlineProgressAvailable());
+            inlineProgressAvailable(),
+            isFloatingView() ? taskbar_detail::kVerticalBaseLengthDip
+                             : embeddedBaseLengthDip(true));
     }
 
     bool pinnedInlineControlsConfigured() const {
@@ -4711,12 +5607,21 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     // 每个字的过渡快慢随其时长自然变化，且同步误差有界（约 τ）。
     // SMTC 锚点校正造成的目标抖动经低通后不再闪烁；非自然切换或大幅 seek 直接对齐，
     // 自然转场中的新行则从首字平滑追赶真实位置。暂停时保留已绘制的高亮。
-    float karaokeSmoothStep(const LyricLine&) {
-        return karaoke_.advance(currentLine, typesetter_.resources().lyricLayout_.Get(),
-                                positionMs_, clientAnimations_ && media.playing,
-                                isLyricTransitionActive(),
-                                monotonicNowMs());
+    // 每帧只在排版完成后推进一次，同一帧内的多次绘制（含合成层快照）读取同一结果。
+    void advanceKaraokeFrame() {
+        if (!karaokeLine())
+            return;
+        karaoke_.advance(currentLine, typesetter_.resources().lyricLayout_.Get(), positionMs_,
+                         clientAnimations_ && media.playing, isLyricTransitionActive(),
+                         monotonicNowMs());
     }
+
+    // 当前行按逐字双色绘制的条件；进度取本帧 advanceKaraokeFrame 的结果。
+    bool karaokeFillActive() const {
+        return karaokeLine() && brushLyric_.Get() && brushLyricDim_.Get();
+    }
+
+    float karaokeFillX() const { return karaoke_.progressForLine(currentLine); }
 
     // ---------- 图标几何 ----------
 
@@ -4761,7 +5666,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         LayoutMetrics layout = layoutMetrics(pxW, pxH);
         if (layout.w <= 0.0f || layout.h <= 0.0f)
             return false;
-        const float controlsW = std::max(1.0f, layout.rightW - embeddedResourceRightExtra());
+        const float controlsW = std::max(
+            1.0f, layout.rightW - embeddedResourceRightExtra() - floatingToolsWidthDip());
         taskbar_detail::layoutInlineHoverControls(layout.leftW, controlsW, layout.h, media.canRepeat,
                                                   media.canSwitchSource, centers, cy, r,
                                                   inlineProgressAvailable());
@@ -4908,7 +5814,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                     const auto color = brushHover_->GetColor();
                     auto fill = color;
                     if (immersiveControlPressed_ == i)
-                        fill.a = std::min(1.0f, color.a * 1.8f);
+                        fill.a = std::min(1.0f, color.a * kPressedFillAlphaScale);
                     brushHover_->SetColor(fill);
                     const float half = r + 4.0f;
                     const float corner = std::min(6.0f, half * 0.4f);
@@ -4964,7 +5870,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const auto color = brushHover_->GetColor();
         auto fill = color;
         if (pressed)
-            fill.a = std::min(1.0f, color.a * 1.8f);
+            fill.a = std::min(1.0f, color.a * kPressedFillAlphaScale);
         brushHover_->SetColor(fill);
         const float half = radius + 2.0f;
         const float corner = std::min(6.0f, half * 0.4f);
@@ -5115,6 +6021,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     bool pointInPinnedControlsZone(float clientX, float clientY) const {
+        if (floatingIslandShrunk())
+            return false;
         const auto pinned = pinnedInlineControlsLayout();
         if (!pinned.active())
             return false;
@@ -5288,6 +6196,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
     void prepareForExternalPopup() {
         cancelImmersiveYield();
+        hoverTip_.hide();
         volumeHover_ = false;
         immersiveControlHover_ = -1;
         volumePopup_.onAnchorLeave();
@@ -5444,13 +6353,14 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         startImmersivePresenceTimer();
     }
 
-    // 鼠标离开任务栏且没有按住按键（例如正往任务栏按钮上拖放文件）时才恢复。
-    bool immersiveCursorAwayFromTaskbar() const {
+    // 鼠标离开任务栏（悬浮模式为窗口原位置）且没有按住按键（例如正往下方拖放文件）时才恢复。
+    bool presenceCursorAway() const {
         POINT cursor{};
         if (!GetCursorPos(&cursor))
             return false;
-        RECT taskbarRect{};
-        if (taskbar_ && GetWindowRect(taskbar_, &taskbarRect) && PtInRect(&taskbarRect, cursor))
+        const HWND anchor = isFloatingView() ? hwnd : taskbar_;
+        RECT anchorRect{};
+        if (anchor && GetWindowRect(anchor, &anchorRect) && PtInRect(&anchorRect, cursor))
             return false;
         for (const int button : {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON}) {
             if ((GetAsyncKeyState(button) & 0x8000) != 0)
@@ -5460,12 +6370,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     void onImmersivePresenceTimer() {
-        if (viewMode_ != TaskbarViewMode::Immersive) {
+        if (viewMode_ != TaskbarViewMode::Immersive && !floatingPeekAvailable()) {
             resetImmersivePresence();
             return;
         }
         const bool away =
-            presence_.phase() == ImmersivePresence::Hidden && immersiveCursorAwayFromTaskbar();
+            presence_.phase() == ImmersivePresence::Hidden && presenceCursorAway();
         switch (presence_.advance(GetTickCount64(), away)) {
         case TaskbarPresence::Action::Hide:
             finishImmersiveHide();
@@ -5573,7 +6483,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     int hitInlineControl(float x, float y) const {
-        if (isExpandedView())
+        if (isExpandedView() || floatingIslandShrunk())
             return -1;
         if (!isVerticalTaskbar() && pinnedInlineControlsLayout().active())
             return hitPinnedInlineControl(x, y);
@@ -5623,7 +6533,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
     bool hitSourceWheelArea(float x, float y) const {
         if (!media.canSwitchSource || !onControl || isExpandedView() || drag_.pressed() ||
-            scene_ == DisplayScene::Idle || scene_ == DisplayScene::NoPlayback)
+            scene_ == DisplayScene::Idle || scene_ == DisplayScene::NoPlayback ||
+            floatingIslandShrunk())
             return false;
         const bool cardStyle = hoverControlStyle_ == HoverControlStyle::Popup &&
                                mediaPopupEnabledForScene();
@@ -5925,6 +6836,15 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         requestFrameAndFlush();
     }
 
+    void setLyricEasterEggs(bool on) {
+        if (lyricEasterEggs_ == on)
+            return;
+        lyricEasterEggs_ = on;
+        clearLyricEffectGeometry();
+        syncLyricEffectClock(positionMs_, media.playing, true);
+        requestFrameAndFlush();
+    }
+
     bool lyricEffectsAnimating() const {
         lyricEffectsRenderer_.setContext(lyricEffectsContext());
         return lyricEffectsRenderer_.lyricEffectsAnimating();
@@ -6116,10 +7036,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                           outgoingVerticalLyricColumns_, oldY, outgoingSecondaryScrollOffset_,
                           1.0f - transition.fadeOut, false);
 
-            const LyricLine* incomingLine = !idleScene ? karaokeLine() : nullptr;
-            const bool incomingKaraoke = incomingLine && brushLyric_.Get() && brushLyricDim_.Get();
-            const float incomingKaraokeX =
-                incomingKaraoke ? karaokeSmoothStep(*incomingLine) : 0.0f;
+            const bool incomingKaraoke = !idleScene && karaokeFillActive();
+            const float incomingKaraokeX = incomingKaraoke ? karaokeFillX() : 0.0f;
             drawLine(typesetter_.resources().verticalLyricLayout_.Get(),
                      &typesetter_.resources().verticalLyricParts_, verticalLyricWidth_,
                      verticalLyricHeight_, verticalLyricColumns_, newY, scroll_.lyric(),
@@ -6132,9 +7050,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                           newY, scroll_.secondary(), transition.fadeIn, true);
         } else if (typesetter_.resources().verticalLyricLayout_.Get() ||
                    !typesetter_.resources().verticalLyricParts_.empty()) {
-            const LyricLine* currentLine = !idleScene ? karaokeLine() : nullptr;
-            const bool karaoke = currentLine && brushLyric_.Get() && brushLyricDim_.Get();
-            const float karaokeX = karaoke ? karaokeSmoothStep(*currentLine) : 0.0f;
+            const bool karaoke = !idleScene && karaokeFillActive();
+            const float karaokeX = karaoke ? karaokeFillX() : 0.0f;
             drawLine(typesetter_.resources().verticalLyricLayout_.Get(),
                      &typesetter_.resources().verticalLyricParts_, verticalLyricWidth_,
                      verticalLyricHeight_, verticalLyricColumns_, layout.lyricY, scroll_.lyric(),
@@ -6275,11 +7192,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                                        ? outgoingY + outgoingLyricHeight_ + kLyricPreviewGap
                                        : coreY - travel;
             float incomingY = incomingStartY + (coreY - incomingStartY) * movementT;
-            const LyricLine* incomingLine = karaokeLine();
-            bool incomingKaraoke = incomingLine && brushLyric_.Get() && brushLyricDim_.Get();
+            bool incomingKaraoke = karaokeFillActive();
             ID2D1Brush* incomingBrush =
                 incomingKaraoke ? static_cast<ID2D1Brush*>(brushLyricDim_.Get()) : coreBrush;
-            float incomingProgX = incomingKaraoke ? karaokeSmoothStep(*incomingLine) : 0.0f;
+            float incomingProgX = incomingKaraoke ? karaokeFillX() : 0.0f;
             float incomingScale = kLyricPreviewScale + (1.0f - kLyricPreviewScale) * movementT;
             // y 是主字号布局的位置；缩小时校正半个缩放差，使视觉中心跟随位移而不跳动。
             float scaledIncomingY = incomingY - lyricHeight_ * (1.0f - incomingScale) * 0.5f;
@@ -6320,9 +7236,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
 
         // 核心行仍保留原有逐字高亮；下一行只作为低透明度预览，不参与逐字填充。
-        const LyricLine* curLine = karaokeLine();
-        bool karaoke = curLine && brushLyric_.Get() && brushLyricDim_.Get();
-        float progX = karaoke ? karaokeSmoothStep(*curLine) : 0.0f;
+        bool karaoke = karaokeFillActive();
+        float progX = karaoke ? karaokeFillX() : 0.0f;
         drawLyricScrollingText(
             typesetter_.resources().lyricLayout_.Get(), lyricWidth_, lyricHeight_, lyricAreaW,
             lyricAreaX, coreY, scroll_.lyric(),
@@ -6393,11 +7308,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             incomingEffects && lyricOutline_ ? brushLyricOutline_.Get() : nullptr;
         ID2D1Brush* incomingGlow = incomingEffects && lyricGlow_ ? brushLyricGlow_.Get() : nullptr;
 
-        const LyricLine* incomingLine = scene_ == DisplayScene::Lyrics ? karaokeLine() : nullptr;
-        const bool incomingKaraoke = incomingLine && brushLyric_.Get() && brushLyricDim_.Get();
+        const bool incomingKaraoke = scene_ == DisplayScene::Lyrics && karaokeFillActive();
         if (incomingKaraoke)
             incomingBrush = brushLyricDim_.Get();
-        const float incomingProgX = incomingKaraoke ? karaokeSmoothStep(*incomingLine) : 0.0f;
+        const float incomingProgX = incomingKaraoke ? karaokeFillX() : 0.0f;
 
         rt->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, w, h), D2D1_ANTIALIAS_MODE_ALIASED);
         drawLyricScrollingTextAligned(
@@ -6536,13 +7450,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         ID2D1Brush* karaokeBrush = nullptr;
         float karaokeX = 0.0f;
         if (!outgoing) {
-            const LyricLine* incomingLine = karaokeLine();
-            const bool incomingKaraoke = incomingLine && brushLyric_.Get() && brushLyricDim_.Get();
+            const bool incomingKaraoke = karaokeFillActive();
             mainBrush =
                 incomingKaraoke ? static_cast<ID2D1Brush*>(brushLyricDim_.Get()) : mainBrush;
             if (incomingKaraoke) {
                 karaokeBrush = brushLyric_.Get();
-                karaokeX = karaokeSmoothStep(*incomingLine);
+                karaokeX = karaokeFillX();
             }
             mainOffset = scroll_.lyric();
             secondaryOffset = scroll_.secondary();
@@ -6614,6 +7527,14 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         // transitionLayers_，否则会把正在滑入的歌曲快照替换掉。
         if (songContentTransition_ && songContentTransition_->compositorLayer)
             return;
+        // 灵动岛变形期间内容整体淡入淡出，合成层快照无法跟随透明度，改走 D2D 路径。
+        if (floatingIslandShrunk()) {
+            if (isLyricDCompActive() || isLyricDCompEndRequested()) {
+                renderer.clearTransitionLayers();
+                clearLyricDCompState();
+            }
+            return;
+        }
         if ((isVerticalTaskbar() && isLyricDCompActive()) || isLyricDCompEndRequested() ||
             (showControls && isLyricDCompActive()) || (isLyricDCompActive() && karaokeLine())) {
             renderer.clearTransitionLayers();
@@ -6651,23 +7572,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const float coverX = embeddedResourceLeftOffset() + kCoverPadding;
         const float coverY = (h - s) * 0.5f;
         if (albumCoverVisible_ && !idleScene) {
-            if (albumCoverEffect_ == AlbumCoverEffect::Vinyl) {
-                drawVinylCover(coverX, coverY, s);
-            } else {
-                const D2D1_RECT_F coverRect = D2D1::RectF(coverX, coverY, coverX + s, coverY + s);
-                if (cover_.bitmap() && coverClip_.Get() && coverLayer_.Get()) {
-                    contentRt->PushLayer(
-                        D2D1::LayerParameters1(D2D1::InfiniteRect(), coverClip_.Get(),
-                                               D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                               D2D1::Matrix3x2F::Translation(coverX, coverY)),
-                        coverLayer_.Get());
-                    contentRt->DrawBitmap(cover_.bitmap(), coverRect, 1.0f,
-                                          D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                    contentRt->PopLayer();
-                } else {
-                    drawFallbackCover(contentRt, coverRect, 4.0f);
-                }
-            }
+            drawAlbumCover(contentRt, coverX, coverY, s, 4.0f);
             // 平台图标必须在封面之后绘制，保证它位于专辑封面的最顶层。
             drawPlatformIcon(coverX, coverY, s);
         }
@@ -6718,14 +7623,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                     // 位移使用平滑的 ease-in-out，避免一开始就冲得太快。
                     const LyricTransitionSample transition = lyricTransitionSample();
                     const float movementT = transition.movement;
-                    const LyricLine* incomingLine = karaokeLine();
-                    const bool incomingKaraoke =
-                        incomingLine && brushLyric_.Get() && brushLyricDim_.Get();
+                    const bool incomingKaraoke = karaokeFillActive();
                     ID2D1Brush* incomingBrush = incomingKaraoke
                                                     ? static_cast<ID2D1Brush*>(brushLyricDim_.Get())
                                                     : primaryBrush;
-                    const float incomingProgX =
-                        incomingKaraoke ? karaokeSmoothStep(*incomingLine) : 0.0f;
+                    const float incomingProgX = incomingKaraoke ? karaokeFillX() : 0.0f;
                     const float outgoingPreviewH =
                         transition_.outgoingDoubleLine() &&
                                 typesetter_.resources().outgoingNextLyricLayout_.Get()
@@ -6796,9 +7698,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 } else {
                     // 逐字高亮：当前行有逐字时间轴且歌词布局对应该行时，
                     // 整行先画未播放色，再按像素进度裁剪出已唱区域画已播放色
-                    const LyricLine* curLine = karaokeLine();
-                    const bool karaoke = curLine && brushLyric_.Get() && brushLyricDim_.Get();
-                    const float progX = karaoke ? karaokeSmoothStep(*curLine) : 0.0f;
+                    const bool karaoke = karaokeFillActive();
+                    const float progX = karaoke ? karaokeFillX() : 0.0f;
                     drawLyricScrollingText(
                         typesetter_.resources().lyricLayout_.Get(), lyricWidth_, lyricHeight_,
                         lyricAreaW, lyricAreaX, h * 0.5f - lyricBlockH * 0.5f, scroll_.lyric(),
@@ -6822,8 +7723,36 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     D2D1_ROUNDED_RECT taskbarBackgroundRect(float w, float h) const {
-        const float radius = std::min(kCornerRadius, w * 0.5f);
+        const float radius = isFloatingView() ? floating_.cornerRadius(isFloatingView(), w, h)
+                                              : std::min({kCornerRadius, w * 0.5f, h * 0.5f});
         return D2D1_ROUNDED_RECT{D2D1::RectF(0.0f, 0.0f, w, h), radius, radius};
+    }
+
+    ID2D1PathGeometry* currentFloatingIslandGeometry(float w, float h) {
+        if (!floatingIslandShrunk())
+            return nullptr;
+        return floatingRenderer_.ensureIslandGeometry(
+            renderer.d2d(), w, h, floating_.islandProgress(), floating_.islandDockEdge());
+    }
+
+    // 背景不透明度按样式分别保存；歌词条悬停或拖动时临时提高，贴边胶囊展开期间按进度变形。
+    void drawFloatingPanel(ID2D1DeviceContext* rt, const D2D1_ROUNDED_RECT& bg) {
+        if (!isFloatingView())
+            return;
+        floatingRenderer_.drawPanel({
+            .rt = rt,
+            .factory = renderer.d2d(),
+            .brushBackground = brushBackground_.Get(),
+            .rounded = &bg,
+            .widthDip = bg.rect.right,
+            .heightDip = bg.rect.bottom,
+            .scale = scale(),
+            .alpha = floatingPanelAlpha(),
+            .lightTheme = lightTheme_,
+            .islandShrunk = floatingIslandShrunk(),
+            .islandProgress = floating_.islandProgress(),
+            .islandDockEdge = floating_.islandDockEdge(),
+        });
     }
 
     void drawTaskbarDynamicBackground(float w, float h) {
@@ -6854,6 +7783,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
         rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
         const D2D1_ROUNDED_RECT bg = taskbarBackgroundRect(w, h);
+        ID2D1PathGeometry* islandMask = currentFloatingIslandGeometry(w, h);
+        drawFloatingPanel(rt, bg);
         if (isAppBarView() && brushBackground_.Get()) {
             // 扩展模式会在下方提前返回；Dock 面向工作区的一侧要在此处绘制分隔线。
             const bool appDark = fluent::isWindowsAppDarkMode();
@@ -6871,9 +7802,13 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
 
         if (coverBlurChain && coverLayer_.Get() && brushBackground_.Get()) {
-            ID2D1RoundedRectangleGeometry* clip = nullptr;
-            if (auto* factory = renderer.d2d())
-                factory->CreateRoundedRectangleGeometry(bg, &clip);
+            ID2D1Geometry* clip = islandMask;
+            Microsoft::WRL::ComPtr<ID2D1RoundedRectangleGeometry> roundedClip;
+            if (!clip) {
+                if (auto* factory = renderer.d2d())
+                    factory->CreateRoundedRectangleGeometry(bg, roundedClip.GetAddressOf());
+                clip = roundedClip.Get();
+            }
             if (clip) {
                 rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), clip,
                                                      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
@@ -6882,21 +7817,40 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                               coverLayer_.Get());
                 rt->DrawImage(coverBlurChain, D2D1::Point2F(0.0f, 0.0f));
                 rt->PopLayer();
-                clip->Release();
                 brushBackground_->SetColor(lightTheme_ ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.45f)
                                                        : D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.45f));
-                rt->FillRoundedRectangle(bg, brushBackground_.Get());
+                if (islandMask)
+                    rt->FillGeometry(islandMask, brushBackground_.Get());
+                else
+                    rt->FillRoundedRectangle(bg, brushBackground_.Get());
             }
         } else if (background_ == TaskbarBackground::Solid && brushBackground_.Get()) {
             brushBackground_->SetColor(lightTheme_ ? D2D1::ColorF(0.97f, 0.97f, 0.97f, 0.85f)
                                                    : D2D1::ColorF(0.13f, 0.13f, 0.13f, 0.85f));
-            rt->FillRoundedRectangle(bg, brushBackground_.Get());
+            if (islandMask)
+                rt->FillGeometry(islandMask, brushBackground_.Get());
+            else
+                rt->FillRoundedRectangle(bg, brushBackground_.Get());
         }
 
         if (!isExpandedView()) {
-            rt->FillRoundedRectangle(bg, brushBg_.Get());
-            if (mouseOver_ && brushHover_.Get())
-                rt->FillRoundedRectangle(bg, brushHover_.Get());
+            if (islandMask)
+                rt->FillGeometry(islandMask, brushBg_.Get());
+            else
+                rt->FillRoundedRectangle(bg, brushBg_.Get());
+            if (mouseOver_ && brushHover_.Get() && !floatingIslandShrunk()) {
+                const auto color = brushHover_->GetColor();
+                auto fill = color;
+                if (drag_.pressed() && !drag_.dragging() && inlineControlHover_ < 0 &&
+                    GetCapture() == hwnd)
+                    fill.a = std::min(1.0f, color.a * kPressedFillAlphaScale);
+                brushHover_->SetColor(fill);
+                if (islandMask)
+                    rt->FillGeometry(islandMask, brushHover_.Get());
+                else
+                    rt->FillRoundedRectangle(bg, brushHover_.Get());
+                brushHover_->SetColor(color);
+            }
         }
 
         if (progressBackgroundActive() && brushProgressBg_.Get() && media.durationMs > 0) {
@@ -6914,8 +7868,16 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                                              : std::min({bg.radiusX, fillExtent * 0.5f, h * 0.5f});
                 const D2D1_RECT_F fillRect = vertical ? D2D1::RectF(0.0f, 0.0f, w, fillExtent)
                                                       : D2D1::RectF(0.0f, 0.0f, fillExtent, h);
-                rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, fillRadius, fillRadius),
-                                         brushProgressBg_.Get());
+                if (islandMask) {
+                    rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), islandMask),
+                                  nullptr);
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, fillRadius, fillRadius),
+                                             brushProgressBg_.Get());
+                    rt->PopLayer();
+                } else {
+                    rt->FillRoundedRectangle(D2D1::RoundedRect(fillRect, fillRadius, fillRadius),
+                                             brushProgressBg_.Get());
+                }
             }
         }
 
@@ -6936,7 +7898,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 immersiveLayerActive && songContentTransition_->finishRequested;
             if (finishSongContent)
                 clearImmersiveSongContentTransition();
-            if (startSongTransition && !finishSongContent) {
+            // 悬浮窗口不做切歌入场动画；根视觉透明度还承载锁定悬停的显隐过渡，不能被复位。
+            if (startSongTransition && !finishSongContent && !isFloatingView()) {
                 // 展开视图的根视觉只承载沉浸模式显隐过渡，切歌不能把它复位。
                 if (!isExpandedView())
                     resetRootVisual();
@@ -6995,29 +7958,21 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         rt->BeginDraw();
         rt->SetTransform(D2D1::Matrix3x2F::Identity());
         drawTaskbarBackground(w, h, h, true, coverBlurChain);
+        // 竖向胶囊从灵动岛展开的后半段：外形已在背景中变形，完整内容随进度淡入并按梯形裁剪。
+        const float islandContentAlpha = floating_.islandFadeInAlpha(isFloatingView());
+        ID2D1PathGeometry* islandMask = currentFloatingIslandGeometry(w, h);
+        const bool islandContentFade = islandContentAlpha < 1.0f;
+        if (islandContentFade)
+            rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), islandMask,
+                                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                 D2D1::Matrix3x2F::Identity(), islandContentAlpha),
+                          nullptr);
 
         const bool playbackScene =
             scene_ != DisplayScene::Idle && scene_ != DisplayScene::NoPlayback;
         if (layout.coverSize > 0.0f && playbackScene) {
             const float s = layout.coverSize;
-            if (albumCoverEffect_ == AlbumCoverEffect::Vinyl) {
-                drawVinylCover(layout.coverX, layout.coverY, s);
-            } else {
-                const D2D1_RECT_F coverRect =
-                    D2D1::RectF(layout.coverX, layout.coverY, layout.coverX + s, layout.coverY + s);
-                if (cover_.bitmap() && coverClip_.Get() && coverLayer_.Get()) {
-                    rt->PushLayer(D2D1::LayerParameters1(
-                                      D2D1::InfiniteRect(), coverClip_.Get(),
-                                      D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                      D2D1::Matrix3x2F::Translation(layout.coverX, layout.coverY)),
-                                  coverLayer_.Get());
-                    rt->DrawBitmap(cover_.bitmap(), coverRect, 1.0f,
-                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                    rt->PopLayer();
-                } else {
-                    drawFallbackCover(rt, coverRect, std::min(4.0f, s * 0.18f));
-                }
-            }
+            drawAlbumCover(rt, layout.coverX, layout.coverY, s, std::min(4.0f, s * 0.18f));
             drawPlatformIcon(layout.coverX, layout.coverY, layout.coverSize);
         }
 
@@ -7054,6 +8009,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (layout.resources.bottom > layout.resources.top && ensureResourceFormat())
             resourcePanel_.drawVertical(rt, typesetter_.resources().fmtResource_.Get(),
                                         brushText_.Get(), layout.resources);
+        drawFloatingTools(rt);
+        if (islandContentFade)
+            rt->PopLayer();
 
         return finishTaskbarFrame(rt->EndDraw());
     }
@@ -7120,6 +8078,24 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (currentHeight > 0)
             syncCompactTaskbarLayout(currentHeight);
 
+        // 灵动岛展开/收起：窗口几何随进度插值，统一经 applyWindowPlacement 去重并延后锚点更新。
+        if (floatingIslandAnimating()) {
+            cancelSceneWindowResize();
+            const auto step = floating_.advanceIsland(isFloatingView(), monotonicNowMs(),
+                                                      drag_.dragging(),
+                                                      taskbar_detail::SceneTransition::kDurationMs);
+            bool placementReady = false;
+            if (step.changed) {
+                WindowPlacement placement;
+                if (calculateFloatingPlacement(placement)) {
+                    applyWindowPlacement(placement, false, true, step.finished);
+                    placementReady = true;
+                }
+            }
+            if (step.finished)
+                onFloatingIslandAnimationFinished(step.expanded, placementReady);
+        }
+
         if (isExpandedView() && isSceneResizeActive())
             cancelSceneWindowResize();
         if (isSceneResizeActive() && !isLyricTransitionPending())
@@ -7175,7 +8151,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         // 避免把本帧刚处理的尺寸/字体失效错误地留到下一帧。
         const InvalidationSnapshot invalidation = renderState_.beginInvalidation();
 
-        if (drag_.dragging()) {
+        // 悬浮模式拖动的是窗口本身，继续绘制正常内容，不使用任务栏锚点预览。
+        if (drag_.dragging() && !isFloatingView()) {
             if (isInvalidated(RenderInvalidation::Text) ||
                 isInvalidated(RenderInvalidation::SongInfo))
                 buildTextLayouts(0.0f, 0.0f);
@@ -7206,10 +8183,16 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (isInvalidated(RenderInvalidation::PlatformIcon))
             decodePlatformIcon();
 
+        if (floating_.islandCollapsedHalf(isFloatingView())) {
+            renderFloatingIsland(dip(pxW), dip(pxH), invalidation);
+            return;
+        }
+
         if (vertical) {
             if (isInvalidated(RenderInvalidation::Text) ||
                 isInvalidated(RenderInvalidation::SongInfo))
                 buildTextLayouts(0.0f, 0.0f);
+            advanceKaraokeFrame();
             if (isLyricDCompActive() || isLyricDCompEndRequested()) {
                 renderer.clearTransitionLayers();
                 clearLyricDCompState();
@@ -7235,6 +8218,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
 
         if (isInvalidated(RenderInvalidation::Text) || isInvalidated(RenderInvalidation::SongInfo))
             buildTextLayouts(leftW, rightW);
+        advanceKaraokeFrame();
 
         const LyricArea lyricArea = lyricAreaForScene(scene_, logicalPxW, logicalPxH);
         const float lyricAreaX = lyricArea.x;
@@ -7290,6 +8274,15 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         rt->SetTransform(D2D1::Matrix3x2F::Identity());
         // 背景、进度和动态底图由横竖两种布局共用，避免后续修复只落在一条路径。
         drawTaskbarBackground(w, h, lyricAreaX + lyricAreaW, false, coverBlurChain);
+        // 灵动岛展开后半段：外形已在背景中变形，完整内容随进度淡入并按梯形裁剪。
+        const float islandContentAlpha = floating_.islandFadeInAlpha(isFloatingView());
+        ID2D1PathGeometry* islandMask = currentFloatingIslandGeometry(w, h);
+        const bool islandContentFade = islandContentAlpha < 1.0f;
+        if (islandContentFade)
+            rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), islandMask,
+                                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                 D2D1::Matrix3x2F::Identity(), islandContentAlpha),
+                          nullptr);
 
         if (backgroundSpectrum) {
             const float waveX = infoStartX();
@@ -7329,23 +8322,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             float coverX = songContentLeft + kCoverPadding;
             float coverY = (h - s) * 0.5f;
             if (albumCoverVisible_ && !idleScene) {
-                if (albumCoverEffect_ == AlbumCoverEffect::Vinyl) {
-                    drawVinylCover(coverX, coverY, s);
-                } else {
-                    D2D1_RECT_F coverRect = D2D1::RectF(coverX, coverY, coverX + s, coverY + s);
-                    if (cover_.bitmap() && coverClip_.Get() && coverLayer_.Get()) {
-                        rt->PushLayer(
-                            D2D1::LayerParameters1(D2D1::InfiniteRect(), coverClip_.Get(),
-                                                   D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                                   D2D1::Matrix3x2F::Translation(coverX, coverY)),
-                            coverLayer_.Get());
-                        rt->DrawBitmap(cover_.bitmap(), coverRect, 1.0f,
-                                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-                        rt->PopLayer();
-                    } else {
-                        drawFallbackCover(rt, coverRect, 4.0f);
-                    }
-                }
+                drawAlbumCover(rt, coverX, coverY, s, 4.0f);
                 // 平台图标必须在封面之后绘制，保证它位于专辑封面的最顶层。
                 drawPlatformIcon(coverX, coverY, s);
             }
@@ -7396,14 +8373,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                         // 位移使用平滑的 ease-in-out，避免一开始就冲得太快。
                         const LyricTransitionSample transition = lyricTransitionSample();
                         const float movementT = transition.movement;
-                        const LyricLine* incomingLine = karaokeLine();
-                        bool incomingKaraoke =
-                            incomingLine && brushLyric_.Get() && brushLyricDim_.Get();
+                        bool incomingKaraoke = karaokeFillActive();
                         ID2D1Brush* incomingBrush =
                             incomingKaraoke ? static_cast<ID2D1Brush*>(brushLyricDim_.Get())
                                             : primaryBrush;
-                        const float incomingProgX =
-                            incomingKaraoke ? karaokeSmoothStep(*incomingLine) : 0.0f;
+                        const float incomingProgX = incomingKaraoke ? karaokeFillX() : 0.0f;
                         const float outgoingPreviewH =
                             transition_.outgoingDoubleLine() &&
                                     typesetter_.resources().outgoingNextLyricLayout_.Get()
@@ -7475,9 +8449,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                     } else {
                         // 逐字高亮：当前行有逐字时间轴且歌词布局对应该行时，
                         // 整行先画未播放色，再按像素进度裁剪出已唱区域画已播放色
-                        const LyricLine* curLine = karaokeLine();
-                        bool karaoke = curLine && brushLyric_.Get() && brushLyricDim_.Get();
-                        float progX = karaoke ? karaokeSmoothStep(*curLine) : 0.0f;
+                        bool karaoke = karaokeFillActive();
+                        float progX = karaoke ? karaokeFillX() : 0.0f;
                         drawLyricScrollingText(
                             typesetter_.resources().lyricLayout_.Get(), lyricWidth_, lyricHeight_,
                             lyricAreaW, lyricAreaX, lyricY, scroll_.lyric(),
@@ -7504,6 +8477,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         // Idle 内容先绘制每日一言，再把宠物放到内容层上方，保证两者同时可见。
         if (isExpandedView() && idleScene)
             drawDockPet(w, h, leftW);
+        drawFloatingTools(rt);
+        if (islandContentFade)
+            rt->PopLayer();
 
         HRESULT frameHr = rt->EndDraw();
         // 合成器继续负责转场位移，只刷新其中的动态歌词内容，不重启动画。
@@ -7631,11 +8607,20 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             input.verticalExtent = verticalLyricHeight_ > 0.0f ? verticalLyricHeight_ : lyricWidth_;
             input.verticalSecondaryExtent = verticalLyricColumns_.secondaryHeight;
             input.showControls = layout.showControls;
+            if (floating_.islandCollapsedHalf(isFloatingView())) {
+                input.area = floating_.islandLyricWidth(isFloatingView(), dip(width), dip(height));
+                input.showControls = false;
+                input.showInlineControls = false;
+            }
         } else {
             const auto layout = layoutMetrics(width, height);
             input.areaValid = layout.w > 0.0f && layout.h > 0.0f;
             input.infoWidth = std::max(1.0f, layout.leftW - infoStartX() - kTextPadding);
             input.area = lyricAreaForScene(scene_, width, height).w;
+            if (floating_.islandCollapsedHalf(isFloatingView())) {
+                input.area = floating_.islandLyricWidth(isFloatingView(), dip(width), dip(height));
+                input.showInlineControls = false;
+            }
         }
         scroll_.advance(input);
     }
@@ -7645,6 +8630,24 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                            albumCoverEffect_ == AlbumCoverEffect::Vinyl && albumCoverVisible_ &&
                                clientAnimations_))
             requestFrame();
+    }
+
+    void updateCoverEffectAnimation() {
+        const bool animated = albumCoverVisible_ && clientAnimations_;
+        if (!animated || albumCoverEffect_ != AlbumCoverEffect::Stack)
+            coverEffect_.stopShuffle();
+        if (coverEffect_.advance(monotonicNowMs(), media.playing,
+                                 animated && albumCoverEffect_ == AlbumCoverEffect::Glow))
+            requestFrame();
+    }
+
+    // 呼吸光晕在播放中持续变化，叠放卡片只在换卡期间变化。
+    bool coverEffectAnimating() const {
+        if (!clientAnimations_ || !albumCoverVisible_)
+            return false;
+        if (albumCoverEffect_ == AlbumCoverEffect::Glow)
+            return media.playing;
+        return albumCoverEffect_ == AlbumCoverEffect::Stack && coverEffect_.shuffling();
     }
 
     // ---------- 事件 ----------
@@ -7700,6 +8703,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return true;
         if (isSceneResizeActive())
             return true;
+        if (floatingIslandAnimating())
+            return true;
         if (songContentTransition_ && !songContentTransition_->compositorLayer)
             return true;
         if (taskbarDynamicBackgroundAnimating() || backgroundWaveAnimating())
@@ -7715,6 +8720,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return true;
         if (media.playing && clientAnimations_ && albumCoverVisible_ &&
             albumCoverEffect_ == AlbumCoverEffect::Vinyl && !songLayerActive)
+            return true;
+        if (coverEffectAnimating() && !songLayerActive)
             return true;
         // 播放中的进度背景每帧都在推进
         if (media.playing && progressBackgroundActive())
@@ -7767,7 +8774,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (leavingStopped) {
             if (resourceMonitoringEnabled())
                 startResourceMonitoring();
-            if (isAppBarView()) {
+            if (isDetachedView()) {
                 renderState_.setVisibilitySuppressed(false);
                 setPlacementStatus(TaskbarPlacementStatus::Safe);
             } else {
@@ -7779,7 +8786,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             }
             stopFrameTimer();
             stopPlacementTimer();
-            if (!isAppBarView() && !attachment_.embedded())
+            if (!isDetachedView() && !attachment_.embedded())
                 scheduleTaskbarAttachRetry();
             reconcileWindowVisibility();
         }
@@ -7835,7 +8842,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 timerMs_ = wantMs;
             }
         }
-        if (!isAppBarView() && renderState_.visibilitySuppressed() && !timerRunning_)
+        if (!isDetachedView() && renderState_.visibilitySuppressed() && !timerRunning_)
             startPlacementTimer();
         // 从完全停止恢复：按最近会话可见性立即还原窗口；设备链由 render() 惰性重建
         reconcileWindowVisibility();
@@ -7858,6 +8865,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return true;
         if (isSceneResizeActive())
             return true;
+        // 灵动岛展开/收起由 render 推进进度并调整窗口；漏掉时动画停在中途，直到下一次鼠标事件。
+        if (floatingIslandAnimating())
+            return true;
         if (songContentTransition_ && !songContentTransition_->compositorLayer)
             return true;
         if (taskbarDynamicBackgroundAnimating() || backgroundWaveAnimating())
@@ -7871,6 +8881,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (media.playing && !songLayerActive &&
             (karaokeLine() || (clientAnimations_ && albumCoverVisible_ &&
                                albumCoverEffect_ == AlbumCoverEffect::Vinyl)))
+            return true;
+        if (coverEffectAnimating() && !songLayerActive)
             return true;
         // 进度背景随播放进度持续推进
         if (media.playing && progressBackgroundActive())
@@ -7890,6 +8902,13 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     }
 
     void processPlacementProbe() {
+        if (isFloatingView()) {
+            const UpdateScope update(*this);
+            updateDisplayRefresh();
+            if (detectChanges())
+                adjustPosition();
+            return;
+        }
         const bool probeWasReady = probeReady_;
         {
             const UpdateScope update(*this);
@@ -7945,6 +8964,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         lyricFxWasAnimating_ = lyricAnimating;
         dockPet_.tick(frameNowMs_);
         updateVinylRotation();
+        updateCoverEffectAnimation();
         if (refreshResourceSnapshot() ||
             (resourceMonitoringEnabled() &&
              resourcePanel_.tickTransientLabels(frameNowMs_, clientAnimations_)))
@@ -7984,6 +9004,28 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         trackingLeave_ = true;
     }
 
+    // WM_MOUSELEAVE 与悬浮胶囊光标轮询共用；按下或拖动期间保留悬停状态。
+    void handleMouseLeave() {
+        hoverTip_.hide();
+        sourceWheelRemainder_ = 0;
+        floating_.setToolHover(-1);
+        if (drag_.pressed() || drag_.dragging())
+            return;
+        cancelImmersiveYield();
+        mouseOver_ = false;
+        resourceHovered_ = false;
+        verticalResourceHovered_ = false;
+        trackingLeave_ = false;
+        volumeHover_ = false;
+        progressHover_ = false;
+        immersiveControlHover_ = -1;
+        inlineControlHover_ = -1;
+        volumePopup_.onAnchorLeave();
+        progressPopup_.onAnchorLeave();
+        mediaPopup.onAnchorLeave();
+        requestFrameAndFlush();
+    }
+
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_CREATE:
@@ -8006,6 +9048,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 onImmersivePresenceTimer();
             else if (wp == kRepeatHintTimerId)
                 onRepeatHintTimer();
+            else if (wp == kFloatingPollTimerId)
+                onFloatingPollTimer();
             return 0;
         case WM_DISPLAYCHANGE: {
             // 显示拓扑/分辨率变化（远程接入、虚拟屏开关等）是设备丢失的前置信号，
@@ -8019,6 +9063,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             if (isAppBarView()) {
                 if (appBar_.registered())
                     updateAppBarPosition();
+            } else if (isFloatingView()) {
+                adjustPosition();
             } else {
                 if (!attachment_.embedded() && taskbar_ && taskbar_ != previousTaskbar) {
                     attachment_.reset();
@@ -8061,6 +9107,18 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_DPICHANGED:
             hoverTip_.hide();
+            if (isFloatingView()) {
+                // 位置与尺寸始终按目标显示器重新计算，不采用系统建议的矩形。
+                syncFloatingDpi();
+                if (rendering_ || floatingIslandAnimating()) {
+                    requestInvalidation(RenderInvalidation::Layout);
+                    requestFrame();
+                    return 0;
+                }
+                adjustPosition();
+                requestFrameAndFlush();
+                return 0;
+            }
             if (isAppBarView() && appBar_.registered()) {
                 dpi_ = HIWORD(wp) ? HIWORD(wp) : LOWORD(wp);
                 renderer.setDpi(dpi_);
@@ -8105,6 +9163,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 ScreenToClient(hwnd, &point);
                 const float x = static_cast<float>(point.x);
                 const float y = static_cast<float>(point.y);
+                if (isFloatingView() && hitFloatingTool(x, y) >= 0) {
+                    SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                    return TRUE;
+                }
                 const int control = isExpandedView() ? hitImmersiveControl(x, y)
                                                      : hitInlineControl(x, y);
                 if (hitAlbumCover(x, y) || control == kInlineSourceControl) {
@@ -8114,6 +9176,39 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             }
             return DefWindowProcW(hwnd, msg, wp, lp);
         case WM_MOUSEMOVE: {
+            // 悬浮窗口快捷按钮；锁定时窗口只在按钮区可命中，其余悬停逻辑全部跳过。
+            if (isFloatingView() && !drag_.pressed()) {
+                const float toolX = static_cast<float>(GET_X_LPARAM(lp));
+                const float toolY = static_cast<float>(GET_Y_LPARAM(lp));
+                const int tool = hitFloatingTool(toolX, toolY);
+                if (floating_.setToolHover(tool))
+                    requestFrameAndFlush();
+                if (floating_.locked() || tool >= 0) {
+                    if (tool >= 0)
+                        hoverTip_.mouseMove(hwnd, floatingToolClientRect(tool), wp, lp,
+                                            floating_.toolLabel(tool));
+                    else
+                        hoverTip_.hide();
+                    if (!floating_.locked()) {
+                        const bool wasOver = mouseOver_;
+                        mouseOver_ = true;
+                        inlineControlHover_ = -1;
+                        if (volumeHover_) {
+                            volumeHover_ = false;
+                            volumePopup_.onAnchorLeave();
+                        }
+                        if (progressHover_) {
+                            progressHover_ = false;
+                            progressPopup_.onAnchorLeave();
+                        }
+                        mediaPopup.onAnchorLeave();
+                        if (!wasOver)
+                            requestFrameAndFlush();
+                    }
+                    trackMouseLeave();
+                    return 0;
+                }
+            }
             RECT coverBounds{};
             const bool coverHovered = !drag_.pressed() && pressedCoverSource_.empty() &&
                 hitAlbumCover(static_cast<float>(GET_X_LPARAM(lp)),
@@ -8129,7 +9224,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                                                 (int)std::lround(kLyricDragThresholdDip * scale()));
                 if (drag_.move(cursor, thresholdX, thresholdY))
                     beginLyricDrag();
-                if (drag_.dragging() && updateDragPreviewPlacement())
+                if (drag_.dragging() && isFloatingView())
+                    moveFloatingDrag();
+                else if (drag_.dragging() && updateDragPreviewPlacement())
                     requestFrameAndFlush();
                 return 0;
             }
@@ -8147,7 +9244,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             bool wasOver = mouseOver_;
             mouseOver_ = true;
             if (mediaPopupEnabledForScene()) {
-                if (inPinnedControls)
+                // 灵动岛完全展开后才允许展开媒体卡片。
+                if (inPinnedControls || floatingIslandShrunk())
                     mediaPopup.onAnchorLeave();
                 else
                     mediaPopup.onAnchorEnter();
@@ -8198,7 +9296,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 hideProgressPopup();
                 volumePopup_.onAnchorEnter();
                 volumePopup_.showNear(volumeButtonScreenRect(), isVerticalTaskbar(),
-                                      taskbarEdge_ == ABE_LEFT);
+                                      verticalPopupOnRight());
             }
             if (progHover && inlineProgressAvailable() && immersiveYieldAllowedState()) {
                 if (inPinnedControls)
@@ -8209,30 +9307,16 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 syncProgressPopup();
                 progressPopup_.onAnchorEnter();
                 progressPopup_.showNear(progressButtonScreenRect(), isVerticalTaskbar(),
-                                        taskbarEdge_ == ABE_LEFT);
+                                        verticalPopupOnRight());
             }
             return 0;
         }
         case WM_MOUSELEAVE:
-            hoverTip_.hide();
-            sourceWheelRemainder_ = 0;
-            if (drag_.pressed() || drag_.dragging())
-                return 0;
-            cancelImmersiveYield();
-            mouseOver_ = false;
-            resourceHovered_ = false;
-            verticalResourceHovered_ = false;
-            trackingLeave_ = false;
-            volumeHover_ = false;
-            progressHover_ = false;
-            immersiveControlHover_ = -1;
-            inlineControlHover_ = -1;
-            volumePopup_.onAnchorLeave();
-            progressPopup_.onAnchorLeave();
-            mediaPopup.onAnchorLeave();
-            requestFrameAndFlush();
+            handleMouseLeave();
             return 0;
         case WM_MOUSEWHEEL: {
+            if (isFloatingView() && floating_.locked())
+                return 0;
             // 滚轮消息使用屏幕坐标；音量/进度图标上滚动直接微调
             POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(hwnd, &pt);
@@ -8286,6 +9370,18 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
         case WM_LBUTTONDOWN: {
             hoverTip_.hide();
+            if (isFloatingView()) {
+                const int tool = hitFloatingTool(static_cast<float>(GET_X_LPARAM(lp)),
+                                                 static_cast<float>(GET_Y_LPARAM(lp)));
+                floating_.setToolPressed(tool);
+                if (tool >= 0 || floating_.locked()) {
+                    if (tool >= 0) {
+                        SetCapture(hwnd);
+                        requestFrameAndFlush();
+                    }
+                    return 0;
+                }
+            }
             pressedControlSessionGeneration_ = media.sessionGeneration;
             pressedCoverSource_ =
                 hitAlbumCover(static_cast<float>(GET_X_LPARAM(lp)),
@@ -8311,11 +9407,22 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                                  static_cast<float>(GET_Y_LPARAM(lp))) == kInlineSourceControl;
             drag_.press(pressPoint, -1);
             SetCapture(hwnd);
-            if (inlineControlHover_ >= 0)
+            if (mouseOver_)
                 requestFrameAndFlush();
             return 0;
         }
         case WM_LBUTTONUP: {
+            if (isFloatingView() && (floating_.toolPressed() >= 0 || floating_.locked())) {
+                const int pressedTool = floating_.consumeToolPressed();
+                if (GetCapture() == hwnd)
+                    ReleaseCapture();
+                if (pressedTool >= 0 &&
+                    hitFloatingTool(static_cast<float>(GET_X_LPARAM(lp)),
+                                    static_cast<float>(GET_Y_LPARAM(lp))) == pressedTool)
+                    activateFloatingTool(pressedTool);
+                requestFrameAndFlush();
+                return 0;
+            }
             const auto pressedControlSession = std::exchange(pressedControlSessionGeneration_, 0);
             const bool sourceControlPressed = std::exchange(inlineSourcePressed_, false);
             const auto pressedSource = std::exchange(pressedCoverSource_, std::wstring{});
@@ -8355,8 +9462,6 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             const bool wasDragging = drag_.dragging();
             if (hadPress)
                 finishLyricDrag(true);
-            if (hadPress && inlineControlHover_ >= 0)
-                requestFrameAndFlush();
             if (wasDragging)
                 return 0;
             if (hadPress) {
@@ -8396,7 +9501,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                     syncProgressPopup();
                     progressPopup_.onAnchorEnter();
                     progressPopup_.showNear(progressButtonScreenRect(), isVerticalTaskbar(),
-                                            taskbarEdge_ == ABE_LEFT);
+                                            verticalPopupOnRight());
                 }
                 return 0;
             }
@@ -8406,7 +9511,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             // 可以独立于媒体控件样式使用点击展开。
             else if (!pointInPinnedControlsZone(mx, my) && !hitVolumeButton(mx, my) &&
                      !hitProgressButton(mx, my) && !pointInResourceArea(mx, my) &&
-                     !isMinimalMode() && !isExpandedView())
+                     !isMinimalMode() && !isExpandedView() && !floatingIslandShrunk())
                 mediaPopup.onAnchorClick();
             return 0;
         }
@@ -8414,12 +9519,15 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             pressedCoverSource_.clear();
             inlineSourcePressed_ = false;
             immersiveControlPressed_ = -1;
+            floating_.setToolPressed(-1);
             if (drag_.pressed() || drag_.dragging())
                 finishLyricDrag(false);
             return 0;
         case WM_CANCELMODE: {
             hoverTip_.hide();
             inlineSourcePressed_ = false;
+            if (floating_.consumeToolPressed() >= 0 && GetCapture() == hwnd)
+                ReleaseCapture();
             const bool hadCoverPress = !pressedCoverSource_.empty();
             pressedCoverSource_.clear();
             const bool hadImmersivePress = immersiveControlPressed_ >= 0;
@@ -8492,6 +9600,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             renderState_.setWindowPhase(RenderState::WindowPhase::Hidden);
             unregisterAppBar();
             KillTimer(hwnd, kTaskbarAttachTimerId);
+            KillTimer(hwnd, kFloatingPollTimerId);
+            floating_.resetRuntime();
             attachment_.reset();
             floatingZOrderCooldownUntilMs_ = 0;
             stopFrameTimer();
@@ -8548,7 +9658,8 @@ void TaskbarHost::applyAppearance(const TaskbarAppearance& appearance) {
 }
 
 TaskbarHost::TaskbarHost()
-    : callbacks_(std::make_unique<UiDispatcher>()), thread_(std::make_unique<UiThread>()) {
+    : callbacks_(std::make_unique<UiDispatcher>()),
+      thread_(std::make_unique<UiThread>(L"taskbar")) {
     thread_->invoke([this] {
         impl_ = std::make_shared<Impl>();
         runtime_log::writef(L"[ui][thread] role=taskbar thread=%lu", GetCurrentThreadId());
@@ -8753,6 +9864,20 @@ void TaskbarHost::setAnchorOptionsChangedCallback(
     });
 }
 
+void TaskbarHost::setFloatingLayoutChangedCallback(std::function<void(FloatingLayout)> cb) {
+    cb = callbacks_->callback(std::move(cb));
+    thread_->invoke([=, this]() mutable {
+        impl_->onFloatingLayoutChanged_ = std::move(cb);
+    });
+}
+
+void TaskbarHost::setFloatingToolCallback(std::function<void(FloatingToolAction)> cb) {
+    cb = callbacks_->callback(std::move(cb));
+    thread_->invoke([=, this]() mutable {
+        impl_->onFloatingTool_ = std::move(cb);
+    });
+}
+
 void TaskbarHost::setStatusTextCycleCompletedCallback(std::function<void()> cb) {
     cb = callbacks_->callback(std::move(cb));
     thread_->invoke([=, this]() mutable {
@@ -8822,6 +9947,12 @@ bool TaskbarHost::isTaskbar() const { return true; }
 bool TaskbarHost::isVerticalTaskbar() const {
     return thread_->invoke([=, this]() mutable {
         return impl_ && impl_->isVerticalTaskbar();
+    });
+}
+
+bool TaskbarHost::isVerticalSystemTaskbar() const {
+    return thread_->invoke([=, this]() mutable {
+        return impl_ && impl_->taskbar_ && isVerticalTaskbarEdge(impl_->taskbarEdge_);
     });
 }
 

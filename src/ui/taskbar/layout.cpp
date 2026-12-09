@@ -170,7 +170,7 @@ LayoutMetrics horizontalLayout(const HorizontalLayoutInput& input) {
 VerticalLayout verticalLayout(float width, float height, DisplayScene scene, bool albumCoverVisible,
                               bool showControls, bool canSwitchSource, float resourceHeight,
                               bool songInfoVisible, ResourcePlacement resourcePlacement,
-                              bool resourceOnly, bool canSeek) {
+                              bool resourceOnly, bool canSeek, float baseLength) {
 
     VerticalLayout layout;
     layout.w = width;
@@ -209,7 +209,7 @@ VerticalLayout verticalLayout(float width, float height, DisplayScene scene, boo
     // 放置器先保留原有封面和歌词长度，歌曲信息只消费实际取得的额外空间。
     float leadingEnd = coverEnd;
     if (hasInfo) {
-        const float extra = std::clamp(height - kVerticalBaseLengthDip, 0.0f,
+        const float extra = std::clamp(height - baseLength, 0.0f,
                                        kVerticalSongInfoLengthDip);
         const float start = songInfoStart(layout.coverSize > 0.0f, layout.coverSize);
         const float end = coverEnd + extra - kTextPadding;

@@ -27,15 +27,19 @@ constexpr float kButtonHeightDip = fluent::metrics::controlHeight;
 constexpr float kButtonGapDip = fluent::metrics::compactGap;
 constexpr float kPrimaryButtonWidthDip = 96.0f;
 constexpr float kSecondaryButtonWidthDip = 112.0f;
+// 按钮文字左右各留的空白；文字较长时按钮按文字宽度加宽，不折行。
+constexpr float kButtonTextPaddingDip = 20.0f;
 constexpr float kMinimumMessageHeightDip = 32.0f;
 constexpr float kBottomPaddingDip = 24.0f;
 
-float measureMessageHeightDip(const std::wstring& message, float widthDip) {
+// wrap 为 false 时按单行测量，widthDip 只作为布局上限。
+bool measureText(const std::wstring& text, float widthDip, bool wrap,
+                 DWRITE_TEXT_METRICS& metrics) {
     IDWriteFactory* factory = nullptr;
     if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
                                    reinterpret_cast<IUnknown**>(&factory))) ||
         !factory) {
-        return kMinimumMessageHeightDip;
+        return false;
     }
 
     IDWriteTextFormat* format = nullptr;
@@ -43,27 +47,41 @@ float measureMessageHeightDip(const std::wstring& message, float widthDip) {
         factory, fluent::font_sizes::body, DWRITE_FONT_WEIGHT_NORMAL, &format);
     if (FAILED(formatResult) || !format) {
         factory->Release();
-        return kMinimumMessageHeightDip;
+        return false;
     }
     fluent::applyUiFontFallback(format);
     format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
-    format->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
+    format->SetWordWrapping(wrap ? DWRITE_WORD_WRAPPING_WRAP : DWRITE_WORD_WRAPPING_NO_WRAP);
 
     IDWriteTextLayout* layout = nullptr;
-    float height = kMinimumMessageHeightDip;
-    if (SUCCEEDED(factory->CreateTextLayout(message.c_str(), static_cast<UINT32>(message.size()),
+    bool measured = false;
+    if (SUCCEEDED(factory->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()),
                                             format, std::max(1.0f, widthDip), 1000.0f,
                                             &layout)) &&
         layout) {
-        DWRITE_TEXT_METRICS metrics{};
-        if (SUCCEEDED(layout->GetMetrics(&metrics)))
-            height = std::max(height, std::ceil(metrics.height));
+        measured = SUCCEEDED(layout->GetMetrics(&metrics));
         layout->Release();
     }
 
     format->Release();
     factory->Release();
-    return height;
+    return measured;
+}
+
+float measureMessageHeightDip(const std::wstring& message, float widthDip) {
+    DWRITE_TEXT_METRICS metrics{};
+    if (!measureText(message, widthDip, true, metrics))
+        return kMinimumMessageHeightDip;
+    return std::max(kMinimumMessageHeightDip, std::ceil(metrics.height));
+}
+
+float buttonWidthDip(const std::wstring& label, float minimumDip) {
+    DWRITE_TEXT_METRICS metrics{};
+    if (!measureText(label, kClientWidthDip, false, metrics))
+        return minimumDip;
+    return std::max(minimumDip,
+                    std::ceil(metrics.widthIncludingTrailingWhitespace) +
+                        kButtonTextPaddingDip * 2.0f);
 }
 
 struct Impl {
@@ -72,6 +90,7 @@ struct Impl {
     HWND hwnd = nullptr;
     bool focusPrimary = true;
     bool hasSecondary = false;
+    bool closeAsSecondary = true;
     Result result = Result::Closed;
     int initialX = 0;
     int initialY = 0;
@@ -83,6 +102,8 @@ struct Impl {
     std::wstring primaryLabel;
     std::wstring secondaryLabel;
     float messageHeightDip = kMinimumMessageHeightDip;
+    float primaryWidthDip = kPrimaryButtonWidthDip;
+    float secondaryWidthDip = kSecondaryButtonWidthDip;
     D2D1_RECT_F messageRect{};
 
     fluent::FluentDialogSurface surface;
@@ -105,7 +126,7 @@ struct Impl {
             self = reinterpret_cast<Impl*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         }
         if (self)
-            return self->handle(msg, wp, lp);
+            return self->handle(h, msg, wp, lp);
         return DefWindowProcW(h, msg, wp, lp);
     }
 
@@ -213,8 +234,8 @@ struct Impl {
         const int buttonHeight = px(kButtonHeightDip);
         const int buttonGap = px(kButtonGapDip);
         const int buttonY = height - px(kBottomPaddingDip) - buttonHeight;
-        const int primaryWidth = px(kPrimaryButtonWidthDip);
-        const int secondaryWidth = px(kSecondaryButtonWidthDip);
+        const int primaryWidth = px(primaryWidthDip);
+        const int secondaryWidth = px(secondaryWidthDip);
 
         if (hasSecondary) {
             secondaryButton.move(width - padding - secondaryWidth, buttonY, secondaryWidth,
@@ -239,7 +260,7 @@ struct Impl {
         primaryButton.refreshTheme();
         if (hasSecondary)
             secondaryButton.refreshTheme();
-        surface.setBackdrop(false);
+        surface.setBackdrop(backdrop);
         surface.invalidate();
     }
 
@@ -249,7 +270,11 @@ struct Impl {
             DestroyWindow(hwnd);
     }
 
-    LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+    Result closeResult() const {
+        return hasSecondary && closeAsSecondary ? Result::Secondary : Result::Closed;
+    }
+
+    LRESULT handle(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         switch (msg) {
         case WM_CREATE:
             backdrop = fluent::styleDialogWindow(hwnd);
@@ -298,13 +323,18 @@ struct Impl {
                 finish(Result::Secondary);
             return 0;
         case WM_CLOSE:
-            finish(hasSecondary ? Result::Secondary : Result::Closed);
+            finish(closeResult());
             return 0;
         case WM_DESTROY:
+            surface.discard();
             hwnd = nullptr;
             return 0;
+        case WM_NCDESTROY:
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            hwnd = nullptr;
+            break;
         }
-        return DefWindowProcW(hwnd, msg, wp, lp);
+        return DefWindowProcW(h, msg, wp, lp);
     }
 };
 
@@ -312,7 +342,7 @@ struct Impl {
 
 Result showModal(HINSTANCE inst, HWND owner, const std::wstring& title,
                  const std::wstring& message, const wchar_t* primaryLabel,
-                 const wchar_t* secondaryLabel, bool focusPrimary) {
+                 const wchar_t* secondaryLabel, bool focusPrimary, bool closeAsSecondary) {
     Impl dialog;
     dialog.inst = inst ? inst : GetModuleHandleW(nullptr);
     dialog.owner = owner;
@@ -321,9 +351,14 @@ Result showModal(HINSTANCE inst, HWND owner, const std::wstring& title,
     dialog.primaryLabel = primaryLabel ? primaryLabel : L"确定";
     dialog.secondaryLabel = secondaryLabel ? secondaryLabel : L"";
     dialog.hasSecondary = !dialog.secondaryLabel.empty();
+    dialog.closeAsSecondary = closeAsSecondary;
     dialog.focusPrimary = focusPrimary;
     dialog.messageHeightDip = measureMessageHeightDip(
         dialog.message, kClientWidthDip - kPagePaddingDip * 2.0f);
+    dialog.primaryWidthDip = buttonWidthDip(dialog.primaryLabel, kPrimaryButtonWidthDip);
+    if (dialog.hasSecondary)
+        dialog.secondaryWidthDip =
+            buttonWidthDip(dialog.secondaryLabel, kSecondaryButtonWidthDip);
 
     if (!dialog.create())
         return Result::Closed;
@@ -347,7 +382,7 @@ Result showModal(HINSTANCE inst, HWND owner, const std::wstring& title,
     while (dialog.hwnd && (getMessageResult = GetMessageW(&msg, nullptr, 0, 0)) > 0) {
         if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE &&
             (msg.hwnd == dialog.hwnd || IsChild(dialog.hwnd, msg.hwnd))) {
-            dialog.finish(dialog.hasSecondary ? Result::Secondary : Result::Closed);
+            dialog.finish(dialog.closeResult());
             continue;
         }
         if (!IsDialogMessageW(dialog.hwnd, &msg)) {

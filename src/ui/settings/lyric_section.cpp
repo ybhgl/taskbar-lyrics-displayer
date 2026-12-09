@@ -7,6 +7,10 @@
 namespace settings_ui {
 namespace {
 
+constexpr const wchar_t* kStardustHint = L"仅单行逐字歌词，与逐字浮波及翻译/罗马音互斥。";
+constexpr const wchar_t* kCustomPlayersHint = L"以下播放器播放时优先读取自定义本地歌词。";
+constexpr const wchar_t* kCustomPlayersIdleHint = L"选择「仅指定播放器」后可编辑。";
+
 bool hasGenericCustomLocalRule(const std::vector<GenericSmtcAppRule>& rules) {
     for (const auto& rule : rules) {
         if (lyric_detail::parseBuiltinPlayerRuleSourceId(rule.sourceId) != SmtcPlayerType::Unknown)
@@ -27,6 +31,49 @@ bool hasGenericCustomLocalRule(const std::vector<GenericSmtcAppRule>& rules) {
             return true;
     }
     return false;
+}
+
+// 当前配置的显示器为悬浮胶囊：星尘跟唱在胶囊中停用。
+bool editingFloatingCapsule(const SettingsState& state) {
+    return state.taskbarViewMode == 3 && state.floatingStyle == 1;
+}
+
+bool lyricEffectCapsuleRestricted(const SettingsState& state, int effect) {
+    return editingFloatingCapsule(state) && static_cast<LyricEffect>(effect) == LyricEffect::Stardust;
+}
+
+// 临时限制只让开关置灰，勾选状态仍显示保存的偏好。
+bool lyricEffectRowEnabled(const SettingsState& state, int effect) {
+    const bool vertical = state.verticalTaskbar;
+    if (state.renderMode == kRenderModeMinimal || lyricEffectCapsuleRestricted(state, effect))
+        return false;
+    switch (static_cast<LyricEffect>(effect)) {
+    case LyricEffect::Stardust:
+        return vertical || !state.doubleLineLyrics;
+    case LyricEffect::WordWave:
+        return !vertical && !state.compactTaskbar;
+    case LyricEffect::PopIn:
+        return !vertical;
+    default:
+        return true;
+    }
+}
+
+std::wstring lyricEffectCapsuleHint(const SettingsState& state) {
+    if (!state.multiMonitorConnected)
+        return L"胶囊模式下暂停，切换到其他展示模式后恢复。";
+    return L"当前配置的显示器（" + state.taskbarMonitorLabel +
+           L"）为胶囊模式，暂停使用；可在标题右侧切换显示器。";
+}
+
+std::wstring secondaryTypeHint(const SettingsState& state) {
+    if (!state.secondaryAiStatus.empty())
+        return state.secondaryAiStatus;
+    return state.secondaryAvailability == SecondaryLyricAvailability::Loading
+               ? L"正在检查翻译和罗马音…"
+           : state.secondaryAvailability == SecondaryLyricAvailability::Unavailable
+               ? L"当前歌曲无翻译或罗马音"
+               : L"";
 }
 
 std::vector<InfoLine> buildLyricSourceOrderLines(const SettingsState& s) {
@@ -136,64 +183,62 @@ std::vector<Row> createLyricRows(const SettingsState& state) {
     builder.addToggle(kIdDoubleLine, L"双行歌词", vertical ? false : state.doubleLineLyrics)
         .enabled = !vertical;
     builder.addRadio(kIdAlignment, L"歌词对齐", nullptr, {L"左对齐", L"居中", L"右对齐"},
-                     vertical ? 0 : state.lyricAlignment, !vertical && state.taskbarViewMode == 0,
-                     kRowH);
+                     vertical ? 0 : state.lyricAlignment,
+                     state.anyAlignmentEditableHostActive, kRowH);
     builder.addHeader(L"颜色与效果");
     builder.addButton(kIdFontColor, L"歌词字体颜色与效果", nullptr, L"打开…");
     builder.addToggle(kIdFollowAlbum, L"歌词已播放颜色跟随专辑", state.followAlbum);
     Row& gradient = builder.addRow(
         kIdLyricPlayedGradient, ControlKind::Toggle, L"歌词已播放色渐变",
-        L"以歌词已播放色为基色，由底部深色连续过渡到顶部浅色。", 40.0f, kRowTallH);
+        L"以已播放色为基色，自下而上由深到浅。", 40.0f, kRowTallH);
     gradient.checked = state.lyricPlayedGradient;
     Row& simulateKaraoke = builder.addRow(
         kIdSimulateWordByWord, ControlKind::Toggle, L"逐行歌词模拟逐字效果",
-        L"对无逐字时间轴的逐行歌词，按当前行估算时长模拟逐字推进，并联动歌词特效；极简模式下停用。",
+        L"为没有逐字时间轴的歌词估算逐字推进；极简模式下停用。",
         40.0f, kRowTallH);
     simulateKaraoke.checked = state.simulateWordByWordLyrics;
     simulateKaraoke.enabled = !minimal;
     builder.addHeader(L"歌词特效");
     const wchar_t* lyricEffectNames[kLyricEffectCount] = {L"星尘跟唱", L"跟唱流光", L"笔触下划线",
-                                                          L"字间涟漪", L"逐字浮波", L"歌词彩蛋"};
+                                                          L"字间涟漪", L"逐字浮波", L"",
+                                                          L"长音辉光", L"唱词聚光", L"逐字弹入"};
+    const wchar_t* lyricEffectHints[kLyricEffectCount] = {
+        kStardustHint,
+        L"需要逐字歌词，作用于当前演唱行。",
+        L"需要逐字歌词，作用于当前演唱行。",
+        L"需要逐字歌词，作用于当前演唱行。",
+        L"支持单行和双行，与星尘跟唱及逐字弹入互斥。",
+        L"",
+        L"需要逐字歌词，长音演唱时亮起柔光。",
+        L"需要逐字歌词，柔光随演唱进度移动。",
+        L"仅横向逐字歌词，与逐字浮波互斥。"};
     for (int i = 0; i < kLyricEffectCount; ++i) {
+        if (lyricEffectRetired(i))
+            continue;
         Row& effect = builder.addRow(
-            kIdLyricEffectFirst + i, ControlKind::Toggle, lyricEffectNames[i],
-            i == 0
-                ? L"仅单行逐字歌词生效，歌词下沉、星星跳动旋转并带流星粒子拖尾；与逐字浮波及翻译/罗马音互斥。"
-                : i == static_cast<int>(LyricEffect::WordWave)
-                    ? L"支持单行和双行逐字歌词，整行长波轻柔起伏，逐字下沉后缓慢浮起；与星尘跟唱互斥。"
-                    : i == static_cast<int>(LyricEffect::EasterEggs)
-                        ? L"仅横向逐字歌词生效，小任务栏及极简模式下停用。"
-                        : L"需要逐字歌词，仅作用于当前演唱行。",
+            kIdLyricEffectFirst + i, ControlKind::Toggle, lyricEffectNames[i], lyricEffectHints[i],
             40.0f, kRowTallH);
         effect.checked = (state.lyricEffects & (1u << i)) != 0;
-        effect.enabled = !minimal && (i != 0 || vertical || !state.doubleLineLyrics);
-        if (i == static_cast<int>(LyricEffect::WordWave) ||
-            i == static_cast<int>(LyricEffect::EasterEggs))
-            effect.enabled = !minimal && !vertical && !state.compactTaskbar;
+        effect.enabled = lyricEffectRowEnabled(state, i);
     }
     builder.addHeader(L"翻译与罗马音");
     builder.addToggle(kIdSecondaryOn, L"开启翻译/罗马音", state.secondaryEnabled);
-    const wchar_t* secondaryHint =
-        state.secondaryAvailability == SecondaryLyricAvailability::Loading
-            ? L"正在检查翻译和罗马音…"
-        : state.secondaryAvailability == SecondaryLyricAvailability::Unavailable
-            ? L"当前歌曲无翻译或罗马音"
-            : L"";
-    builder.addRadio(kIdSecondaryType, L"辅助歌词类型", secondaryHint, {L"翻译", L"罗马音"},
+    const std::wstring secondaryHint = secondaryTypeHint(state);
+    builder.addRadio(kIdSecondaryType, L"辅助歌词类型", secondaryHint.c_str(), {L"翻译", L"罗马音"},
                      state.preferRomanization ? 1 : 0,
                      state.secondaryEnabled &&
                          state.secondaryAvailability == SecondaryLyricAvailability::Available,
-                     *secondaryHint ? kRowTallH : kRowH);
+                     secondaryHint.empty() ? kRowH : kRowTallH);
     builder.addHeader(L"本地歌词");
     Row& sourceOrder = builder.addRow(
         kIdLyricSourceOrderPreview, ControlKind::Info, L"当前歌词读取顺序",
-        L"随本地歌词与生效范围实时更新；在线通用顺序为 酷狗 → QQ 音乐 → LRCLIB → 网易云 → 汽水。",
+        L"在线通用顺序：酷狗 → QQ 音乐 → LRCLIB → 网易云 → 汽水。",
         0.0f, kRowTallH + kInfoPanelTopGap + infoPanelHeight(6) + kInfoPanelBottomPad);
     sourceOrder.options = {L"歌词读取顺序", L"QQ 音乐", L"网易云音乐", L"汽水音乐",
                            L"Spotify",     L"椒盐音乐", L"通用播放器"};
     Row& customLocalEnabled = builder.addRow(
         kIdCustomLocalLyricsEnabled, ControlKind::Toggle, L"使用自定义本地歌词",
-        L"优先从指定目录匹配 .lrc 与音频内嵌歌词（不递归子目录），可设置全部应用或仅指定播放器生效。",
+        L"优先从指定目录匹配 .lrc 与音频内嵌歌词，不含子目录。",
         40.0f, kRowTallH);
     customLocalEnabled.checked = state.customLocalLyricsEnabled;
     const std::wstring customLocalPathHint = state.customLocalLyricsPath.empty()
@@ -208,8 +253,8 @@ std::vector<Row> createLyricRows(const SettingsState& state) {
                      state.customLocalLyricsEnabled, kRowH);
     const wchar_t* playersHint =
         customScope == 1
-            ? L"仅当以下播放器处于播放状态时，优先读取自定义本地歌词目录。"
-            : L"切换为“仅指定播放器”后可指定需要读取本地歌词的播放器。";
+            ? kCustomPlayersHint
+            : kCustomPlayersIdleHint;
     const size_t visiblePlayers =
         customScope == 1 ? state.customLocalLyricsPlayers.size() : 0;
     Row& customPlayers = builder.addRow(
@@ -225,7 +270,7 @@ std::vector<Row> createLyricRows(const SettingsState& state) {
     localPath.enabled = state.qqLocalLyricsEnabled;
     Row& persistOrder = builder.addRow(
         kIdQqLocalLyricsPersistOrder, ControlKind::Toggle, L"记住本地歌词版本选择",
-        L"记住每首歌切换后的本地/在线版本；关闭后不保存新记录，但仍读取已有记录", 40.0f, kRowTallH);
+        L"记住每首歌选择的本地或在线版本；关闭后仍读取已有记录。", 40.0f, kRowTallH);
     persistOrder.checked = state.qqLocalLyricsPersistOrder;
     persistOrder.enabled = state.customLocalLyricsEnabled || state.qqLocalLyricsEnabled;
 
@@ -252,24 +297,18 @@ void updateLyricRows(std::vector<Row>& rows, const SettingsState& s) {
     for (int i = 0; i < kLyricEffectCount; ++i) {
         if (auto* row = findRow(kIdLyricEffectFirst + i)) {
             row->checked = (s.lyricEffects & (1u << i)) != 0;
-            row->enabled = !minimal && (i != 0 || vertical || !s.doubleLineLyrics);
-            if (i == static_cast<int>(LyricEffect::WordWave) ||
-                i == static_cast<int>(LyricEffect::EasterEggs))
-                row->enabled = !minimal && !vertical && !s.compactTaskbar;
+            row->enabled = lyricEffectRowEnabled(s, i);
         }
     }
     if (auto* row = findRow(kIdAlignment)) {
         row->selected = vertical ? 0 : s.lyricAlignment;
-        row->enabled = !vertical && s.taskbarViewMode == 0;
+        // 仅横向内嵌模式和横向悬浮胶囊可调整对齐，由应用层统一计算。
+        row->enabled = s.anyAlignmentEditableHostActive;
     }
     if (auto* row = findRow(kIdSecondaryOn))
         row->checked = s.secondaryEnabled;
     if (auto* row = findRow(kIdSecondaryType)) {
-        row->hint = s.secondaryAvailability == SecondaryLyricAvailability::Loading
-                        ? L"正在检查翻译和罗马音…"
-                    : s.secondaryAvailability == SecondaryLyricAvailability::Unavailable
-                        ? L"当前歌曲无翻译或罗马音"
-                        : L"";
+        row->hint = secondaryTypeHint(s);
         row->showHint = !row->hint.empty();
         row->minHeight = row->showHint ? kRowTallH : kRowH;
         row->height = row->minHeight;
@@ -293,9 +332,7 @@ void updateLyricRows(std::vector<Row>& rows, const SettingsState& s) {
         row->enabled = s.customLocalLyricsEnabled;
     }
     if (auto* row = findRow(kIdCustomLocalLyricsPlayers)) {
-        row->hint = customScope == 1
-                        ? L"仅当以下播放器处于播放状态时，优先读取自定义本地歌词目录。"
-                        : L"切换为“仅指定播放器”后可指定需要读取本地歌词的播放器。";
+        row->hint = customScope == 1 ? kCustomPlayersHint : kCustomPlayersIdleHint;
         row->showHint = true;
         const size_t visibleCount = customScope == 1 ? s.customLocalLyricsPlayers.size() : 0;
         row->minHeight =
@@ -329,7 +366,7 @@ void updateLyricRows(std::vector<Row>& rows, const SettingsState& s) {
 
 void updateCompactLyricRows(std::vector<Row>& rows, const SettingsState& state) {
     auto findRow = [&](int id) { return settings_ui::findRow(rows, id); };
-    const wchar_t* compactHint = L"小任务栏下暂时停用，恢复正常大小后自动恢复；已保留开关偏好。";
+    const wchar_t* compactHint = L"小任务栏下暂停，恢复正常大小后自动恢复。";
     for (int id : {kIdDoubleLine, kIdSecondaryOn}) {
         if (auto* row = findRow(id)) {
             row->hint = state.compactTaskbar ? compactHint : L"";
@@ -341,11 +378,12 @@ void updateCompactLyricRows(std::vector<Row>& rows, const SettingsState& state) 
         }
     }
     if (auto* row = findRow(kIdLyricEffectFirst)) {
-        row->hint =
-            state.compactTaskbar
-                ? compactHint
-                : L"仅单行逐字歌词生效，歌词下沉、星星跳动旋转并带流星粒子拖尾；与逐字浮波及翻译/罗马音互斥。";
-        if (state.compactTaskbar)
+        const bool capsule = lyricEffectCapsuleRestricted(
+            state, static_cast<int>(LyricEffect::Stardust));
+        row->hint = capsule ? lyricEffectCapsuleHint(state)
+                    : state.compactTaskbar ? compactHint
+                                           : kStardustHint;
+        if (capsule || state.compactTaskbar)
             row->enabled = false;
     }
     if (state.compactTaskbar) {
@@ -385,7 +423,9 @@ bool handleLyricCommand(int id, Row& value, std::vector<Row>& rows, SettingsStat
     case kIdLyricEffectFirst + 2:
     case kIdLyricEffectFirst + 3:
     case kIdLyricEffectFirst + 4:
-    case kIdLyricEffectFirst + 5:
+    case kIdLyricEffectFirst + 6:
+    case kIdLyricEffectFirst + 7:
+    case kIdLyricEffectFirst + 8:
         row->checked = !row->checked;
         state.lyricEffects = withLyricEffect(state.lyricEffects,
             static_cast<LyricEffect>(row->id - kIdLyricEffectFirst), row->checked);

@@ -1,9 +1,9 @@
 #include <windows.h>
-#include <wincred.h>
 
 #include "ticktick_provider.h"
 
 #include "logging/runtime_logger.h"
+#include "util/credential_store.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -153,36 +153,9 @@ std::wstring apiTokenTarget(TickTickService) {
     return L"QQMusicLyric.TickTick.Dida365";
 }
 
-bool readCredentialBlob(const std::wstring& target, std::string& blob) {
-    PCREDENTIALW credential = nullptr;
-    if (!CredReadW(target.c_str(), CRED_TYPE_GENERIC, 0, &credential) || !credential)
-        return false;
-    if (credential->CredentialBlob && credential->CredentialBlobSize > 0)
-        blob.assign(reinterpret_cast<const char*>(credential->CredentialBlob),
-                    credential->CredentialBlobSize);
-    CredFree(credential);
-    return !blob.empty();
-}
-
-bool writeCredentialBlob(const std::wstring& target, const std::string& blob) {
-    if (blob.empty() || blob.size() > MAXDWORD)
-        return false;
-    CREDENTIALW credential{};
-    credential.Type = CRED_TYPE_GENERIC;
-    credential.TargetName = const_cast<LPWSTR>(target.c_str());
-    credential.CredentialBlobSize = static_cast<DWORD>(blob.size());
-    credential.CredentialBlob = reinterpret_cast<LPBYTE>(const_cast<char*>(blob.data()));
-    credential.Persist = CRED_PERSIST_LOCAL_MACHINE;
-    return CredWriteW(&credential, 0) != FALSE;
-}
-
-void deleteCredential(const std::wstring& target) {
-    CredDeleteW(target.c_str(), CRED_TYPE_GENERIC, 0);
-}
-
 bool readApiToken(TickTickService service, std::wstring& apiToken) {
     std::string blob;
-    if (!readCredentialBlob(apiTokenTarget(service), blob)) {
+    if (!credential_store::read(apiTokenTarget(service), blob)) {
         apiToken.clear();
         return false;
     }
@@ -198,11 +171,11 @@ bool readApiToken(TickTickService service, std::wstring& apiToken) {
 }
 
 bool writeApiToken(TickTickService service, const std::wstring& apiToken) {
-    return writeCredentialBlob(apiTokenTarget(service), toUtf8(apiToken));
+    return credential_store::write(apiTokenTarget(service), toUtf8(apiToken));
 }
 
 void clearApiToken(TickTickService service) {
-    deleteCredential(apiTokenTarget(service));
+    credential_store::remove(apiTokenTarget(service));
 }
 
 bool requestApiJson(const std::wstring& apiToken, const std::string& url,

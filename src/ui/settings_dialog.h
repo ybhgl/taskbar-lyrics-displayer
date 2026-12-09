@@ -35,8 +35,8 @@ struct SettingsState {
     bool songInfoVisible = true;
     bool albumCoverVisible = true;
     bool platformIconVisible = false;
-    bool coverEffectVinyl = false;
-    int taskbarViewMode = 0; // 0 内嵌 1 沉浸 2 AppBar
+    AlbumCoverEffect coverEffect = AlbumCoverEffect::Default;
+    int taskbarViewMode = 0; // 0 内嵌 1 沉浸 2 AppBar 3 悬浮
     bool songTransitionEnabled = true;
     std::wstring taskbarMonitorLabel;
     bool multiMonitorConnected = false;        // 当前连接了多台显示器
@@ -45,9 +45,23 @@ struct SettingsState {
     bool editingMonitorHasTaskbar = true;      // 当前编辑的显示器是否开启系统任务栏
     bool editingMonitorVertical = false;       // 当前编辑的显示器是否为竖向任务栏
     bool anyEmbeddedHostActive = true;         // 是否有任意已启用显示器处于内嵌模式
-    bool anyHorizontalEmbeddedHostActive = true; // 是否有任意已启用显示器处于横向内嵌模式
+    bool anyHorizontalEmbeddedHostActive = true; // 是否有任意已启用显示器处于横向内嵌或横向悬浮模式
+    bool anyAlignmentEditableHostActive = true;  // 是否有任意已启用显示器支持调整歌词对齐
+    bool spectrumHostAvailable = true; // 当前配置的显示器不是悬浮模式（悬浮窗口不显示频谱）
     bool mediaSessionAlive = false; // 当前是否存在活动媒体会话
     int appBarEdge = 0; // 0 顶部 1 底部
+    int floatingStyle = 0;       // 0 透明歌词条 1 胶囊
+    bool floatingCapsuleAutoHide = false;
+    bool floatingCapsuleVertical = false; // 胶囊竖向布局
+    bool floatingInvertBackground = false; // 悬浮窗口背景颜色反转
+    int floatingBarScale = 100;          // 歌词条等比例缩放百分比
+    // 当前配置显示器的内嵌长度百分比；滑块按该显示器的任务栏方向显示其中一项。
+    int embeddedWidthPercent = 100;
+    int embeddedVerticalLengthPercent = 100;
+    int floatingBackgroundOpacity = 0;   // 当前悬浮样式的背景不透明度
+    bool floatingTopmost = true;
+    bool floatingIgnoreFullscreen = false;
+    bool floatingLocked = false; // 悬浮窗口鼠标穿透
     int immersiveBackgroundBlur = 88;
     int dockBackgroundBlur = 88;
     int immersiveBackgroundAdjustment = 0; // 0 模糊程度 1 不透明度
@@ -82,6 +96,8 @@ struct SettingsState {
     bool fullscreenRenderModeEnabled = false;
     int fullscreenRenderMode = 1; // 0 低渲染 1 完全停止 2 极简
     std::wstring fullscreenRenderModeMonitorLabel;
+    bool cacheCleanupRunning = false;
+    std::wstring cacheCleanupStatus; // 最近一次清除结果，非空时替代默认提示
     bool taskbarContextMenu = true;
     bool hoverControls = true;
     int hoverControlStyle = 0; // 0 内嵌控件 1 媒体卡片
@@ -110,6 +126,22 @@ struct SettingsState {
     bool secondaryEnabled = true;
     bool preferRomanization = false;
     SecondaryLyricAvailability secondaryAvailability = SecondaryLyricAvailability::Available;
+    std::wstring secondaryAiStatus; // 当前歌曲 AI 补全进度或失败原因，非空时替代可用性提示
+    bool aiServiceEnabled = true;
+    bool aiSecondaryEnabled = false;
+    int aiTranslationStyle = 0; // AiTranslationStyle 下标
+    bool aiAlwaysTranslate = false;
+    bool aiTrackMatchEnabled = false;
+    bool aiSyllableTimingEnabled = false;
+    bool aiEasterEggsEnabled = false;
+    std::vector<GenericSmtcAppRule> aiTrackMatchFirstPlayers;
+    std::wstring aiBaseUrl;
+    std::wstring aiModel;
+    bool aiModelsLoading = false;
+    std::wstring aiModelStatus; // 拉取模型列表的进度或失败原因
+    bool aiApiKeyConfigured = false;
+    bool aiConnectionTesting = false;
+    std::wstring aiConnectionStatus;
     bool qqLocalLyricsEnabled = false;
     bool qqLocalLyricsPersistOrder = false;
     std::wstring qqLocalLyricsPath;
@@ -136,6 +168,7 @@ struct SettingsActions {
     std::function<void()> onOpenDocs;
     std::function<void()> onOpenFeedback;
     std::function<void()> onOpenAbout;
+    std::function<void()> onOpenOnboarding;
     std::function<void(bool)> onIdleTextEnabled;
     std::function<void(int)> onIdleTextMode; // 0 每日一言 1 欢迎语
     std::function<void(bool)> onQuickStartEnabled;
@@ -158,13 +191,23 @@ struct SettingsActions {
     std::function<void(bool)> onSongInfoVisible;
     std::function<void(bool)> onAlbumCoverVisible;
     std::function<void(bool)> onPlatformIconVisible;
-    std::function<void(bool)> onCoverEffectVinyl;
+    std::function<void(AlbumCoverEffect)> onCoverEffect;
     std::function<void(int)> onTaskbarViewMode;
     std::function<void(bool)> onSongTransitionEnabled;
     std::function<void()> onChooseTaskbarMonitor;
     std::function<void(bool)> onMonitorEnabled;
     std::function<void()> onApplyMonitorSettingsToAll;
     std::function<void(int)> onAppBarEdge;
+    std::function<void(int)> onFloatingStyle;
+    std::function<void(bool)> onFloatingCapsuleAutoHide;
+    std::function<void(int)> onFloatingCapsuleVertical; // 0 横向 1 竖向
+    std::function<void(bool)> onFloatingInvertBackground;
+    std::function<void(bool)> onFloatingTopmost;
+    std::function<void(bool)> onFloatingIgnoreFullscreen;
+    std::function<void(int)> onFloatingBarScale;
+    std::function<void(int)> onEmbeddedLength;
+    std::function<void(int)> onFloatingBackgroundOpacity;
+    std::function<void(bool)> onFloatingLocked;
     std::function<void(int)> onImmersiveBackgroundBlur;
     std::function<void(int)> onDockBackgroundBlur;
     std::function<void(int)> onImmersiveBackgroundAdjustment;
@@ -203,6 +246,7 @@ struct SettingsActions {
     std::function<void(bool)> onFullscreenRenderModeEnabled;
     std::function<void(int)> onFullscreenRenderMode;
     std::function<void()> onChooseFullscreenRenderModeMonitor;
+    std::function<void()> onClearCache; // 弹出缓存选择菜单
     std::function<void(bool)> onTaskbarContextMenu;
     std::function<void(bool)> onHoverControls;
     std::function<void(int)> onHoverControlStyle;
@@ -232,6 +276,19 @@ struct SettingsActions {
     std::function<void(int)> onLyricAlignment;
     std::function<void(bool)> onSecondaryEnabled;
     std::function<void(bool)> onPreferRomanization; // true = 罗马音
+    std::function<void(bool)> onAiServiceEnabled;
+    std::function<void(bool)> onAiSecondaryEnabled;
+    std::function<void()> onPickAiTranslationStyle;  // 弹出翻译版本下拉菜单
+    std::function<void(bool)> onAiAlwaysTranslate;
+    std::function<void(bool)> onAiTrackMatchEnabled;
+    std::function<void(bool)> onAiSyllableTimingEnabled;
+    std::function<void(bool)> onAiEasterEggsEnabled;
+    std::function<void()> onAddAiTrackMatchFirstPlayer;
+    std::function<void(int)> onRemoveAiTrackMatchFirstPlayer;
+    std::function<void()> onEditAiBaseUrl;
+    std::function<void()> onPickAiModel; // 从接口拉取模型列表并弹出选择菜单
+    std::function<void()> onEditAiApiKey;
+    std::function<void()> onTestAiConnection;
     std::function<void(bool)> onQqLocalLyricsEnabled;
     std::function<void(bool)> onQqLocalLyricsPersistOrder;
     std::function<void()> onPickQqLocalLyricsPath;

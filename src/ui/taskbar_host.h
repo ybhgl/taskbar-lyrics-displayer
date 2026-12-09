@@ -27,12 +27,18 @@ struct TaskbarDisplayInfo {
 // 枚举当前已连接到桌面的显示器，以及 Explorer 在该显示器上的任务栏。
 std::vector<TaskbarDisplayInfo> enumerateTaskbarDisplays();
 
+// 悬浮窗口右端的快捷按钮：切换锁定、打开设置。
+enum class FloatingToolAction {
+    ToggleLock,
+    OpenSettings,
+};
+
 // 任务栏渲染模式：极简模式只关闭附加视觉与弹窗，不改变歌词刷新策略。
 // 数值保持与 settings.json 中已有的 0/1/2 语义一致，Minimal 追加为 3。
 
 // 任务栏歌词宿主：内嵌/沉浸时作为 Shell_TrayWnd 的子窗口，AppBar 时切换为
-// Shell 管理的独立顶层窗口。横向显示封面、歌曲信息和当前歌词；内嵌侧边任务栏
-// 改用窄栏封面、逐字竖排歌词和纵向控件。
+// Shell 管理的独立顶层窗口，悬浮模式则是不注册 AppBar 的置顶窗口。横向显示封面、
+// 歌曲信息和当前歌词；内嵌侧边任务栏改用窄栏封面、逐字竖排歌词和纵向控件。
 class TaskbarHost : public ILyricHost {
 public:
     TaskbarHost();
@@ -67,6 +73,9 @@ public:
     void setAnchorChangedCallback(std::function<void(TaskbarAnchorSpec)> cb);
     // 可用锚点集合或当前命中锚点发生变化时同步给应用层（供右键菜单使用）。
     void setAnchorOptionsChangedCallback(std::function<void(std::vector<TaskbarAnchorOption>)> cb);
+    // 悬浮模式拖动松手后通知应用层持久化新的位置偏好（只有位置字段有意义）。
+    void setFloatingLayoutChangedCallback(std::function<void(FloatingLayout)> cb);
+    void setFloatingToolCallback(std::function<void(FloatingToolAction)> cb);
     void setStatusTextCycleCompletedCallback(std::function<void()> cb);
     void setPlacementStatusCallback(std::function<void(TaskbarPlacementStatus)> cb);
     void setAllowOverlap(bool on);
@@ -78,7 +87,10 @@ public:
     std::vector<LyricLine> lyrics() const override;
 
     bool isTaskbar() const override;
+    // 当前显示的排版方向：侧边任务栏或竖向悬浮胶囊为 true。
     bool isVerticalTaskbar() const;
+    // 系统任务栏本身是否位于左右两侧，与悬浮窗口方向无关；用于判断沉浸模式是否可用。
+    bool isVerticalSystemTaskbar() const;
     bool isCompactTaskbar() const;
     std::wstring monitorDeviceName() const;
     int currentLine() const override;

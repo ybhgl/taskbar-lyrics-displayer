@@ -7,6 +7,7 @@
 #include "ui/app_icon.h"
 #include "ui/color_picker_dialog.h"
 #include "ui/dialog_notify.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_controls.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_menu.h"
@@ -14,6 +15,7 @@
 #include "ui/media_control_icons.h"
 #include "ui/settings/artwork.h"
 #include "ui/settings/ids.h"
+#include "ui/settings/page_visuals.h"
 #include "ui/settings/row.h"
 #include "ui/settings/row_painters.h"
 #include "ui/settings/sections.h"
@@ -43,7 +45,13 @@ using namespace settings_ui;
 
 namespace {
 
-constexpr int kFooterItemCount = 3;
+constexpr int kFooterItemCount = 4;
+constexpr int kFooterItemIds[kFooterItemCount] = {kIdOpenOnboarding, kIdOpenDocs, kIdOpenFeedback,
+                                                  kIdOpenAbout};
+
+bool isFooterItem(int id) {
+    return id >= kIdOpenDocs && id <= kIdOpenOnboarding;
+}
 constexpr float kFooterItemH = 32.0f;
 constexpr UINT_PTR kNavIndicatorTimer = 1;
 constexpr UINT kNavIndicatorDurationMs = 180;
@@ -51,6 +59,14 @@ constexpr UINT kNavIndicatorFrameMs = USER_TIMER_MINIMUM;
 constexpr UINT_PTR kContentScrollTimer = 2;
 constexpr UINT_PTR kSearchLocateTimer = 3;
 constexpr ULONGLONG kSearchLocateFadeMs = 800;
+constexpr UINT_PTR kNoticeTimer = 6;
+constexpr UINT kNoticeDurationMs = 5000;
+constexpr UINT_PTR kMotionTimer = 7;
+using fluent::kHoverFadeMs;
+using fluent::kSegmentMotionMs;
+using fluent::kToggleMotionMs;
+constexpr float kPageEnterSec = 0.18f;
+constexpr float kPageEnterOffsetDip = 10.0f;
 constexpr float kContentScrollFrequency = 28.0f;
 // 应用列表卡片内嵌开关的键盘焦点 ID，不对应独立设置行。
 
@@ -58,13 +74,30 @@ constexpr float kWindowW = 1080.0f;
 constexpr float kWindowH = 780.0f;
 constexpr float kMinClientWidthDip = 780.0f;
 constexpr float kMinClientHeightDip = 718.0f;
-constexpr float kMinClientAspectRatio = kMinClientWidthDip / kMinClientHeightDip;
 constexpr float kNavW = 176.0f;
 constexpr float kContentMaxWidthDip = 1000.0f;
 constexpr float kNavIconSize = 16.0f;
 constexpr float kNavIconLeft = 18.0f;
-constexpr float kNavItemH = 40.0f;
+constexpr float kNavItemH = 36.0f;
+constexpr float kNavGroupLabelH = 28.0f;
 constexpr float kNavIconTextGap = 10.0f;
+// 启用 Mica 时标题栏并入客户区，标题栏按钮由共享的 CaptionBar 绘制和响应。
+constexpr float kTitleBarH = fluent::CaptionBar::kHeight;
+constexpr float kPageTitleH = fluent::font_sizes::settings::pageTitle + 10.0f;
+constexpr float kGroupGap = 24.0f;
+constexpr float kNestedIndent = 28.0f;
+// 页面顶部预览卡：左侧示意图面板、中间状态文字、右侧可选的主开关。
+constexpr float kHeroH = 120.0f;
+constexpr float kHeroPad = 12.0f;
+constexpr float kHeroPanelW = 176.0f;
+constexpr float kHeroMasterW = 96.0f;
+// 整组设置因前提不满足而不可用时，组卡片顶部显示的原因提示条。
+constexpr int kIdGroupBanner = 4913;
+constexpr float kBannerPadX = 16.0f;
+constexpr float kBannerPadY = 12.0f;
+constexpr float kBannerIconSize = 16.0f;
+constexpr float kBannerButtonW = 92.0f;
+constexpr float kBannerButtonH = 28.0f;
 constexpr float kTitleTopPadding = 12.0f;
 constexpr float kTitleHintGap = 2.0f;
 constexpr float kHintBottomPadding = 8.0f;
@@ -88,37 +121,78 @@ constexpr float kScrollWheelDip = 72.0f;
 constexpr float kRowIconSize = 16.0f;
 constexpr float kRowIconTextGap = 10.0f;
 constexpr float kRowIconSlotW = kRowIconSize + kRowIconTextGap;
-constexpr float kPageTitleIconSize = 20.0f;
-constexpr float kPageTitleIconTextGap = 10.0f;
+constexpr float kPageTitleIconSize = 32.0f;
+constexpr float kPageTitleGlyphSize = 20.0f;
+constexpr float kPageTitleIconTextGap = 12.0f;
 constexpr float kIdleAppActionW = 58.0f;
 constexpr float kIdleAppActionGap = 8.0f;
 constexpr float kIdleAppDragThreshold = 5.0f;
+constexpr float kScopeSelectorMinW = 96.0f;
+constexpr float kScopeGap = 12.0f;
+constexpr float kScopeButtonPadX = 10.0f;
+constexpr float kScopeIconTextGap = 8.0f;
+constexpr float kScopeChevronW = 8.0f;
+constexpr float kNoticeMinBesideW = 160.0f;
 
 constexpr DWORD kDialogStyle = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME;
 constexpr DWORD kDialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
+
+// 导航按分组排列，顺序与页面序号无关；kNavGroupStart 为各组在 kNavOrder 中的起点。
+constexpr int kNavOrder[kSettingsPageCount] = {
+    0,           kTaskbarModePage, kFloatingCardPage, kMediaPopupPage, kSpectrumPage,
+    kLyricsPage, kAiPage,          kSongToastPage,    kIdlePage,       kPlayerPage,
+    kPerformancePage};
+constexpr int kNavGroupCount = 3;
+constexpr int kNavGroupStart[kNavGroupCount] = {0, 5, 9};
+constexpr const wchar_t* kNavGroupLabels[kNavGroupCount] = {L"外观", L"内容", L"系统"};
+
+int navSlotOf(int page) {
+    for (int slot = 0; slot < kSettingsPageCount; ++slot) {
+        if (kNavOrder[slot] == page)
+            return slot;
+    }
+    return 0;
+}
+
+using fluent::clientAnimationsEnabled;
+using fluent::easeOutCubic;
+
+float motionProgress(ULONGLONG startMs, UINT durationMs) {
+    if (startMs == 0 || durationMs == 0)
+        return 1.0f;
+    const ULONGLONG elapsed = GetTickCount64() - startMs;
+    return elapsed >= durationMs ? 1.0f
+                                 : static_cast<float>(elapsed) / static_cast<float>(durationMs);
+}
+
+bool motionRunning(ULONGLONG startMs, UINT durationMs) {
+    return startMs != 0 && GetTickCount64() - startMs < durationMs;
+}
 
 settings_icon::Kind iconForPage(int page) {
     switch (page) {
     case 0:
         return settings_icon::Kind::Display;
     case kTaskbarModePage:
-        return settings_icon::Kind::Background;
+        return settings_icon::Kind::Layout;
     case kPerformancePage:
         return settings_icon::Kind::Performance;
     case kFloatingCardPage:
-        return settings_icon::Kind::Card;
+        return settings_icon::Kind::FloatingCard;
     case kMediaPopupPage:
-        return settings_icon::Kind::Media;
+        return settings_icon::Kind::PlayControls;
     case kPlayerPage:
-        return settings_icon::Kind::Platform;
+        return settings_icon::Kind::PlayerDetect;
     case kSpectrumPage:
         return settings_icon::Kind::Spectrum;
     case kLyricsPage:
         return settings_icon::Kind::Lyrics;
+    case kAiPage:
+        return settings_icon::Kind::Ai;
     case kSongToastPage:
-        return settings_icon::Kind::Toast;
+        return settings_icon::Kind::SongSwitch;
     case kIdlePage:
-        return settings_icon::Kind::Idle;
+        return settings_icon::Kind::Coffee;
     default:
         return settings_icon::Kind::None;
     }
@@ -143,6 +217,9 @@ struct SettingsDialog::Impl {
     float contentCacheHeight = 0.0f;
     bool hintHeightsDirty = true;
     bool backdrop = false;
+    // 仅在 Mica 生效时隐藏系统标题栏，标题栏按钮与窗口菜单由 CaptionBar 负责。
+    fluent::CaptionBar caption_;
+    bool customFrame() const { return caption_.active(); }
     SettingsSections sections_;
     Row* findRow(int id) { return sections_.findRow(id); }
     bool minimalModeActive() const { return sections_.minimalModeActive(); }
@@ -233,7 +310,15 @@ struct SettingsDialog::Impl {
             openResourceMetricsMenu(*row);
             return;
         }
+        const bool toggle = row && row->kind == ControlKind::Toggle;
+        const bool checkedBefore = toggle && row->checked;
+        const float toggleBefore = toggle ? currentTogglePosition(*row) : 0.0f;
         sections_.onCommand(id, option);
+        if (const Row* after = toggle ? sections_.findRow(id) : nullptr;
+            after && after->checked != checkedBefore)
+            beginToggleMotion(id, toggleBefore);
+        if (const SettingsNotice notice = sections_.takeNotice(); !notice.empty())
+            showNotice(formatNotice(notice));
         if (hwnd)
             surface.invalidate();
     }
@@ -251,18 +336,21 @@ struct SettingsDialog::Impl {
     fluent::FluentDialogSurface surface;
 
     int searchLocatedId = 0;
+    std::wstring noticeText;
+    D2D1_RECT_F noticeRect{};
     ULONGLONG searchLocatedStartMs = 0;
     bool searchLocateFading = false;
     POINT searchLocateInitialCursorPt{LONG_MIN, LONG_MIN};
     std::unique_ptr<ColorPickerDialog> colorPicker;
     std::array<std::wstring, kSettingsPageCount> navItems{
-        L"显示", L"展示模式", L"性能", L"悬浮卡片", L"媒体控件", L"识别播放器", L"频谱", L"歌词",
-        L"切歌行为", L"更多"};
+        L"显示", L"展示模式", L"悬浮卡片", L"媒体控件", L"识别播放器", L"频谱", L"歌词",
+        L"AI 辅助服务", L"切歌行为", L"性能与存储", L"更多"};
     std::array<std::wstring, kSettingsPageCount> pageTitles{
-        L"显示", L"展示模式", L"性能", L"悬浮卡片", L"媒体控件", L"识别播放器", L"频谱", L"歌词",
-        L"切歌行为", L"更多"};
+        L"显示", L"展示模式", L"悬浮卡片", L"媒体控件", L"识别播放器", L"频谱", L"歌词",
+        L"AI 辅助服务", L"切歌行为", L"性能与存储", L"更多"};
     D2D1_RECT_F navRect{};
     std::array<D2D1_RECT_F, kSettingsPageCount> navItemRects{};
+    std::array<D2D1_RECT_F, kNavGroupCount> navGroupLabelRects{};
     std::array<D2D1_RECT_F, kFooterItemCount> footerItemRects{};
     D2D1_RECT_F versionRect{};
     bool navIndicatorAnimating = false;
@@ -274,6 +362,30 @@ struct SettingsDialog::Impl {
     std::array<D2D1_RECT_F, kSettingsPageCount> pageTitleIconRects{};
     std::array<D2D1_RECT_F, kSettingsPageCount> pageTitleRects{};
     D2D1_RECT_F contentViewportRect{};
+    // 当前页的预览卡几何；没有预览卡的页面保持为空矩形。
+    D2D1_RECT_F heroRect{};
+    D2D1_RECT_F heroPanelRect{};
+    D2D1_RECT_F heroTextRect{};
+    struct GroupBanner {
+        size_t firstRow = 0;
+        std::wstring text;
+        int targetPage = -1;
+        int targetId = 0;
+        float height = 0.0f;
+        D2D1_RECT_F rect{};
+        D2D1_RECT_F textRect{};
+        D2D1_RECT_F buttonRect{};
+    };
+    // 当前页整组不可用的提示条，由 updateGroupBanners 按行可用态推导，不单独保存状态。
+    std::vector<GroupBanner> groupBanners;
+    D2D1_RECT_F monitorScopeRect{};
+    float monitorScopeSeparatorX = 0.0f;
+    // 作用域控件按文字实测宽度排布；首次绘制前使用估算值。
+    float scopeTitleTextW = 0.0f;
+    float scopeSelectorW = 168.0f;
+    float scopeToggleLabelW = 104.0f;
+    float scopeSyncW = 112.0f;
+    bool noticeCoversScope = false;
     D2D1_RECT_F scrollTrackRect{};
     D2D1_RECT_F scrollThumbRect{};
     float contentHeight = 0.0f;
@@ -296,8 +408,25 @@ struct SettingsDialog::Impl {
     int hoverOption = -1;
     int pressedId = 0;
     int pressedOption = -1;
+    int pressedDisabledId = 0;
+    int pressedDisabledOption = -1;
     int focusedId = kIdNav;
     bool focusVisible = false;
+    // 悬停淡入淡出、开关滑块和分段选择滑块共用一个帧时钟；页面进入动画交给合成器。
+    ULONGLONG hoverStartMs = 0;
+    int leaveId = 0;
+    int leaveOption = -1;
+    float leaveFrom = 0.0f;
+    ULONGLONG leaveStartMs = 0;
+    int toggleMotionId = 0;
+    float toggleMotionFrom = 0.0f;
+    ULONGLONG toggleMotionStartMs = 0;
+    int segmentMotionId = 0;
+    int segmentMotionTo = -1;
+    float segmentMotionFrom = 0.0f;
+    ULONGLONG segmentMotionStartMs = 0;
+    bool motionTimerRunning = false;
+    bool pageEnterPending = false;
 
     SliderEditor slider_{{hwnd, focusedId, contentViewportRect,
                           [this](int id) { return findRow(id); }, [this](int id) { onCommand(id); },
@@ -322,18 +451,7 @@ struct SettingsDialog::Impl {
                                           commitSliderEditor();
                                   },
                                   [this](const SettingsSearchResult& result) {
-                                      showPage(result.page);
-                                      surface.invalidate();
-                                      UpdateWindow(hwnd);
-                                      if (auto* row = findRow(result.id)) {
-                                          setContentScroll(contentScroll + row->cardRect.top -
-                                                           contentViewportRect.top - 12.0f);
-                                          startSearchLocateHighlight(result.id);
-                                          focusedId = row->enabled ? result.id : kIdNav;
-                                      }
-                                      SetFocus(hwnd);
-                                      focusVisible = false;
-                                      surface.invalidate();
+                                      revealSetting(result.page, result.id);
                                   }};
     bool searching() const { return search_.searching(); }
     void refreshSearch() { search_.refreshSearch(); }
@@ -437,24 +555,6 @@ struct SettingsDialog::Impl {
 
 
 
-    // 播放进度背景与背景波浪共用同一层背景，二者互斥：
-    // 背景波浪生效（频谱开 + 梦幻波浪 + 背景开关开）时进度背景不可用
-
-    // 背景波浪行的可用态：频谱开 + 梦幻波浪样式
-
-
-
-
-
-
-
-
-
-
-
-
-
-
     void openColorPicker(int id) {
         if (colorPicker && colorPicker->isOpen()) {
             SetForegroundWindow(colorPicker->hwnd());
@@ -485,16 +585,11 @@ struct SettingsDialog::Impl {
                     sections_.actions.onFloatingCardBackgroundColor(color);
             } else if (id == kIdSpectrumColor) {
                 sections_.state.spectrumColor = color;
-                sections_.state.spectrumCustomColor = true;
-                sections_.state.spectrumFollowAlbum = false;
-                if (auto* mode = findRow(kIdSpectrumColorMode))
-                    mode->selected = 2;
                 if (sections_.actions.onSpectrumColor)
                     sections_.actions.onSpectrumColor(color);
             }
             if (auto* row = findRow(id))
                 row->controlText = colorText(color);
-            updateImmersiveRowsEnabled();
             surface.invalidate();
         });
         colorPicker->show();
@@ -623,6 +718,12 @@ struct SettingsDialog::Impl {
                     shift(rect);
             }
         }
+        for (auto* rect : {&heroRect, &heroPanelRect, &heroTextRect})
+            shift(*rect);
+        for (auto& banner : groupBanners) {
+            for (auto* rect : {&banner.rect, &banner.textRect, &banner.buttonRect})
+                shift(*rect);
+        }
         updateScrollBarGeometry();
         layoutSliderEditor();
         if (contentCacheNeedsUpdate()) {
@@ -727,6 +828,209 @@ struct SettingsDialog::Impl {
             KillTimer(hwnd, kSearchLocateTimer);
     }
 
+    // 提示中的设置名：去掉开头的「开启」「启用」；不在当前页且与上一处引用不同页时带上页面名。
+    std::wstring noticeRowName(int id, int& lastPage) const {
+        const auto format = [&](const Row& row, int page) {
+            std::wstring name = row.text;
+            for (const wchar_t* prefix : {L"开启", L"启用"}) {
+                if (name.size() > 2 && name.starts_with(prefix)) {
+                    name.erase(0, 2);
+                    name.erase(0, name.find_first_not_of(L' '));
+                }
+            }
+            name = L"「" + name + L"」";
+            const bool showPage = page != activePage && page != lastPage;
+            lastPage = page;
+            return showPage ? pageTitles[page] + L"页的" + name : name;
+        };
+        for (int page = 0; page < kSettingsPageCount; ++page) {
+            for (const auto& row : sections_.rows[page]) {
+                if (row.id == id)
+                    return format(row, page);
+            }
+        }
+        // 作用域栏在当前页可见时按当前页引用，否则指向其完整入口「展示模式」页。
+        for (const auto& row : sections_.scopeRows) {
+            if (row.id == id)
+                return format(row, sections_.scopeRowOnPage(activePage, id) ? activePage
+                                                                           : kTaskbarModePage);
+        }
+        return {};
+    }
+
+    std::wstring formatNotice(const SettingsNotice& notice) const {
+        int lastPage = activePage;
+        std::wstring turnedOn;
+        std::wstring turnedOff;
+        const std::wstring source = noticeRowName(notice.sourceId, lastPage);
+        for (const auto& [id, checked] : notice.linked)
+            (checked ? turnedOn : turnedOff) += noticeRowName(id, lastPage);
+        std::wstring text;
+        if (!notice.linked.empty()) {
+            text = (notice.sourceChecked ? L"开启" : L"关闭") + source + L"后，已同时";
+            if (!turnedOff.empty())
+                text += L"关闭" + turnedOff;
+            if (!turnedOn.empty())
+                text += (turnedOff.empty() ? L"开启" : L"，并开启") + turnedOn;
+        }
+        if (notice.requiredId != 0) {
+            if (!text.empty())
+                text += L"；";
+            text += source + L"需要开启" + noticeRowName(notice.requiredId, lastPage) +
+                    L"后才会生效";
+        }
+        return text;
+    }
+
+    std::wstring formatNoticeParts(const NoticeParts& parts) const {
+        int lastPage = activePage;
+        std::wstring text;
+        for (const auto& part : parts)
+            text += part.rowId != 0 ? noticeRowName(part.rowId, lastPage) : part.text;
+        return text;
+    }
+
+    // 点击不可用的设置项或选项时说明原因；没有已知原因时退回该项自身的说明文字。
+    void explainDisabled(int id, int option) {
+        const Row* row = findRow(id);
+        if (!row)
+            return;
+        int lastPage = activePage;
+        const bool optionTarget = option >= 0 && option < static_cast<int>(row->options.size());
+        const std::wstring subject =
+            optionTarget ? L"「" + row->options[static_cast<size_t>(option)] + L"」"
+                         : noticeRowName(id, lastPage);
+        std::wstring reason = formatNoticeParts(sections_.disabledReason(id, option));
+        if (reason.empty() && !optionTarget && row->showHint) {
+            reason = row->hint;
+            while (!reason.empty() && reason.back() == L'。')
+                reason.pop_back();
+        }
+        showNotice(reason.empty() ? subject + L"当前不可用" : reason);
+    }
+
+    // 命中不可用的设置卡片，或可用单选项中被禁用的选项。
+    int disabledTargetAt(float x, float y, int& option) const {
+        option = -1;
+        for (const auto& row : sections_.scopeRows) {
+            if (!noticeCoversScope && !row.enabled &&
+                sections_.scopeRowOnPage(activePage, row.id) && contains(row.cardRect, x, y))
+                return row.id;
+        }
+        if (!contains(contentViewportRect, x, y))
+            return 0;
+        for (const auto& row : sections_.rows[activePage]) {
+            if (row.kind == ControlKind::Header || row.kind == ControlKind::Info ||
+                !contains(row.cardRect, x, y))
+                continue;
+            if (!row.enabled)
+                return row.id;
+            if (row.kind != ControlKind::Radio && row.kind != ControlKind::ModeGrid)
+                return 0;
+            for (size_t i = 0; i < row.optionRects.size(); ++i) {
+                if (contains(row.optionRects[i], x, y) && !isOptionEnabled(row, i)) {
+                    option = static_cast<int>(i);
+                    return row.id;
+                }
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    void showNotice(std::wstring text) {
+        if (!hwnd || text.empty())
+            return;
+        noticeText = std::move(text);
+        SetTimer(hwnd, kNoticeTimer, kNoticeDurationMs, nullptr);
+        surface.invalidate();
+    }
+
+    void hideNotice() {
+        if (hwnd)
+            KillTimer(hwnd, kNoticeTimer);
+        noticeCoversScope = false;
+        if (noticeText.empty())
+            return;
+        noticeText.clear();
+        // 描边骑在矩形边缘并带抗锯齿，重绘区域需向外扩展，否则会残留边框像素。
+        constexpr float kNoticeDirtyMargin = 2.0f;
+        const float scale = surface.dipScale();
+        const RECT dirty{
+            static_cast<LONG>(std::floor((noticeRect.left - kNoticeDirtyMargin) * scale)),
+            static_cast<LONG>(std::floor((noticeRect.top - kNoticeDirtyMargin) * scale)),
+            static_cast<LONG>(std::ceil((noticeRect.right + kNoticeDirtyMargin) * scale)),
+            static_cast<LONG>(std::ceil((noticeRect.bottom + kNoticeDirtyMargin) * scale))};
+        noticeRect = {};
+        surface.invalidate(&dirty);
+    }
+
+    // 提示放在页面标题行右侧，不遮挡设置内容；放不下一行时最多换成两行。
+    // 标题行有显示器控件时排在控件右侧，空间不足两行时临时覆盖控件，点击提示即可关闭。
+    void drawNotice(fluent::FluentDialogSurface::Painter& painter) {
+        noticeRect = {};
+        noticeCoversScope = false;
+        if (noticeText.empty())
+            return;
+        const auto& p = painter.colors();
+        const D2D1_RECT_F& title = pageTitleRects[activePage];
+        auto* format = painter.textFormat(fluent::font_sizes::caption, 400);
+        const float titleW =
+            painter.measureTextWidth(pageTitles[activePage], pageTitleFormat(painter));
+        if (!format)
+            return;
+        constexpr float kPadX = 12.0f;
+        constexpr float kPadY = 6.0f;
+        float noticeLeft = title.left + titleW + 24.0f;
+        const float fullTextW = std::ceil(painter.measureTextWidth(noticeText, format)) + 1.0f;
+        const float noticeRight = title.right;
+        if (monitorScopeRect.right > monitorScopeRect.left) {
+            const float besideLeft = monitorScopeRect.right + 16.0f;
+            const float besideW = noticeRight - besideLeft - kPadX * 2.0f;
+            if (besideW >= kNoticeMinBesideW && fullTextW <= besideW * 2.0f)
+                noticeLeft = besideLeft;
+            else
+                noticeCoversScope = true;
+        }
+        const float available = noticeRight - noticeLeft - 24.0f;
+        if (available < 80.0f) {
+            noticeCoversScope = false;
+            return;
+        }
+        const float maxTop = customFrame() ? kTitleBarH : 6.0f;
+        const float maxBottom = contentViewportRect.top - 4.0f;
+        const float textW = std::min(fullTextW, available);
+        auto* layout = painter.textLayout(noticeText, format, textW,
+                                          std::max(1.0f, maxBottom - maxTop - kPadY * 2.0f));
+        if (!layout)
+            return;
+        DWRITE_TEXT_METRICS metrics{};
+        layout->GetMetrics(&metrics);
+        const float centerY = (title.top + title.bottom) * 0.5f;
+        const float boxH = std::min(std::max(30.0f, metrics.height + kPadY * 2.0f),
+                                    maxBottom - maxTop);
+        const float top = std::clamp(centerY - boxH * 0.5f, maxTop, maxBottom - boxH);
+        noticeRect = D2D1::RectF(noticeRight - textW - kPadX * 2.0f, top, noticeRight, top + boxH);
+        if (noticeCoversScope)
+            noticeRect.left = std::min(noticeRect.left, monitorScopeRect.left - 4.0f);
+        layout->SetMaxHeight(boxH - kPadY * 2.0f);
+        layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+        const bool dark = fluent::isDarkMode();
+        if (noticeCoversScope)
+            painter.fillRoundRect(p.windowBg, noticeRect, 6.0f);
+        painter.fillRoundRect(
+            D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, dark ? 0.18f : 0.10f), noticeRect,
+            6.0f);
+        painter.strokeRoundRect(
+            D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b, dark ? 0.36f : 0.26f), noticeRect,
+            1.0f, 6.0f);
+        painter.drawTextLayout(layout, D2D1::Point2F(noticeRight - kPadX - textW, top + kPadY),
+                               p.text,
+                               static_cast<D2D1_DRAW_TEXT_OPTIONS>(
+                                   D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT |
+                                   D2D1_DRAW_TEXT_OPTIONS_CLIP));
+    }
+
     void startSearchLocateHighlight(int rowId) {
         stopSearchLocateHighlight();
         if (rowId == 0)
@@ -809,6 +1113,22 @@ struct SettingsDialog::Impl {
         return id >= kIdLyricEffectFirst && id < kIdLyricEffectFirst + kLyricEffectCount;
     }
 
+    // 字体行在标题下方显示当前字体。
+    static bool hasValueLine(const Row& row) {
+        return row.id == kIdPickFont || row.id == kIdPickUiFont;
+    }
+
+    // 预览卡承载的主开关；分组标题的 id 为 0，必须先排除没有主开关的页面。
+    bool isHeroMaster(const Row& row) const {
+        const int id = page_visuals::heroMasterId(activePage);
+        return id != 0 && row.id == id;
+    }
+
+    Row* heroMasterRow() {
+        const int id = page_visuals::heroMasterId(activePage);
+        return id != 0 ? findRow(id) : nullptr;
+    }
+
     static bool isSegmentedChoice(const Row& row) {
         return row.kind == ControlKind::Radio && row.id != kIdCoverEffect &&
                row.id != kIdSpectrumStyle && row.id != kIdHoverControlStyle &&
@@ -818,13 +1138,13 @@ struct SettingsDialog::Impl {
     void updateHintHeights(fluent::FluentDialogSurface::Painter& painter) {
         bool changed = false;
         for (auto& row : sections_.rows[activePage]) {
-            if (row.kind == ControlKind::Header)
+            if (row.kind == ControlKind::Header || isHeroMaster(row))
                 continue;
             float labelW = row.labelRect.right - row.labelRect.left;
             if (isSegmentedChoice(row)) {
                 const float availableWidth = std::max(
                     0.0f, contentViewportRect.right - contentViewportRect.left -
-                              32.0f - kRowIconSlotW);
+                              32.0f - kRowIconSlotW - (row.nested ? kNestedIndent : 0.0f));
                 float optionWidth = 0.0f;
                 auto* optionFormat = painter.textFormat(fluent::font_sizes::label, 400, false, true);
                 for (const auto& option : row.options)
@@ -856,11 +1176,11 @@ struct SettingsDialog::Impl {
             const float titleHeight =
                 std::max(kTitleMinHeight, measuredTitleHeight);
             const float measuredValueHeight =
-                row.id == kIdPickFont
+                hasValueLine(row)
                     ? measureTextHeight(painter, row.valueText, labelW, fluent::font_sizes::label)
                     : 0.0f;
             const float valueHeight =
-                row.id == kIdPickFont && !row.valueText.empty()
+                hasValueLine(row) && !row.valueText.empty()
                     ? std::max(kTitleMinHeight, measuredValueHeight)
                     : 0.0f;
             float requiredHeight = row.minHeight;
@@ -873,18 +1193,18 @@ struct SettingsDialog::Impl {
                     requiredHeight, kTitleTopPadding + titleHeight +
                                         (hintHeight > 0.0f ? kTitleHintGap + hintHeight : 0.0f) +
                                         controlBlockHeight + kHintBottomPadding);
-            } else if (row.id == kIdPickFont) {
+            } else if (hasValueLine(row)) {
                 const float hintHeight =
-                    measureTextHeight(painter, row.hint, labelW, fluent::font_sizes::caption);
-                if (hintHeight > 0.0f) {
-                    const float valueBlockHeight =
-                        valueHeight > 0.0f
-                            ? kTitleHintGap + valueHeight + kTitleHintGap
-                            : 0.0f;
-                    requiredHeight = std::max(
-                        requiredHeight, kTitleTopPadding + titleHeight + valueBlockHeight +
-                                            hintHeight + kHintBottomPadding);
-                }
+                    row.showHint
+                        ? measureTextHeight(painter, row.hint, labelW, fluent::font_sizes::caption)
+                        : 0.0f;
+                const float valueBlockHeight =
+                    valueHeight > 0.0f ? kTitleHintGap + valueHeight : 0.0f;
+                const float hintBlockHeight =
+                    hintHeight > 0.0f ? kTitleHintGap + hintHeight : 0.0f;
+                requiredHeight = std::max(
+                    requiredHeight, kTitleTopPadding + titleHeight + valueBlockHeight +
+                                        hintBlockHeight + kHintBottomPadding);
             } else if (row.kind == ControlKind::Info) {
                 const float hintHeight =
                     row.showHint && !row.hint.empty() ? measureHintHeight(painter, row) : 0.0f;
@@ -937,8 +1257,218 @@ struct SettingsDialog::Impl {
                 changed = true;
             }
         }
+        if (updateGroupBanners(painter))
+            changed = true;
         if (changed)
             layout();
+    }
+
+    // 以分组标题分隔的连续设置行为一组；预览卡承载的主开关不计入任何组。
+    template <typename Visit>
+    void forEachGroup(const std::vector<Row>& pageRows, Visit visit) const {
+        const auto grouped = [&](const Row& row) {
+            return row.kind != ControlKind::Header && !isHeroMaster(row);
+        };
+        for (size_t first = 0; first < pageRows.size();) {
+            if (!grouped(pageRows[first])) {
+                ++first;
+                continue;
+            }
+            size_t end = first + 1;
+            while (end < pageRows.size() && grouped(pageRows[end]))
+                ++end;
+            visit(first, end);
+            first = end;
+        }
+    }
+
+    int pageOfRow(int id) const {
+        if (id == 0)
+            return -1;
+        if (sections_.isScopeRow(id))
+            return sections_.scopeRowOnPage(activePage, id) ? activePage : kTaskbarModePage;
+        for (int page = 0; page < kSettingsPageCount; ++page) {
+            for (const auto& row : sections_.rows[page]) {
+                if (row.id == id)
+                    return page;
+            }
+        }
+        return -1;
+    }
+
+    // 整组设置均不可用且原因指向其他页面（或没有可跳转的设置）时，在组顶部说明原因；
+    // 依赖本页上级设置的情况用户可直接看到，不重复提示。返回提示条是否变化。
+    bool updateGroupBanners(fluent::FluentDialogSurface::Painter& painter) {
+        std::vector<GroupBanner> next;
+        const auto& pageRows = sections_.rows[activePage];
+        const float contentW = contentViewportRect.right - contentViewportRect.left;
+        forEachGroup(pageRows, [&](size_t first, size_t end) {
+            size_t reasonRow = end;
+            for (size_t i = first; i < end; ++i) {
+                if (pageRows[i].kind == ControlKind::Info)
+                    continue;
+                if (pageRows[i].enabled)
+                    return;
+                if (reasonRow == end)
+                    reasonRow = i;
+            }
+            if (reasonRow == end)
+                return;
+            const NoticeParts parts = sections_.disabledReason(pageRows[reasonRow].id);
+            if (parts.empty())
+                return;
+            int targetId = 0;
+            for (const auto& part : parts) {
+                if (part.rowId != 0) {
+                    targetId = part.rowId;
+                    break;
+                }
+            }
+            const int targetPage = pageOfRow(targetId);
+            if (targetId != 0 && targetPage == activePage)
+                return;
+            GroupBanner banner;
+            banner.firstRow = first;
+            banner.text = formatNoticeParts(parts);
+            banner.targetId = targetPage >= 0 ? targetId : 0;
+            banner.targetPage = targetPage;
+            if (banner.text.empty() ||
+                std::any_of(next.begin(), next.end(),
+                            [&](const GroupBanner& shown) { return shown.text == banner.text; }))
+                return;
+            const float textW =
+                contentW - kBannerPadX * 2.0f - kBannerIconSize - 10.0f -
+                (banner.targetId != 0 ? kBannerButtonW + 16.0f : 0.0f);
+            const float textH =
+                measureTextHeight(painter, banner.text, std::max(40.0f, textW),
+                                  fluent::font_sizes::label);
+            banner.height = std::max(kBannerButtonH, textH) + kBannerPadY * 2.0f;
+            next.push_back(std::move(banner));
+        });
+        const bool same =
+            next.size() == groupBanners.size() &&
+            std::equal(next.begin(), next.end(), groupBanners.begin(),
+                       [](const GroupBanner& a, const GroupBanner& b) {
+                           return a.firstRow == b.firstRow && a.text == b.text &&
+                                  a.targetId == b.targetId &&
+                                  std::fabs(a.height - b.height) <= 0.5f;
+                       });
+        if (same)
+            return false;
+        groupBanners = std::move(next);
+        return true;
+    }
+
+    const GroupBanner* bannerForRow(size_t index) const {
+        for (const auto& banner : groupBanners) {
+            if (banner.firstRow == index)
+                return &banner;
+        }
+        return nullptr;
+    }
+
+    // 切到设置所在页面，滚动到该行并短暂高亮；搜索结果与提示条跳转共用。
+    void revealSetting(int page, int id) {
+        showPage(page);
+        surface.invalidate();
+        UpdateWindow(hwnd);
+        bool scopeFocus = false;
+        if (auto* row = findRow(id); row && sections_.isScopeRow(id)) {
+            // 作用域栏不在滚动内容中，直接以焦点框标出。
+            scopeFocus = row->enabled;
+            focusedId = row->enabled ? id : kIdNav;
+        } else if (row) {
+            setContentScroll(contentScroll + row->cardRect.top - contentViewportRect.top - 12.0f);
+            startSearchLocateHighlight(id);
+            focusedId = row->enabled ? id : kIdNav;
+        }
+        SetFocus(hwnd);
+        focusVisible = scopeFocus;
+        surface.invalidate();
+    }
+
+    // 显示器控件紧跟页面标题文字，从左向右依次为显示器选择、显示开关和同步按钮；
+    // 空间不足时只压缩选择按钮并省略文字。各行 cardRect 即其可点击区域。
+    void layoutMonitorScope() {
+        monitorScopeRect = D2D1::RectF(0, 0, 0, 0);
+        monitorScopeSeparatorX = 0.0f;
+        if (!sections_.monitorScopeVisible(activePage))
+            return;
+        const D2D1_RECT_F& title = pageTitleRects[activePage];
+        const float centerY = (title.top + title.bottom) * 0.5f;
+        const float top = centerY - fluent::metrics::controlHeight * 0.5f;
+        const float bottom = top + fluent::metrics::controlHeight;
+        Row* selector = findRow(kIdTaskbarMonitor);
+        Row* toggle = findRow(kIdMonitorEnabled);
+        Row* sync = findRow(kIdApplyMonitorToAll);
+        if (selector && !sections_.scopeRowOnPage(activePage, selector->id))
+            selector = nullptr;
+        if (toggle && !sections_.scopeRowOnPage(activePage, toggle->id))
+            toggle = nullptr;
+        if (sync && !sections_.scopeRowOnPage(activePage, sync->id))
+            sync = nullptr;
+        const float left = title.left + scopeTitleTextW + 16.0f;
+        float trailingW = 0.0f;
+        if (toggle)
+            trailingW += kScopeGap * 2.0f + scopeToggleLabelW + kScopeIconTextGap + toggle->controlW;
+        if (sync)
+            trailingW += kScopeGap + scopeSyncW;
+        float x = left;
+        if (selector) {
+            const float width = std::max(kScopeSelectorMinW,
+                                         std::min(scopeSelectorW, title.right - left - trailingW));
+            selector->controlRect = D2D1::RectF(x, top, x + width, bottom);
+            selector->cardRect = selector->controlRect;
+            x = selector->controlRect.right;
+        }
+        if (toggle) {
+            monitorScopeSeparatorX = std::round(x + kScopeGap);
+            const float labelLeft = monitorScopeSeparatorX + kScopeGap;
+            toggle->labelRect =
+                D2D1::RectF(labelLeft, top, labelLeft + scopeToggleLabelW, bottom);
+            const float toggleLeft = toggle->labelRect.right + kScopeIconTextGap;
+            toggle->controlRect = D2D1::RectF(toggleLeft, centerY - 10.0f,
+                                              toggleLeft + toggle->controlW, centerY + 10.0f);
+            toggle->cardRect = D2D1::RectF(labelLeft, top, toggle->controlRect.right, bottom);
+            x = toggle->controlRect.right;
+        }
+        if (sync) {
+            const float syncLeft = x + kScopeGap;
+            sync->controlRect = D2D1::RectF(syncLeft, top, syncLeft + scopeSyncW, bottom);
+            sync->cardRect = sync->controlRect;
+            x = sync->controlRect.right;
+        }
+        monitorScopeRect = D2D1::RectF(left, top, x, bottom);
+    }
+
+    // 按实测文字宽度更新控件尺寸；宽度变化时只重排标题行，不影响内容区布局。
+    void measureMonitorScope(fluent::FluentDialogSurface::Painter& painter) {
+        auto* format = painter.textFormat(fluent::font_sizes::label, 400, false, true);
+        if (!format)
+            return;
+        const auto measure = [&](int id) {
+            const Row* row = findRow(id);
+            if (!row)
+                return 0.0f;
+            return std::ceil(painter.measureTextWidth(
+                id == kIdMonitorEnabled ? row->text : row->controlText, format));
+        };
+        const float titleW = std::ceil(painter.measureTextWidth(
+            pageTitles[activePage], pageTitleFormat(painter)));
+        const float selectorW = kScopeButtonPadX * 2.0f + kRowIconSize + kScopeIconTextGap +
+                                measure(kIdTaskbarMonitor) + kScopeIconTextGap + kScopeChevronW;
+        const float toggleLabelW = measure(kIdMonitorEnabled);
+        const float syncW = kScopeButtonPadX * 2.0f + kRowIconSize + kScopeIconTextGap +
+                            measure(kIdApplyMonitorToAll);
+        const auto differs = [](float a, float b) { return std::fabs(a - b) > 0.5f; };
+        if (!differs(titleW, scopeTitleTextW) && !differs(selectorW, scopeSelectorW) &&
+            !differs(toggleLabelW, scopeToggleLabelW) && !differs(syncW, scopeSyncW))
+            return;
+        scopeTitleTextW = titleW;
+        scopeSelectorW = selectorW;
+        scopeToggleLabelW = toggleLabelW;
+        scopeSyncW = syncW;
+        layoutMonitorScope();
     }
 
     void layout() {
@@ -950,11 +1480,34 @@ struct SettingsDialog::Impl {
         const float w = std::max(0.0f, static_cast<float>(rc.right - rc.left) / s);
         const float h = std::max(0.0f, static_cast<float>(rc.bottom - rc.top) / s);
 
-        search_.setTriggerRect(D2D1::RectF(16.0f, 14.0f, 12.0f + kNavW - 4.0f, 48.0f));
-        navRect = D2D1::RectF(12.0f, 58.0f, 12.0f + kNavW, std::max(58.0f, h - 12.0f));
+        const float titleBarH = customFrame() ? kTitleBarH : 0.0f;
+        const float captionButtonsLeft = caption_.buttonsLeft();
+        if (customFrame()) {
+            // 搜索框在标题栏中居中，并避开左侧窗口标题和右侧系统按钮。
+            const float triggerW = std::clamp(std::round(w * 0.34f), 260.0f, 420.0f);
+            float triggerLeft = std::round((w - triggerW) * 0.5f);
+            triggerLeft = std::min(triggerLeft, captionButtonsLeft - 16.0f - triggerW);
+            triggerLeft = std::max(triggerLeft, 120.0f);
+            search_.setTriggerRect(D2D1::RectF(triggerLeft, 8.0f, triggerLeft + triggerW, 40.0f));
+        } else {
+            search_.setTriggerRect(D2D1::RectF(16.0f, 14.0f, 12.0f + kNavW - 4.0f, 48.0f));
+        }
+        const float navTop = customFrame() ? titleBarH + 4.0f : 58.0f;
+        navRect = D2D1::RectF(12.0f, navTop, 12.0f + kNavW, std::max(navTop, h - 12.0f));
+        float navY = navRect.top;
+        for (int group = 0; group < kNavGroupCount; ++group) {
+            navGroupLabelRects[group] = D2D1::RectF(navRect.left + kNavIconLeft, navY,
+                                                    navRect.right - 12.0f, navY + kNavGroupLabelH);
+            navY += kNavGroupLabelH;
+            const int end =
+                group + 1 < kNavGroupCount ? kNavGroupStart[group + 1] : kSettingsPageCount;
+            for (int slot = kNavGroupStart[group]; slot < end; ++slot) {
+                navItemRects[kNavOrder[slot]] =
+                    D2D1::RectF(navRect.left, navY, navRect.right, navY + kNavItemH);
+                navY += kNavItemH;
+            }
+        }
         for (int i = 0; i < kSettingsPageCount; ++i) {
-            navItemRects[i] = D2D1::RectF(navRect.left, navRect.top + i * kNavItemH,
-                                          navRect.right, navRect.top + (i + 1) * kNavItemH);
             pageTitleIconRects[i] = D2D1::RectF(0, 0, 0, 0);
             pageTitleRects[i] = D2D1::RectF(0, 0, 0, 0);
         }
@@ -972,13 +1525,32 @@ struct SettingsDialog::Impl {
         const float contentW = std::min(availableContentW, kContentMaxWidthDip);
         // 内容达到最大宽度后，在导航栏右侧的可用区域内居中。
         const float contentX = contentLeft + (availableContentW - contentW) * 0.5f;
+        const float pageTitleTop = customFrame() ? titleBarH + 2.0f : 12.0f;
+        const float pageTitleIconTop = pageTitleTop + (kPageTitleH - kPageTitleIconSize) * 0.5f;
         pageTitleIconRects[activePage] =
-            D2D1::RectF(contentX, 18.0f, contentX + kPageTitleIconSize,
-                        18.0f + kPageTitleIconSize);
+            D2D1::RectF(contentX, pageTitleIconTop, contentX + kPageTitleIconSize,
+                        pageTitleIconTop + kPageTitleIconSize);
         pageTitleRects[activePage] =
-            D2D1::RectF(contentX + kPageTitleIconSize + kPageTitleIconTextGap, 14.0f,
-                        contentX + contentW, 14.0f + fluent::metrics::titleHeight);
-        const float contentTop = 14.0f + fluent::metrics::titleHeight + 16.0f;
+            D2D1::RectF(contentX + kPageTitleIconSize + kPageTitleIconTextGap, pageTitleTop,
+                        contentX + contentW, pageTitleTop + kPageTitleH);
+        const auto clearGeometry = [](Row& row) {
+            row.cardRect = D2D1::RectF(0, 0, 0, 0);
+            row.iconRect = D2D1::RectF(0, 0, 0, 0);
+            row.labelRect = D2D1::RectF(0, 0, 0, 0);
+            row.valueRect = D2D1::RectF(0, 0, 0, 0);
+            row.hintRect = D2D1::RectF(0, 0, 0, 0);
+            row.controlRect = D2D1::RectF(0, 0, 0, 0);
+            row.artworkRect = D2D1::RectF(0, 0, 0, 0);
+            row.addAppRect = D2D1::RectF(0, 0, 0, 0);
+            row.appItemRects.clear();
+            row.appEditRects.clear();
+            row.appDeleteRects.clear();
+            row.optionRects.clear();
+        };
+        const float contentTop = pageTitleTop + kPageTitleH + 12.0f;
+        for (auto& row : sections_.scopeRows)
+            clearGeometry(row);
+        layoutMonitorScope();
         const float contentBottom = std::max(contentTop, h - 12.0f);
         contentViewportRect =
             D2D1::RectF(contentX, contentTop, contentX + contentW, contentBottom);
@@ -994,12 +1566,19 @@ struct SettingsDialog::Impl {
 
         float contentEnd = contentTop;
         auto& pageRows = sections_.rows[activePage];
+        const bool hero = page_visuals::pageHasHero(activePage);
+        if (hero)
+            contentEnd += kHeroH + kGroupGap;
         for (size_t i = 0; i < pageRows.size(); ++i) {
             auto& row = pageRows[i];
             // 同组设置连续排列，仅在标题和分组之间留白。
             row.gapAfter = row.kind == ControlKind::Header ? kRowGap : 0.0f;
             if (i + 1 < pageRows.size() && pageRows[i + 1].kind == ControlKind::Header)
-                row.gapAfter = fluent::metrics::sectionGap;
+                row.gapAfter = kGroupGap;
+            if (isHeroMaster(row))
+                continue;
+            if (const GroupBanner* banner = bannerForRow(i))
+                contentEnd += banner->height;
             contentEnd += row.height + row.gapAfter;
         }
         if (!sections_.rows[activePage].empty())
@@ -1014,23 +1593,38 @@ struct SettingsDialog::Impl {
 
         float y = contentTop - contentPaintScroll;
         for (auto& page : sections_.rows) {
-            for (auto& row : page) {
-                row.cardRect = D2D1::RectF(0, 0, 0, 0);
-                row.iconRect = D2D1::RectF(0, 0, 0, 0);
-                row.labelRect = D2D1::RectF(0, 0, 0, 0);
-                row.valueRect = D2D1::RectF(0, 0, 0, 0);
-                row.hintRect = D2D1::RectF(0, 0, 0, 0);
-                row.controlRect = D2D1::RectF(0, 0, 0, 0);
-                row.artworkRect = D2D1::RectF(0, 0, 0, 0);
-                row.addAppRect = D2D1::RectF(0, 0, 0, 0);
-                row.appItemRects.clear();
-                row.appEditRects.clear();
-                row.appDeleteRects.clear();
-                row.optionRects.clear();
+            for (auto& row : page)
+                clearGeometry(row);
+        }
+        heroRect = heroPanelRect = heroTextRect = D2D1::RectF(0, 0, 0, 0);
+        if (hero) {
+            heroRect = D2D1::RectF(contentX, y, contentX + contentW, y + kHeroH);
+            heroPanelRect = D2D1::RectF(heroRect.left + kHeroPad, heroRect.top + kHeroPad,
+                                        heroRect.left + kHeroPad + kHeroPanelW,
+                                        heroRect.bottom - kHeroPad);
+            float textRight = heroRect.right - 20.0f;
+            if (Row* master = heroMasterRow()) {
+                // 主开关以整张预览卡为卡片区域，只有开关本身响应点击。
+                const float centerY = (heroRect.top + heroRect.bottom) * 0.5f;
+                master->cardRect = heroRect;
+                master->controlRect = D2D1::RectF(heroRect.right - 20.0f - master->controlW,
+                                                  centerY - 12.0f, heroRect.right - 20.0f,
+                                                  centerY + 12.0f);
+                master->labelRect = D2D1::RectF(master->controlRect.left - 8.0f - 32.0f,
+                                                centerY - 12.0f, master->controlRect.left - 8.0f,
+                                                centerY + 12.0f);
+                textRight = heroRect.right - 20.0f - kHeroMasterW;
             }
+            heroTextRect = D2D1::RectF(heroPanelRect.right + 20.0f, heroRect.top + kHeroPad,
+                                       std::max(heroPanelRect.right + 60.0f, textRight),
+                                       heroRect.bottom - kHeroPad);
+            y += kHeroH + kGroupGap;
         }
 
-        for (auto& row : sections_.rows[activePage]) {
+        for (size_t index = 0; index < pageRows.size(); ++index) {
+            auto& row = pageRows[index];
+            if (isHeroMaster(row))
+                continue;
             const float rowH = row.height;
             if (row.kind == ControlKind::Header) {
                 // 分组标题无卡片，文字贴内容区左缘、垂直居中
@@ -1039,8 +1633,27 @@ struct SettingsDialog::Impl {
                 y += rowH + row.gapAfter;
                 continue;
             }
+            for (auto& banner : groupBanners) {
+                if (banner.firstRow != index)
+                    continue;
+                banner.rect = D2D1::RectF(contentX, y, contentX + contentW, y + banner.height);
+                const float textLeft = contentX + kBannerPadX + kBannerIconSize + 10.0f;
+                float textRight = contentX + contentW - kBannerPadX;
+                banner.buttonRect = D2D1::RectF(0, 0, 0, 0);
+                if (banner.targetId != 0) {
+                    const float centerY = y + banner.height * 0.5f;
+                    banner.buttonRect = D2D1::RectF(
+                        textRight - kBannerButtonW, centerY - kBannerButtonH * 0.5f, textRight,
+                        centerY + kBannerButtonH * 0.5f);
+                    textRight = banner.buttonRect.left - 16.0f;
+                }
+                banner.textRect = D2D1::RectF(textLeft, y + kBannerPadY,
+                                              std::max(textLeft + 40.0f, textRight),
+                                              y + banner.height - kBannerPadY);
+                y += banner.height;
+            }
             row.cardRect = D2D1::RectF(contentX, y, contentX + contentW, y + rowH);
-            const float innerX = contentX + 16.0f;
+            const float innerX = contentX + 16.0f + (row.nested ? kNestedIndent : 0.0f);
             const float innerRight = contentX + contentW - 16.0f;
             const float labelX = innerX + kRowIconSlotW;
             const auto placeIcon = [&](float titleTop) {
@@ -1090,7 +1703,8 @@ struct SettingsDialog::Impl {
                 y += rowH + row.gapAfter;
                 continue;
             }
-            if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers) {
+            if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers ||
+                row.id == kIdAiTrackMatchFirstPlayers) {
                 const float titleTop = y + kTitleTopPadding;
                 placeIcon(titleTop);
                 row.labelRect = D2D1::RectF(labelX, titleTop, innerRight,
@@ -1099,7 +1713,9 @@ struct SettingsDialog::Impl {
                 row.hintRect = D2D1::RectF(labelX, hintTop, innerRight, hintTop + 30.0f);
                 const float listTop = y + kIdleAppsListTop;
                 const size_t count =
-                    row.id == kIdCustomLocalLyricsPlayers
+                    row.id == kIdAiTrackMatchFirstPlayers
+                        ? sections_.state.aiTrackMatchFirstPlayers.size()
+                    : row.id == kIdCustomLocalLyricsPlayers
                         ? (sections_.state.customLocalLyricsScope == 1
                                ? sections_.state.customLocalLyricsPlayers.size()
                                : 0)
@@ -1132,7 +1748,8 @@ struct SettingsDialog::Impl {
 
                 const float gridTop = titleTop + row.titleHeight + kModeGridTopGap;
                 row.controlRect = D2D1::RectF(
-                    innerX, gridTop, innerRight, gridTop + kCoverEffectCardH);
+                    innerX, gridTop, innerRight,
+                    gridTop + kCoverEffectCardH * 2.0f + kCoverEffectCardGap);
                 if (row.showHint) {
                     const float hintTop = row.controlRect.bottom + kModeGridNoteGap;
                     row.hintRect = D2D1::RectF(labelX, hintTop, innerRight,
@@ -1303,8 +1920,13 @@ struct SettingsDialog::Impl {
             const float controlH = row.kind == ControlKind::Button
                                        ? fluent::metrics::controlHeight
                                        : 24.0f;
-            if (row.id == kIdPickFont) {
-                const float titleTop = y + kTitleTopPadding;
+            if (hasValueLine(row)) {
+                // 没有说明文字时，标题与当前值作为一个整体垂直居中。
+                const float valueBlock =
+                    row.valueHeight > 0.0f ? kTitleHintGap + row.valueHeight : 0.0f;
+                const float titleTop =
+                    row.showHint ? y + kTitleTopPadding
+                                 : y + (rowH - row.titleHeight - valueBlock) * 0.5f;
                 placeIcon(titleTop);
                 row.labelRect = D2D1::RectF(labelX, titleTop, labelX + labelW,
                                             titleTop + row.titleHeight);
@@ -1341,11 +1963,156 @@ struct SettingsDialog::Impl {
             layoutSearchPalette();
     }
 
+    float navItemCenterY(int page) const {
+        return (navItemRects[page].top + navItemRects[page].bottom) * 0.5f;
+    }
+
+    float hoverAmount() const { return motionProgress(hoverStartMs, kHoverFadeMs); }
+
+    float leaveAmount() const {
+        return leaveId == 0 ? 0.0f
+                            : leaveFrom * (1.0f - motionProgress(leaveStartMs, kHoverFadeMs));
+    }
+
+    float hoverWeight(int id, int option) const {
+        if (id == 0)
+            return 0.0f;
+        if (hoverId == id && hoverOption == option)
+            return hoverAmount();
+        return leaveId == id && leaveOption == option ? leaveAmount() : 0.0f;
+    }
+
+    // 悬停目标变化时，新目标淡入、旧目标从当前强度淡出；快速移回旧目标时从剩余强度继续。
+    void setHover(int id, int option) {
+        if (id == hoverId && option == hoverOption)
+            return;
+        const bool animate = hwnd && clientAnimationsEnabled();
+        const float resumed = id == leaveId && option == leaveOption ? leaveAmount() : 0.0f;
+        if (animate && hoverId != 0) {
+            leaveId = hoverId;
+            leaveOption = hoverOption;
+            leaveFrom = hoverAmount();
+            leaveStartMs = GetTickCount64();
+        } else {
+            leaveId = 0;
+            leaveOption = -1;
+            leaveFrom = 0.0f;
+            leaveStartMs = 0;
+        }
+        hoverId = id;
+        hoverOption = option;
+        hoverStartMs = animate && id != 0
+                           ? GetTickCount64() -
+                                 static_cast<ULONGLONG>(resumed * static_cast<float>(kHoverFadeMs))
+                           : 0;
+        if (animate)
+            startMotionTimer();
+        surface.invalidate();
+    }
+
+    float togglePosition(const Row& row) const {
+        if (toggleMotionId == 0 || row.id != toggleMotionId)
+            return -1.0f;
+        const float target = row.checked ? 1.0f : 0.0f;
+        return toggleMotionFrom + (target - toggleMotionFrom) *
+                                      easeOutCubic(motionProgress(toggleMotionStartMs,
+                                                                  kToggleMotionMs));
+    }
+
+    float currentTogglePosition(const Row& row) const {
+        const float position = togglePosition(row);
+        return position >= 0.0f ? position : (row.checked ? 1.0f : 0.0f);
+    }
+
+    void beginToggleMotion(int id, float from) {
+        if (!hwnd || !clientAnimationsEnabled()) {
+            toggleMotionId = 0;
+            return;
+        }
+        toggleMotionId = id;
+        toggleMotionFrom = from;
+        toggleMotionStartMs = GetTickCount64();
+        startMotionTimer();
+    }
+
+    float segmentPosition(const Row& row) const {
+        const float selected = static_cast<float>(row.selected);
+        if (segmentMotionId == 0 || row.id != segmentMotionId || segmentMotionTo != row.selected)
+            return selected;
+        return segmentMotionFrom + (selected - segmentMotionFrom) *
+                                       easeOutCubic(motionProgress(segmentMotionStartMs,
+                                                                   kSegmentMotionMs));
+    }
+
+    // 单选类设置的统一选中入口：分段选择器的滑块从当前位置滑向新选项。
+    void selectOption(Row& row, int option) {
+        if (option == row.selected)
+            return;
+        if (isSegmentedChoice(row) && row.selected >= 0 && hwnd && clientAnimationsEnabled()) {
+            segmentMotionFrom = segmentPosition(row);
+            segmentMotionId = row.id;
+            segmentMotionTo = option;
+            segmentMotionStartMs = GetTickCount64();
+            startMotionTimer();
+        }
+        row.selected = option;
+        onCommand(row.id);
+    }
+
+    bool motionActive() const {
+        return motionRunning(hoverStartMs, kHoverFadeMs) ||
+               (leaveId != 0 && motionRunning(leaveStartMs, kHoverFadeMs)) ||
+               (toggleMotionId != 0 && motionRunning(toggleMotionStartMs, kToggleMotionMs)) ||
+               (segmentMotionId != 0 && motionRunning(segmentMotionStartMs, kSegmentMotionMs));
+    }
+
+    void startMotionTimer() {
+        if (!hwnd || motionTimerRunning)
+            return;
+        motionTimerRunning = SetTimer(hwnd, kMotionTimer, kNavIndicatorFrameMs, nullptr) != 0;
+        if (!motionTimerRunning)
+            finishMotion();
+    }
+
+    // 结束全部帧动画并回到终态；调用方负责之后的重绘。
+    void finishMotion() {
+        if (hwnd && motionTimerRunning)
+            KillTimer(hwnd, kMotionTimer);
+        motionTimerRunning = false;
+        hoverStartMs = 0;
+        leaveId = 0;
+        leaveOption = -1;
+        leaveFrom = 0.0f;
+        leaveStartMs = 0;
+        toggleMotionId = 0;
+        segmentMotionId = 0;
+        segmentMotionTo = -1;
+    }
+
+    void advanceMotion() {
+        const auto navElement = [](int id) { return id == 0 || id == kIdNav || isFooterItem(id); };
+        // 只有导航项在过渡时只重绘导航区，避免每帧重绘内容合成层。
+        const bool hoverOnly = toggleMotionId == 0 && segmentMotionId == 0;
+        const bool navOnly = hoverOnly && navElement(hoverId) && navElement(leaveId);
+        if (!motionActive())
+            finishMotion();
+        if (navOnly) {
+            const float scale = surface.dipScale();
+            const RECT dirty{0, static_cast<LONG>(std::floor(navRect.top * scale)),
+                             static_cast<LONG>(std::floor(navRect.right * scale)),
+                             static_cast<LONG>(std::ceil(navRect.bottom * scale))};
+            surface.invalidate(&dirty);
+        } else {
+            surface.invalidate();
+        }
+        UpdateWindow(hwnd);
+    }
+
     void stopNavIndicator() {
         if (hwnd)
             KillTimer(hwnd, kNavIndicatorTimer);
         navIndicatorAnimating = false;
-        navIndicatorPosition = static_cast<float>(activePage);
+        navIndicatorPosition = navItemCenterY(activePage);
         navIndicatorStretch = 0.0f;
     }
 
@@ -1375,8 +2142,8 @@ struct SettingsDialog::Impl {
         }
         const float parameter = (lower + upper) * 0.5f;
         const float eased = parameter * parameter * (3.0f - 2.0f * parameter);
-        navIndicatorPosition = navIndicatorFrom +
-                               (static_cast<float>(activePage) - navIndicatorFrom) * eased;
+        navIndicatorPosition =
+            navIndicatorFrom + (navItemCenterY(activePage) - navIndicatorFrom) * eased;
         navIndicatorStretch = navIndicatorFromStretch * (1.0f - eased) +
                               8.0f * 4.0f * eased * (1.0f - eased);
     }
@@ -1385,15 +2152,16 @@ struct SettingsDialog::Impl {
         stopSearchLocateHighlight();
         if (page < 0 || page >= kSettingsPageCount || page == activePage)
             return;
+        hideNotice();
         stopContentScroll();
         if (slider_.state().open)
             commitSliderEditor();
         advanceNavIndicator();
-        navIndicatorFrom = navIndicatorPosition;
+        navIndicatorFrom = navIndicatorAnimating ? navIndicatorPosition
+                                                 : navItemCenterY(activePage);
         navIndicatorFromStretch = navIndicatorStretch;
         activePage = page;
-        BOOL animations = TRUE;
-        SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
+        const bool animations = clientAnimationsEnabled();
         if (animations && hwnd && IsWindowVisible(hwnd) &&
             SetTimer(hwnd, kNavIndicatorTimer, kNavIndicatorFrameMs, nullptr)) {
             navIndicatorAnimating = true;
@@ -1401,12 +2169,15 @@ struct SettingsDialog::Impl {
         } else {
             stopNavIndicator();
         }
+        finishMotion();
+        pageEnterPending = animations && hwnd && IsWindowVisible(hwnd);
         hoverId = 0;
         hoverOption = -1;
         pressedId = 0;
         pressedOption = -1;
         focusedId = kIdNav;
         contentScroll = 0.0f;
+        groupBanners.clear();
         layout();
         if (hwnd)
             surface.invalidate();
@@ -1425,65 +2196,62 @@ struct SettingsDialog::Impl {
                        ? p.listHover
                        : D2D1::ColorF(p.listHover.r, p.listHover.g, p.listHover.b,
                                       p.listHover.a * 0.85f));
-        painter.fillRoundRect(triggerFill, search_.triggerRect(), 6.0f);
+        const D2D1_RECT_F& trigger = search_.triggerRect();
+        painter.fillRoundRect(triggerFill, trigger, 6.0f);
         if (focusedId == kIdSettingsSearch && focusVisible) {
-            painter.strokeRoundRect(p.accent, search_.triggerRect(), 1.5f, 6.0f);
+            painter.strokeRoundRect(p.accent, trigger, 1.5f, 6.0f);
         } else {
             painter.strokeRoundRect(triggerHovered || search_.isOpen() ? p.controlStroke
                                                                        : p.cardStroke,
-                                    search_.triggerRect(), 1.0f, 6.0f);
+                                    trigger, 1.0f, 6.0f);
         }
-        const float triggerCenterY =
-            (search_.triggerRect().top + search_.triggerRect().bottom) * 0.5f;
+        const float triggerCenterY = (trigger.top + trigger.bottom) * 0.5f;
+        const float triggerIconLeft = trigger.left + 14.0f;
         const D2D1_RECT_F searchIconRect = D2D1::RectF(
-            navRect.left + kNavIconLeft, triggerCenterY - kNavIconSize * 0.5f,
-            navRect.left + kNavIconLeft + kNavIconSize, triggerCenterY + kNavIconSize * 0.5f);
+            triggerIconLeft, triggerCenterY - kNavIconSize * 0.5f,
+            triggerIconLeft + kNavIconSize, triggerCenterY + kNavIconSize * 0.5f);
         if (auto* triggerIconBrush =
                 painter.brush(triggerHovered || search_.isOpen() ? p.accent : p.textSecondary)) {
             settings_icon::draw(painter.target(), settings_icon::Kind::Search, searchIconRect,
                                 triggerIconBrush, 1.3f);
         }
         const D2D1_RECT_F shortcutBadgeRect =
-            D2D1::RectF(search_.triggerRect().right - 48.0f, triggerCenterY - 9.5f,
-                        search_.triggerRect().right - 7.0f, triggerCenterY + 9.5f);
+            D2D1::RectF(trigger.right - 48.0f, triggerCenterY - 9.5f,
+                        trigger.right - 7.0f, triggerCenterY + 9.5f);
         painter.fillRoundRect(p.listHover, shortcutBadgeRect, 4.0f);
         painter.strokeRoundRect(p.cardStroke, shortcutBadgeRect, 1.0f, 4.0f);
         painter.drawText(L"Ctrl+F", painter.textFormat(fluent::font_sizes::settings::shortcut, 500, true, true),
                          shortcutBadgeRect, p.textSecondary);
         painter.drawText(L"搜索设置", painter.textFormat(fluent::font_sizes::settings::searchTrigger, 400, false, true),
-                         D2D1::RectF(navRect.left + kNavIconLeft + kNavIconSize + kNavIconTextGap,
-                                     search_.triggerRect().top, shortcutBadgeRect.left - 6.0f,
-                                     search_.triggerRect().bottom),
+                         D2D1::RectF(triggerIconLeft + kNavIconSize + 10.0f,
+                                     trigger.top, shortcutBadgeRect.left - 6.0f, trigger.bottom),
                          triggerHovered || search_.isOpen() ? p.text : p.textSecondary);
-        if (auto* navSeparatorBrush = painter.brush(p.separator)) {
-            painter.target()->DrawLine(
-                D2D1::Point2F(navRect.left + 12.0f, 53.0f),
-                D2D1::Point2F(navRect.right - 12.0f, 53.0f), navSeparatorBrush, 1.0f);
-        }
 
-        if (focusedId == kIdNav && focusVisible) {
-            painter.strokeRoundRect(
-                p.accent,
-                D2D1::RectF(navRect.left + 1.5f, navRect.top + 1.5f, navRect.right - 1.5f,
-                            navRect.bottom - 1.5f),
-                1.5f, fluent::metrics::cardRadius - 1.0f);
+        auto* groupFormat = painter.textFormat(fluent::font_sizes::settings::navigationGroup, 600,
+                                               false, true);
+        for (int group = 0; group < kNavGroupCount; ++group) {
+            painter.drawText(kNavGroupLabels[group], groupFormat,
+                             D2D1::RectF(navGroupLabelRects[group].left,
+                                         navGroupLabelRects[group].top + 4.0f,
+                                         navGroupLabelRects[group].right,
+                                         navGroupLabelRects[group].bottom),
+                             p.textSecondary);
         }
         auto* format = painter.textFormat(fluent::font_sizes::body, 400, false, true);
         for (int i = 0; i < kSettingsPageCount; ++i) {
             const bool selected = i == activePage;
-            const bool hovered = hoverId == kIdNav && hoverOption == i;
-            if (selected)
-                painter.fillRoundRect(p.listSelected,
-                                      D2D1::RectF(navItemRects[i].left + 4.0f,
-                                                  navItemRects[i].top + 2.0f,
-                                                  navItemRects[i].right - 4.0f,
-                                                  navItemRects[i].bottom - 2.0f));
-            else if (hovered)
-                painter.fillRoundRect(p.listHover,
-                                      D2D1::RectF(navItemRects[i].left + 4.0f,
-                                                  navItemRects[i].top + 2.0f,
-                                                  navItemRects[i].right - 4.0f,
-                                                  navItemRects[i].bottom - 2.0f));
+            const D2D1_RECT_F itemFace =
+                D2D1::RectF(navItemRects[i].left + 4.0f, navItemRects[i].top + 2.0f,
+                            navItemRects[i].right - 4.0f, navItemRects[i].bottom - 2.0f);
+            if (selected) {
+                painter.fillRoundRect(p.listSelected, itemFace);
+            } else if (const float hover = hoverWeight(kIdNav, i); hover > 0.0f) {
+                D2D1_COLOR_F hoverFill = p.listHover;
+                hoverFill.a *= hover;
+                painter.fillRoundRect(hoverFill, itemFace);
+            }
+            if (selected && focusedId == kIdNav && focusVisible)
+                painter.strokeRoundRect(p.accent, itemFace, 1.5f);
             const auto icon = iconForPage(i);
             if (icon != settings_icon::Kind::None) {
                 const float centerY = (navItemRects[i].top + navItemRects[i].bottom) * 0.5f;
@@ -1502,23 +2270,28 @@ struct SettingsDialog::Impl {
                              p.text);
         }
         advanceNavIndicator();
-        const float centerY = navRect.top + (navIndicatorPosition + 0.5f) * kNavItemH;
+        const float centerY =
+            navIndicatorAnimating ? navIndicatorPosition : navItemCenterY(activePage);
         const float halfHeight = 8.0f + navIndicatorStretch * 0.5f;
         painter.fillRoundRect(
             p.accent,
             D2D1::RectF(navRect.left + 7.0f, centerY - halfHeight,
                         navRect.left + 10.0f, centerY + halfHeight),
             1.5f);
-        const wchar_t* footerLabels[] = {L"文档中心", L"问题反馈", L"关于与更新"};
+        const wchar_t* footerLabels[] = {L"新手引导", L"文档中心", L"问题反馈", L"关于与更新"};
         const settings_icon::Kind footerIcons[] = {
-            settings_icon::Kind::Lyrics, settings_icon::Kind::Toast, settings_icon::Kind::Info};
+            settings_icon::Kind::Guide, settings_icon::Kind::Book,
+            settings_icon::Kind::Feedback, settings_icon::Kind::Info};
         for (int index = 0; index < kFooterItemCount; ++index) {
-            const int id = kIdOpenDocs + index;
+            const int id = kFooterItemIds[index];
             const auto& rect = footerItemRects[index];
-            if (pressedId == id && hoverId == id)
+            if (pressedId == id && hoverId == id) {
                 painter.fillRoundRect(p.controlPressed, rect, 6.0f);
-            else if (hoverId == id)
-                painter.fillRoundRect(p.listHover, rect, 6.0f);
+            } else if (const float hover = hoverWeight(id, -1); hover > 0.0f) {
+                D2D1_COLOR_F hoverFill = p.listHover;
+                hoverFill.a *= hover;
+                painter.fillRoundRect(hoverFill, rect, 6.0f);
+            }
             if (focusedId == id && focusVisible)
                 painter.strokeRoundRect(p.accent, rect, 1.5f, 6.0f);
             const float iconTop = (rect.top + rect.bottom - kNavIconSize) * 0.5f;
@@ -1545,13 +2318,14 @@ struct SettingsDialog::Impl {
             sections_.state.customLocalLyricsScope == 1
                 ? std::span<const GenericSmtcAppRule>{sections_.state.customLocalLyricsPlayers}
                 : std::span<const GenericSmtcAppRule>{};
-        return {
+        row_painters::RowPaintContext ctx{
             artwork_,
             slider_,
             sections_.state.floatingCardBackgroundColor,
             sections_.state.idleApps,
             visibleGenericRules,
             visibleCustomLocalPlayers,
+            std::span<const GenericSmtcAppRule>{sections_.state.aiTrackMatchFirstPlayers},
             surface.dpi(),
             idleAppDragging,
             idleAppDragIndex,
@@ -1563,6 +2337,15 @@ struct SettingsDialog::Impl {
             focusedId,
             focusVisible,
         };
+        ctx.hoverAmount = hoverAmount();
+        ctx.leaveId = leaveId;
+        ctx.leaveOption = leaveOption;
+        ctx.leaveAmount = leaveAmount();
+        if (const Row* row = segmentMotionId != 0 ? findRow(segmentMotionId) : nullptr) {
+            ctx.segmentMotionId = row->id;
+            ctx.segmentPosition = segmentPosition(*row);
+        }
+        return ctx;
     }
 
     void drawScrollBar(fluent::FluentDialogSurface::Painter& painter) {
@@ -1578,31 +2361,144 @@ struct SettingsDialog::Impl {
     void drawSettingGroups(fluent::FluentDialogSurface::Painter& painter) {
         const auto& p = painter.colors();
         const auto& pageRows = sections_.rows[activePage];
-        for (size_t first = 0; first < pageRows.size();) {
-            if (pageRows[first].kind == ControlKind::Header) {
-                ++first;
-                continue;
-            }
-            size_t end = first + 1;
-            while (end < pageRows.size() && pageRows[end].kind != ControlKind::Header)
-                ++end;
+        forEachGroup(pageRows, [&](size_t first, size_t end) {
             const auto& top = pageRows[first].cardRect;
             const auto& bottom = pageRows[end - 1].cardRect;
-            const auto group = D2D1::RectF(top.left, top.top, top.right, bottom.bottom);
+            const GroupBanner* banner = bannerForRow(first);
+            const auto group = D2D1::RectF(top.left, banner ? banner->rect.top : top.top,
+                                           top.right, bottom.bottom);
             {
                 painter.fillRoundRect(p.cardFill, group, fluent::metrics::cardRadius);
+                if (banner)
+                    drawGroupBanner(painter, *banner, group);
                 painter.strokeRoundRect(p.cardStroke, group, 1.0f, fluent::metrics::cardRadius);
                 if (auto* brush = painter.brush(p.separator)) {
                     for (size_t i = first + 1; i < end; ++i) {
+                        // 父项与首个子设置之间不分隔；子设置之间的分隔线从缩进处开始。
+                        if (pageRows[i].nested && !pageRows[i - 1].nested)
+                            continue;
+                        const float inset = pageRows[i].nested ? 16.0f + kNestedIndent : 16.0f;
                         const float y = pageRows[i].cardRect.top;
                         painter.target()->DrawLine(
-                            D2D1::Point2F(group.left + 16.0f, y),
+                            D2D1::Point2F(group.left + inset, y),
                             D2D1::Point2F(group.right - 16.0f, y), brush, 1.0f);
                     }
                 }
+                if (auto* brush = painter.brush(p.controlStroke)) {
+                    // 子设置左侧的引导线从父项图标下方延伸到最后一个子设置。
+                    const float guideX =
+                        std::round(group.left + 16.0f + kRowIconSize * 0.5f) + 0.5f;
+                    for (size_t i = first + 1; i < end; ++i) {
+                        if (!pageRows[i].nested)
+                            continue;
+                        const auto& card = pageRows[i].cardRect;
+                        const auto& parentIcon = pageRows[i - 1].iconRect;
+                        const bool firstChild = !pageRows[i - 1].nested;
+                        const bool lastChild = i + 1 >= end || !pageRows[i + 1].nested;
+                        const float guideTop = firstChild && parentIcon.bottom > parentIcon.top
+                                                   ? parentIcon.bottom + 6.0f
+                                                   : card.top;
+                        const float guideBottom = lastChild ? card.bottom - 16.0f : card.bottom;
+                        if (guideBottom > guideTop)
+                            painter.target()->DrawLine(D2D1::Point2F(guideX, guideTop),
+                                                       D2D1::Point2F(guideX, guideBottom), brush,
+                                                       1.0f);
+                    }
+                }
             }
-            first = end;
+        });
+    }
+
+    // 提示条占据组卡片顶部：淡强调色底、信息图标、原因文字和可选的跳转按钮。
+    void drawGroupBanner(fluent::FluentDialogSurface::Painter& painter, const GroupBanner& banner,
+                         const D2D1_RECT_F& group) {
+        const auto& p = painter.colors();
+        const bool dark = fluent::isDarkMode();
+        // 只在提示条范围内填充整张组卡片的圆角形状，使上沿圆角与卡片一致、下沿保持平直。
+        painter.target()->PushAxisAlignedClip(banner.rect, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        painter.fillRoundRect(D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b,
+                                           dark ? 0.16f : 0.08f),
+                              group, fluent::metrics::cardRadius);
+        painter.target()->PopAxisAlignedClip();
+        if (auto* brush = painter.brush(p.separator))
+            painter.target()->DrawLine(D2D1::Point2F(group.left, banner.rect.bottom),
+                                       D2D1::Point2F(group.right, banner.rect.bottom), brush,
+                                       1.0f);
+        const float iconTop = banner.textRect.top +
+                              ((banner.textRect.bottom - banner.textRect.top) - kBannerIconSize) *
+                                  0.5f;
+        const float iconLeft = banner.rect.left + kBannerPadX;
+        if (auto* brush = painter.brush(p.accent))
+            settings_icon::draw(painter.target(), settings_icon::Kind::Info,
+                                D2D1::RectF(iconLeft, iconTop, iconLeft + kBannerIconSize,
+                                            iconTop + kBannerIconSize),
+                                brush, 1.3f);
+        painter.drawText(banner.text, painter.textFormat(fluent::font_sizes::label, 400),
+                         banner.textRect, p.text);
+        if (banner.targetId == 0)
+            return;
+        const int index = static_cast<int>(&banner - groupBanners.data());
+        const bool pressed = pressedId == kIdGroupBanner && pressedOption == index &&
+                             hoverId == kIdGroupBanner && hoverOption == index;
+        const D2D1_COLOR_F fill =
+            pressed ? p.controlPressed
+                    : fluent::mixColor(p.controlFill, p.controlHover,
+                                             hoverWeight(kIdGroupBanner, index));
+        painter.fillRoundRect(fill, banner.buttonRect);
+        painter.strokeRoundRect(p.controlStroke, banner.buttonRect);
+        painter.drawText(L"前往设置",
+                         painter.textFormat(fluent::font_sizes::label, 400, true, true),
+                         banner.buttonRect, p.text);
+    }
+
+    void drawHero(fluent::FluentDialogSurface::Painter& painter) {
+        if (heroRect.right <= heroRect.left)
+            return;
+        const auto& p = painter.colors();
+        const bool dark = fluent::isDarkMode();
+        const D2D1_COLOR_F color = p.accent;
+        painter.fillRoundRect(p.cardFill, heroRect, fluent::metrics::cardRadius);
+        // 叠一层极淡的页面色，与普通设置卡片拉开层次。
+        painter.fillRoundRect(D2D1::ColorF(color.r, color.g, color.b, dark ? 0.10f : 0.05f),
+                              heroRect, fluent::metrics::cardRadius);
+        painter.strokeRoundRect(p.cardStroke, heroRect, 1.0f, fluent::metrics::cardRadius);
+        painter.fillRoundRect(D2D1::ColorF(color.r, color.g, color.b, dark ? 0.18f : 0.09f),
+                              heroPanelRect, 6.0f);
+        page_visuals::drawHeroArtwork(painter, artwork_, activePage, sections_, heroPanelRect);
+
+        const auto summary = page_visuals::heroSummary(activePage, sections_);
+        const float centerY = (heroTextRect.top + heroTextRect.bottom) * 0.5f;
+        auto* primaryFormat = painter.textFormat(fluent::font_sizes::subheading, 600, false, true);
+        const bool hasSecondary = !summary.secondary.empty();
+        const D2D1_RECT_F primaryRect =
+            hasSecondary ? D2D1::RectF(heroTextRect.left, centerY - 26.0f, heroTextRect.right,
+                                       centerY - 2.0f)
+                         : D2D1::RectF(heroTextRect.left, centerY - 12.0f, heroTextRect.right,
+                                       centerY + 12.0f);
+        if (primaryFormat)
+            painter.drawTrimmedText(summary.primary, primaryFormat, primaryRect, p.text);
+        if (hasSecondary) {
+            auto* secondaryFormat = painter.textFormat(fluent::font_sizes::caption, 400);
+            if (auto* layout = secondaryFormat
+                                   ? painter.textLayout(summary.secondary, secondaryFormat,
+                                                        heroTextRect.right - heroTextRect.left,
+                                                        36.0f)
+                                   : nullptr) {
+                layout->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_NEAR);
+                painter.drawTextLayout(
+                    layout, D2D1::Point2F(heroTextRect.left, centerY + 2.0f), p.textSecondary,
+                    static_cast<D2D1_DRAW_TEXT_OPTIONS>(D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT |
+                                                        D2D1_DRAW_TEXT_OPTIONS_CLIP));
+            }
         }
+        const Row* master = heroMasterRow();
+        if (!master || master->controlRect.right <= master->controlRect.left)
+            return;
+        painter.drawText(master->checked ? L"开" : L"关",
+                         painter.textFormat(fluent::font_sizes::body, 400, true, true),
+                         master->labelRect, master->enabled ? p.text : p.disabled);
+        row_painters::drawToggle(painter, *master, hoverWeight(master->id, -1),
+                                 focusedId == master->id && focusVisible, togglePosition(*master));
     }
 
     void paint(fluent::FluentDialogSurface::Painter& painter, float, float,
@@ -1612,28 +2508,118 @@ struct SettingsDialog::Impl {
             return;
         }
         const auto& p = painter.colors();
-        if (!contentOnly)
+        if (!contentOnly) {
+            drawTitleBar(painter);
             drawNav(painter);
+        }
         if (navOnly)
             return;
         if (!contentOnly) {
             if (const auto icon = iconForPage(activePage);
                 icon != settings_icon::Kind::None) {
-                if (auto* iconBrush = painter.brush(p.accent))
-                    settings_icon::draw(painter.target(), icon, pageTitleIconRects[activePage],
-                                        iconBrush, 1.35f);
+                fluent::drawIconTile(painter, icon,
+                                           pageTitleIconRects[activePage], 8.0f,
+                                           kPageTitleGlyphSize, 1.6f);
             }
-            painter.drawText(pageTitles[activePage], painter.textFormat(fluent::font_sizes::title, 600),
+            painter.drawText(pageTitles[activePage], pageTitleFormat(painter),
                              pageTitleRects[activePage], p.text);
+            drawMonitorScope(painter);
+            drawNotice(painter);
         }
 
         renderContentLayer();
         drawScrollBar(painter);
     }
 
+    static IDWriteTextFormat* pageTitleFormat(fluent::FluentDialogSurface::Painter& painter) {
+        return painter.textFormat(fluent::font_sizes::settings::pageTitle, 600);
+    }
+
+    void drawTitleBar(fluent::FluentDialogSurface::Painter& painter) {
+        caption_.paint(painter, search_.triggerRect().left - 12.0f);
+    }
+
+    void drawMonitorScope(fluent::FluentDialogSurface::Painter& painter) {
+        if (!sections_.monitorScopeVisible(activePage))
+            return;
+        measureMonitorScope(painter);
+        const auto& p = painter.colors();
+        auto* format = painter.textFormat(fluent::font_sizes::label, 400, false, true);
+        if (monitorScopeSeparatorX > 0.0f) {
+            if (auto* brush = painter.brush(p.separator)) {
+                const float centerY = (monitorScopeRect.top + monitorScopeRect.bottom) * 0.5f;
+                painter.target()->DrawLine(D2D1::Point2F(monitorScopeSeparatorX + 0.5f, centerY - 8.0f),
+                                           D2D1::Point2F(monitorScopeSeparatorX + 0.5f, centerY + 8.0f),
+                                           brush, 1.0f);
+            }
+        }
+        for (const auto& row : sections_.scopeRows) {
+            if (!sections_.scopeRowOnPage(activePage, row.id) ||
+                row.cardRect.right <= row.cardRect.left)
+                continue;
+            const D2D1_COLOR_F textColor = row.enabled ? p.text : p.disabled;
+            const D2D1_COLOR_F mutedColor = row.enabled ? p.textSecondary : p.disabled;
+            if (row.kind == ControlKind::Toggle) {
+                if (format)
+                    painter.drawTrimmedText(row.text, format, row.labelRect, mutedColor);
+                row_painters::drawToggle(painter, row, hoverWeight(row.id, -1),
+                                         focusedId == row.id && focusVisible,
+                                         togglePosition(row));
+                continue;
+            }
+            drawScopeButton(painter, row, format, textColor, mutedColor);
+        }
+    }
+
+    // 轻量按钮：静止时无底色，悬停和按下时才显示填充；选择按钮带下拉箭头。
+    void drawScopeButton(fluent::FluentDialogSurface::Painter& painter, const Row& row,
+                         IDWriteTextFormat* format, D2D1_COLOR_F textColor,
+                         D2D1_COLOR_F mutedColor) {
+        const auto& p = painter.colors();
+        const D2D1_RECT_F& rect = row.controlRect;
+        if (row.enabled && pressedId == row.id && hoverId == row.id)
+            painter.fillRoundRect(p.controlPressed, rect);
+        else if (row.enabled && hoverId == row.id)
+            painter.fillRoundRect(p.listHover, rect);
+        if (row.enabled && focusedId == row.id && focusVisible)
+            painter.strokeRoundRect(p.accent,
+                                    D2D1::RectF(rect.left + 1.0f, rect.top + 1.0f,
+                                                rect.right - 1.0f, rect.bottom - 1.0f),
+                                    1.5f, fluent::metrics::controlRadius - 1.0f);
+        const float centerY = (rect.top + rect.bottom) * 0.5f;
+        const float iconLeft = rect.left + kScopeButtonPadX;
+        const auto icon = row.id == kIdApplyMonitorToAll ? settings_icon::Kind::Sync
+                                                         : settings_icon::Kind::Display;
+        if (auto* iconBrush = painter.brush(mutedColor))
+            settings_icon::draw(painter.target(), icon,
+                                D2D1::RectF(iconLeft, centerY - kRowIconSize * 0.5f,
+                                            iconLeft + kRowIconSize, centerY + kRowIconSize * 0.5f),
+                                iconBrush);
+        const bool chevron = row.id == kIdTaskbarMonitor;
+        const float textRight = rect.right - kScopeButtonPadX -
+                                (chevron ? kScopeChevronW + kScopeIconTextGap : 0.0f);
+        const float textLeft = iconLeft + kRowIconSize + kScopeIconTextGap;
+        if (format && textRight > textLeft)
+            painter.drawTrimmedText(row.controlText, format,
+                                    D2D1::RectF(textLeft, rect.top, textRight, rect.bottom),
+                                    textColor);
+        if (!chevron)
+            return;
+        if (auto* brush = painter.brush(mutedColor)) {
+            const float right = rect.right - kScopeButtonPadX;
+            const float left = right - kScopeChevronW;
+            const float mid = (left + right) * 0.5f;
+            painter.target()->DrawLine(D2D1::Point2F(left, centerY - 2.0f),
+                                       D2D1::Point2F(mid, centerY + 2.0f), brush, 1.25f);
+            painter.target()->DrawLine(D2D1::Point2F(mid, centerY + 2.0f),
+                                       D2D1::Point2F(right, centerY - 2.0f), brush, 1.25f);
+        }
+    }
+
     void paintContent(fluent::FluentDialogSurface::Painter& painter,
                       const D2D1_RECT_F& drawRegion) {
         const auto& p = painter.colors();
+        drawHero(painter);
         drawSettingGroups(painter);
         const float locatedAlpha = searchLocatedAlpha();
         if (const auto* located = findRow(searchLocatedId);
@@ -1661,6 +2647,9 @@ struct SettingsDialog::Impl {
                 1.5f);
         }
         for (auto& row : sections_.rows[activePage]) {
+            // 预览卡内的主开关已由 drawHero 绘制。
+            if (isHeroMaster(row))
+                continue;
             const auto& bounds = row.kind == ControlKind::Header ? row.labelRect : row.cardRect;
             if (bounds.bottom < drawRegion.top - 1.0f || bounds.top > drawRegion.bottom + 1.0f)
                 continue;
@@ -1685,7 +2674,7 @@ struct SettingsDialog::Impl {
             }
             painter.drawText(row.text, painter.textFormat(fluent::font_sizes::body, 400), row.labelRect,
                              row.enabled ? p.text : p.disabled);
-            if (row.id == kIdPickFont && !row.valueText.empty())
+            if (hasValueLine(row) && !row.valueText.empty())
                 painter.drawText(row.valueText, painter.textFormat(fluent::font_sizes::label, 600),
                                  row.valueRect, row.enabled ? p.accent : p.disabled);
             if (row.showHint)
@@ -1712,8 +2701,9 @@ struct SettingsDialog::Impl {
                 artwork_.drawLyricEffectArtwork(painter, row.artworkRect,
                     static_cast<LyricEffect>(row.id - kIdLyricEffectFirst), row.enabled);
             if (row.kind == ControlKind::Toggle)
-                row_painters::drawToggle(painter, row, hoverId == row.id,
-                                         focusedId == row.id && focusVisible);
+                row_painters::drawToggle(painter, row, row_painters::hoverWeight(rowCtx, row.id),
+                                         focusedId == row.id && focusVisible,
+                                         togglePosition(row));
             else if (row.kind == ControlKind::Radio)
                 row_painters::drawRadio(painter, rowCtx, row);
             else if (row.kind == ControlKind::ModeGrid)
@@ -1781,7 +2771,17 @@ struct SettingsDialog::Impl {
         }
         contentCacheTop = cacheTop;
         contentCacheHeight = height / scale;
-        applyContentLayerScroll();
+        if (pageEnterPending && !contentScrollAnimating) {
+            // 切换页面后新内容自下方淡入；位移与透明度由合成器执行，不逐帧重绘内容。
+            pageEnterPending = false;
+            const float restY = std::round((contentCacheTop - contentScroll) * scale);
+            if (!contentRenderer.animateRoot(
+                    0.0f, 0.0f, restY + std::round(kPageEnterOffsetDip * scale), restY, 0.0f,
+                    1.0f, kPageEnterSec, CompositionRenderer::RootAnimationCurve::EaseOutCubic))
+                applyContentLayerScroll();
+        } else {
+            applyContentLayerScroll();
+        }
         // 表面像素、缓存原点和滚动动画在同一合成事务中生效。
         contentLayerReady = contentRenderer.commit();
         const auto presented = runtime_log::uiTimeMs();
@@ -1807,7 +2807,7 @@ struct SettingsDialog::Impl {
             return kIdSettingsSearch;
         for (int index = 0; index < kFooterItemCount; ++index) {
             if (contains(footerItemRects[index], x, y))
-                return kIdOpenDocs + index;
+                return kFooterItemIds[index];
         }
         for (int i = 0; i < kSettingsPageCount; ++i) {
             if (contains(navItemRects[i], x, y)) {
@@ -1818,15 +2818,31 @@ struct SettingsDialog::Impl {
         }
         if (contains(scrollBarHitRect(), x, y))
             return kIdContentScrollBar;
+        for (const auto& row : sections_.scopeRows) {
+            if (!noticeCoversScope && row.enabled &&
+                sections_.scopeRowOnPage(activePage, row.id) && contains(row.cardRect, x, y))
+                return row.id;
+        }
         if (!contains(contentViewportRect, x, y))
             return 0;
+        for (size_t index = 0; index < groupBanners.size(); ++index) {
+            if (groupBanners[index].targetId != 0 &&
+                contains(groupBanners[index].buttonRect, x, y)) {
+                if (option)
+                    *option = static_cast<int>(index);
+                return kIdGroupBanner;
+            }
+        }
         for (const auto& row : sections_.rows[activePage]) {
             if (!row.enabled || row.kind == ControlKind::Info)
                 continue;
             if (row.kind == ControlKind::AppList) {
-                if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers) {
+                if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers ||
+                    row.id == kIdAiTrackMatchFirstPlayers) {
                     const size_t listSize =
-                        row.id == kIdCustomLocalLyricsPlayers
+                        row.id == kIdAiTrackMatchFirstPlayers
+                            ? sections_.state.aiTrackMatchFirstPlayers.size()
+                        : row.id == kIdCustomLocalLyricsPlayers
                             ? sections_.state.customLocalLyricsPlayers.size()
                             : sections_.state.genericSmtcRules.size();
                     for (size_t i = 0; i < row.appDeleteRects.size(); ++i) {
@@ -1896,8 +2912,12 @@ struct SettingsDialog::Impl {
     }
 
     std::vector<int> focusOrder() const {
-        std::vector<int> order{kIdSettingsSearch, kIdNav, kIdOpenDocs, kIdOpenFeedback,
-                               kIdOpenAbout};
+        std::vector<int> order{kIdSettingsSearch, kIdNav};
+        order.insert(order.end(), std::begin(kFooterItemIds), std::end(kFooterItemIds));
+        for (const auto& row : sections_.scopeRows) {
+            if (row.enabled && sections_.scopeRowOnPage(activePage, row.id))
+                order.push_back(row.id);
+        }
         for (const auto& row : sections_.rows[activePage]) {
             if (row.enabled && row.id == kIdIdleApps) {
                 order.push_back(kIdIdleAppNames);
@@ -1923,7 +2943,9 @@ struct SettingsDialog::Impl {
         focusedId = order[index];
         focusVisible = true;
         // 焦点跟随分组后的真实行位置，避免 Tab 导航停在可视区域之外。
-        if (const Row* row = findRow(focusedId == kIdIdleAppNames ? kIdIdleApps : focusedId)) {
+        // 显示器作用域栏固定在滚动区域之外，聚焦时不滚动内容。
+        if (const Row* row = findRow(focusedId == kIdIdleAppNames ? kIdIdleApps : focusedId);
+            row && !sections_.isScopeRow(row->id)) {
             const float viewHeight = contentViewportRect.bottom - contentViewportRect.top;
             if (row->cardRect.top < contentViewportRect.top || row->height > viewHeight)
                 setContentScroll(contentScroll + row->cardRect.top - contentViewportRect.top);
@@ -1960,8 +2982,14 @@ struct SettingsDialog::Impl {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (LRESULT result = 0; caption_.handle(msg, wp, lp, result))
+            return result;
         switch (msg) {
         case WM_TIMER:
+            if (wp == kMotionTimer) {
+                advanceMotion();
+                return 0;
+            }
             if (wp == kSliderCaretTimer) {
                 if (slider_.state().open) {
                     slider_.blink();
@@ -1987,6 +3015,10 @@ struct SettingsDialog::Impl {
                 advanceSearchPaletteAnimation();
                 return 0;
             }
+            if (wp == kNoticeTimer) {
+                hideNotice();
+                return 0;
+            }
             if (wp == kNavIndicatorTimer) {
                 const float scale = surface.dipScale();
                 const RECT dirty{
@@ -2001,6 +3033,7 @@ struct SettingsDialog::Impl {
             break;
         case WM_CREATE:
             search_.resetResults();
+            noticeText.clear();
             searchLocatedId = 0;
             searchLocatedStartMs = 0;
             searchLocateFading = false;
@@ -2010,7 +3043,13 @@ struct SettingsDialog::Impl {
             if (!createContentWindow())
                 return -1;
             createControls();
+            caption_.attach(hwnd, surface, kDialogStyle, kDialogExStyle,
+                            [this](float x, float y) {
+                                return contains(search_.triggerRect(), x, y);
+                            });
+            caption_.setTitle(settings_icon::Kind::Settings, L"设置");
             layout();
+            caption_.update(backdrop);
             return 0;
         case WM_MOVE:
             if (search_.isOpen() || search_.animating())
@@ -2032,7 +3071,8 @@ struct SettingsDialog::Impl {
             return 0;
         case WM_SIZING:
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
-                                                     kMinClientAspectRatio);
+                                                     caption_.minClientAspectRatio(
+                                                         kMinClientWidthDip, kMinClientHeightDip));
             return TRUE;
         case WM_DPICHANGED: {
             stopContentScroll();
@@ -2050,6 +3090,7 @@ struct SettingsDialog::Impl {
             stopNavIndicator();
             backdrop = fluent::restyleDialogWindow(hwnd, backdrop, false);
             surface.setBackdrop(backdrop);
+            caption_.update(backdrop);
             search_.refreshTheme();
             layout();
             surface.invalidate();
@@ -2057,8 +3098,14 @@ struct SettingsDialog::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            const bool navOnly = ps.rcPaint.right <=
-                                 static_cast<LONG>(std::floor(navRect.right * surface.dipScale()));
+            // 标题栏条带内只有窗口标题、搜索框和标题栏按钮，与导航区一样不必重绘内容层。
+            const bool titleBarOnly =
+                customFrame() &&
+                ps.rcPaint.bottom <= static_cast<LONG>(std::ceil(kTitleBarH * surface.dipScale()));
+            const bool navOnly =
+                titleBarOnly ||
+                ps.rcPaint.right <=
+                    static_cast<LONG>(std::floor(navRect.right * surface.dipScale()));
             const bool contentOnly =
                 ps.rcPaint.left >= static_cast<LONG>(
                     std::floor(contentViewportRect.left * surface.dipScale())) &&
@@ -2090,9 +3137,7 @@ struct SettingsDialog::Impl {
             if (scrollDragging) {
                 scrollFromPointer(GET_Y_LPARAM(lp) / s);
                 if (hoverId != kIdContentScrollBar || hoverOption != -1) {
-                    hoverId = kIdContentScrollBar;
-                    hoverOption = -1;
-                    surface.invalidate();
+                    setHover(kIdContentScrollBar, -1);
                 }
                 return 0;
             }
@@ -2145,18 +3190,12 @@ struct SettingsDialog::Impl {
                         beginSearchLocateFade();
                 }
             }
-            if (id != hoverId || option != hoverOption) {
-                hoverId = id;
-                hoverOption = option;
-                surface.invalidate();
-            }
+            setHover(id, option);
             return 0;
         }
         case WM_MOUSELEAVE:
-            if (!scrollDragging) {
-                hoverId = 0;
-                hoverOption = -1;
-            }
+            if (!scrollDragging)
+                setHover(0, -1);
             surface.invalidate();
             return 0;
         case WM_LBUTTONDBLCLK: {
@@ -2180,10 +3219,18 @@ struct SettingsDialog::Impl {
             int option = -1;
             const float pointerX = GET_X_LPARAM(lp) / s;
             const float pointerY = GET_Y_LPARAM(lp) / s;
+            if (noticeCoversScope && contains(noticeRect, pointerX, pointerY)) {
+                hideNotice();
+                pressedId = 0;
+                pressedOption = -1;
+                return 0;
+            }
             if (pointerOverLocatedRow(pointerX, pointerY))
                 beginSearchLocateFade();
             pressedId = hitTest(pointerX, pointerY, &option);
             pressedOption = option;
+            pressedDisabledId =
+                pressedId == 0 ? disabledTargetAt(pointerX, pointerY, pressedDisabledOption) : 0;
             if (pressedId == kIdSettingsSearch && suppressSearchTrigger) {
                 pressedId = 0;
                 pressedOption = -1;
@@ -2218,7 +3265,7 @@ struct SettingsDialog::Impl {
             }
             if (pressedRow && pressedRow->kind == ControlKind::Slider && pressedRow->enabled)
                 updateSliderFromPointer(*pressedRow, pointerX);
-            if (pressedId != 0 && pressedId != kIdContentScrollBar)
+            if (pressedId != 0 && pressedId != kIdContentScrollBar && pressedId != kIdGroupBanner)
                 focusedId = pressedId == kIdIdleApps && option == kIdleAppNamesOption
                                  ? kIdIdleAppNames
                                  : pressedId;
@@ -2264,6 +3311,8 @@ struct SettingsDialog::Impl {
             const int hit = hitTest(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s, &option);
             const int pressed = pressedId;
             const int pressedOptionValue = pressedOption;
+            const int pressedDisabled = std::exchange(pressedDisabledId, 0);
+            const int pressedDisabledOptionValue = std::exchange(pressedDisabledOption, -1);
             pressedId = 0;
             pressedOption = -1;
             const bool wasScroll = scrollDragging || pressed == kIdContentScrollBar;
@@ -2274,11 +3323,28 @@ struct SettingsDialog::Impl {
                 surface.invalidate();
                 return 0;
             }
+            if (pressed == 0 && pressedDisabled != 0) {
+                int disabledOption = -1;
+                if (disabledTargetAt(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s,
+                                     disabledOption) == pressedDisabled &&
+                    disabledOption == pressedDisabledOptionValue)
+                    explainDisabled(pressedDisabled, disabledOption);
+                return 0;
+            }
             if (pressed == kIdNav && hit == kIdNav && option >= 0)
                 showPage(option);
+            else if (pressed == kIdGroupBanner && hit == kIdGroupBanner &&
+                     option == pressedOptionValue && option >= 0 &&
+                     option < static_cast<int>(groupBanners.size())) {
+                // 先复制目标：跳转会切换页面并重新推导提示条。
+                const GroupBanner banner = groupBanners[static_cast<size_t>(option)];
+                if (banner.targetId != 0 && banner.targetPage >= 0)
+                    revealSetting(banner.targetPage, banner.targetId);
+                return 0;
+            }
             else if (pressed == kIdSettingsSearch && hit == kIdSettingsSearch)
                 openSearchPalette();
-            else if (pressed >= kIdOpenDocs && pressed <= kIdOpenAbout && pressed == hit)
+            else if (isFooterItem(pressed) && pressed == hit)
                 onCommand(pressed);
             else if (pressed != 0 && pressed == hit) {
                 Row* row = findRow(pressed);
@@ -2287,8 +3353,7 @@ struct SettingsDialog::Impl {
                         if (pressedOptionValue >= 0 && pressedOptionValue == option &&
                             pressedOptionValue != row->selected &&
                             isOptionEnabled(*row, static_cast<size_t>(pressedOptionValue))) {
-                            row->selected = pressedOptionValue;
-                            onCommand(pressed);
+                            selectOption(*row, pressedOptionValue);
                         }
                     } else if (row->kind == ControlKind::AppList) {
                         if (pressedOptionValue == option)
@@ -2307,6 +3372,8 @@ struct SettingsDialog::Impl {
             slider_.setSelecting(false);
             pressedId = 0;
             pressedOption = -1;
+            pressedDisabledId = 0;
+            pressedDisabledOption = -1;
             scrollDragging = false;
             resetIdleAppDrag();
             surface.invalidate();
@@ -2350,12 +3417,10 @@ struct SettingsDialog::Impl {
                     focusVisible = true;
                     surface.invalidate();
                 } else if (focusedId == kIdNav) {
-                    int next = activePage + (wp == VK_DOWN ? 1 : -1);
-                    if (next < 0)
-                        next = kSettingsPageCount - 1;
-                    if (next >= kSettingsPageCount)
-                        next = 0;
-                    showPage(next);
+                    const int slot = (navSlotOf(activePage) + (wp == VK_DOWN ? 1 : -1) +
+                                      kSettingsPageCount) %
+                                     kSettingsPageCount;
+                    showPage(kNavOrder[slot]);
                 } else if (Row* row = findRow(focusedId);
                            row && row->kind == ControlKind::ModeGrid && row->enabled &&
                                row->options.size() >= 4) {
@@ -2435,8 +3500,7 @@ struct SettingsDialog::Impl {
                     }
                     if (next != row->selected &&
                         isOptionEnabled(*row, static_cast<size_t>(next))) {
-                        row->selected = next;
-                        onCommand(row->id);
+                        selectOption(*row, next);
                     }
                 }
                 return 0;
@@ -2444,7 +3508,7 @@ struct SettingsDialog::Impl {
             if (wp == VK_SPACE || wp == VK_RETURN) {
                 if (focusedId == kIdSettingsSearch) {
                     openSearchPalette();
-                } else if (focusedId >= kIdOpenDocs && focusedId <= kIdOpenAbout) {
+                } else if (isFooterItem(focusedId)) {
                     onCommand(focusedId);
                 } else if (focusedId == kIdIdleAppNames) {
                     onCommand(kIdIdleAppNames);
@@ -2478,9 +3542,13 @@ struct SettingsDialog::Impl {
         case WM_DESTROY:
             // 销毁期间只结束时钟；不再为临时扩大的缓存提交收缩帧。
             contentLayerReady = false;
+            KillTimer(hwnd, kNoticeTimer);
+            noticeText.clear();
             KillTimer(hwnd, kSliderCaretTimer);
             stopContentScroll();
             stopNavIndicator();
+            finishMotion();
+            pageEnterPending = false;
             stopSearchLocateHighlight();
             KillTimer(hwnd, kSearchPaletteAnimTimer);
             search_.destroy();

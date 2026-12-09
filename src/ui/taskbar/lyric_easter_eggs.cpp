@@ -6,50 +6,10 @@
 #include <cmath>
 #include <iterator>
 #include <initializer_list>
-#include <string_view>
 #include <utility>
 
 namespace {
 constexpr float kPi = 3.14159265358979323846f;
-
-wchar_t fold(wchar_t c) {
-    if ((c >= L'A' && c <= L'Z') || (c >= L'А' && c <= L'Я'))
-        return c + 32;
-    return c == L'Ё' ? L'ё' : c;
-}
-
-bool wordCharacter(wchar_t c) {
-    c = fold(c);
-    return (c >= L'a' && c <= L'z') || (c >= L'а' && c <= L'я') || c == L'ё' ||
-           (c >= L'0' && c <= L'9') || c == L'_' || (c >= 0x00c0 && c <= 0x02af) ||
-           (c >= 0x0300 && c <= 0x036f) || (c >= 0x0400 && c <= 0x052f);
-}
-
-bool hangul(wchar_t c) { return c >= 0xac00 && c <= 0xd7a3; }
-
-enum class Boundary { None, Word, Korean };
-bool matches(std::wstring_view text, size_t offset, std::wstring_view keyword, Boundary boundary) {
-    if (text.substr(offset, keyword.size()) != keyword)
-        return false;
-    const size_t end = offset + keyword.size();
-    if (boundary == Boundary::Word)
-        return (offset == 0 || !wordCharacter(text[offset - 1])) &&
-               (end == text.size() || !wordCharacter(text[end]));
-    if (boundary != Boundary::Korean)
-        return true;
-    if (offset != 0 && hangul(text[offset - 1]))
-        return false;
-    size_t suffixEnd = end;
-    while (suffixEnd < text.size() && hangul(text[suffixEnd]))
-        ++suffixEnd;
-    const auto suffix = text.substr(end, suffixEnd - end);
-    constexpr std::wstring_view suffixes[] = {
-        L"", L"이", L"가", L"은", L"는", L"을", L"를", L"의", L"에", L"에서",
-        L"에게", L"으로", L"로", L"과", L"와", L"도", L"만", L"처럼", L"같이",
-        L"보다", L"까지", L"부터", L"들", L"들이", L"들은", L"들을", L"들의",
-    };
-    return std::find(std::begin(suffixes), std::end(suffixes), suffix) != std::end(suffixes);
-}
 
 Microsoft::WRL::ComPtr<ID2D1PathGeometry>
 makeShape(ID2D1Factory* factory, D2D1_POINT_2F start,
@@ -83,13 +43,19 @@ void LyricEasterEggs::clear() {
     petal_.Reset();
     tulip_.Reset();
     sparkle_.Reset();
-    wave_.Reset();
     butterflyWing_.Reset();
     flagStar_.Reset();
     bauhiniaPetal_.Reset();
     bauhiniaVein_.Reset();
     lotusPetal_.Reset();
     macauBridge_.Reset();
+    crescent_.Reset();
+    maple_.Reset();
+    heart_.Reset();
+    boatHull_.Reset();
+    beam_.Reset();
+    arc_.Reset();
+    roundStroke_.Reset();
     edgeFadeLayer_.Reset();
     edgeFadeBrush_.Reset();
     edgeFadeStop_ = -1.0f;
@@ -134,7 +100,7 @@ bool LyricEasterEggs::ensureEdgeFade(ID2D1DeviceContext* target, D2D1_RECT_F vie
 }
 
 bool LyricEasterEggs::ensureShapes(ID2D1DeviceContext* target) {
-    if (cloud_ && stem_ && leaf_ && petal_ && tulip_ && sparkle_ && wave_ && butterflyWing_ &&
+    if (cloud_ && stem_ && leaf_ && petal_ && tulip_ && sparkle_ && butterflyWing_ &&
         flagStar_ && bauhiniaPetal_ && bauhiniaVein_ && lotusPetal_ && macauBridge_)
         return true;
     Microsoft::WRL::ComPtr<ID2D1Factory> factory;
@@ -174,19 +140,6 @@ bool LyricEasterEggs::ensureShapes(ID2D1DeviceContext* target) {
         {{0.18f, 0.12f}, {0.12f, 0.18f}, {0, 1}},
         {{-0.12f, 0.18f}, {-0.18f, 0.12f}, {-0.68f, 0}},
         {{-0.18f, -0.12f}, {-0.12f, -0.18f}, {0, -1}},
-    });
-    auto wave = makeShape(factory.Get(), {0, 0}, {
-        {{0.04f, -0.70f}, {0.08f, -0.70f}, {0.125f, 0}},
-        {{0.17f, 0.70f}, {0.21f, 0.70f}, {0.25f, 0}},
-        {{0.29f, -0.70f}, {0.33f, -0.70f}, {0.375f, 0}},
-        {{0.42f, 0.70f}, {0.46f, 0.70f}, {0.50f, 0}},
-        {{0.54f, -0.70f}, {0.58f, -0.70f}, {0.625f, 0}},
-        {{0.67f, 0.70f}, {0.71f, 0.70f}, {0.75f, 0}},
-        {{0.79f, -0.70f}, {0.83f, -0.70f}, {0.875f, 0}},
-        {{0.92f, 0.70f}, {0.96f, 0.70f}, {1, 0}},
-        {{1, 0.33f}, {1, 0.66f}, {1, 1}},
-        {{0.66f, 1}, {0.33f, 1}, {0, 1}},
-        {{0, 0.66f}, {0, 0.33f}, {0, 0}},
     });
     auto wing = makeShape(factory.Get(), {0, 0}, {
         {{0.18f, -0.72f}, {0.94f, -1.00f}, {1.13f, -0.58f}},
@@ -228,7 +181,7 @@ bool LyricEasterEggs::ensureShapes(ID2D1DeviceContext* target) {
         {{0.80f, 0.73f}, {0.82f, 0.68f}, {0.89f, 0.68f}},
         {{0.93f, 0.68f}, {0.96f, 0.72f}, {1.07f, 0.72f}},
     }, false);
-    if (!cloud || !stem || !leaf || !petal || !tulip || !sparkle || !wave || !wing ||
+    if (!cloud || !stem || !leaf || !petal || !tulip || !sparkle || !wing ||
         !bauhiniaPetal || !bauhiniaVein || !lotusPetal || !macauBridge)
         return false;
     cloud_ = std::move(cloud);
@@ -237,7 +190,6 @@ bool LyricEasterEggs::ensureShapes(ID2D1DeviceContext* target) {
     petal_ = std::move(petal);
     tulip_ = std::move(tulip);
     sparkle_ = std::move(sparkle);
-    wave_ = std::move(wave);
     butterflyWing_ = std::move(wing);
     flagStar_ = std::move(flagStar);
     bauhiniaPetal_ = std::move(bauhiniaPetal);
@@ -270,142 +222,6 @@ bool LyricEasterEggs::active() const {
 
 const std::vector<LyricEasterEggs::Cue>& LyricEasterEggs::cues(const LyricLine& line,
                                                            int lineIndex) {
-    struct Keyword {
-        std::wstring_view text;
-        Kind kind;
-        Boundary boundary = Boundary::None;
-        LyricCityLandmarks::City city = LyricCityLandmarks::City::Count;
-    };
-    using City = LyricCityLandmarks::City;
-    // 跨逐字单元优先匹配最长词；含“花”的双旗关键词保留花朵触发时间。
-    static constexpr Keyword kKeywords[] = {
-        {L"上海", Kind::City, Boundary::None, City::Shanghai},
-        {L"shanghai", Kind::City, Boundary::Word, City::Shanghai},
-        {L"东方明珠", Kind::City, Boundary::None, City::Shanghai},
-        {L"東方明珠", Kind::City, Boundary::None, City::Shanghai},
-        {L"陆家嘴", Kind::City, Boundary::None, City::Shanghai},
-        {L"陸家嘴", Kind::City, Boundary::None, City::Shanghai},
-        {L"纽约", Kind::City, Boundary::None, City::NewYork},
-        {L"紐約", Kind::City, Boundary::None, City::NewYork},
-        {L"new york", Kind::City, Boundary::Word, City::NewYork},
-        {L"自由女神", Kind::City, Boundary::None, City::NewYork},
-        {L"巴黎", Kind::City, Boundary::None, City::Paris},
-        {L"paris", Kind::City, Boundary::Word, City::Paris},
-        {L"埃菲尔铁塔", Kind::City, Boundary::None, City::Paris},
-        {L"埃菲爾鐵塔", Kind::City, Boundary::None, City::Paris},
-        {L"艾菲尔铁塔", Kind::City, Boundary::None, City::Paris},
-        {L"艾菲爾鐵塔", Kind::City, Boundary::None, City::Paris},
-        {L"东京", Kind::City, Boundary::None, City::Tokyo},
-        {L"東京", Kind::City, Boundary::None, City::Tokyo},
-        {L"日本", Kind::City, Boundary::None, City::Tokyo},
-        {L"tokyo", Kind::City, Boundary::Word, City::Tokyo},
-        {L"樱花", Kind::City, Boundary::None, City::Tokyo},
-        {L"櫻花", Kind::City, Boundary::None, City::Tokyo},
-        {L"伦敦", Kind::City, Boundary::None, City::London},
-        {L"倫敦", Kind::City, Boundary::None, City::London},
-        {L"英国", Kind::City, Boundary::None, City::London},
-        {L"英國", Kind::City, Boundary::None, City::London},
-        {L"london", Kind::City, Boundary::Word, City::London},
-        {L"大本钟", Kind::City, Boundary::None, City::London},
-        {L"大本鐘", Kind::City, Boundary::None, City::London},
-        {L"big ben", Kind::City, Boundary::Word, City::London},
-        {L"北京", Kind::City, Boundary::None, City::Beijing},
-        {L"beijing", Kind::City, Boundary::Word, City::Beijing},
-        {L"天坛", Kind::City, Boundary::None, City::Beijing},
-        {L"天壇", Kind::City, Boundary::None, City::Beijing},
-        {L"天安门", Kind::City, Boundary::None, City::Beijing},
-        {L"天安門", Kind::City, Boundary::None, City::Beijing},
-        {L"广州", Kind::City, Boundary::None, City::Guangzhou},
-        {L"廣州", Kind::City, Boundary::None, City::Guangzhou},
-        {L"guangzhou", Kind::City, Boundary::Word, City::Guangzhou},
-        {L"武汉", Kind::City, Boundary::None, City::Wuhan},
-        {L"武漢", Kind::City, Boundary::None, City::Wuhan},
-        {L"wuhan", Kind::City, Boundary::Word, City::Wuhan},
-        {L"黄鹤楼", Kind::City, Boundary::None, City::Wuhan},
-        {L"黃鶴樓", Kind::City, Boundary::None, City::Wuhan},
-        {L"悉尼", Kind::City, Boundary::None, City::Sydney},
-        {L"雪梨", Kind::City, Boundary::None, City::Sydney},
-        {L"sydney", Kind::City, Boundary::Word, City::Sydney},
-        {L"新加坡", Kind::City, Boundary::None, City::Singapore},
-        {L"singapore", Kind::City, Boundary::Word, City::Singapore},
-        {L"鱼尾狮", Kind::City, Boundary::None, City::Singapore},
-        {L"魚尾獅", Kind::City, Boundary::None, City::Singapore},
-        {L"旧金山", Kind::City, Boundary::None, City::SanFrancisco},
-        {L"舊金山", Kind::City, Boundary::None, City::SanFrancisco},
-        {L"三藩市", Kind::City, Boundary::None, City::SanFrancisco},
-        {L"金门大桥", Kind::City, Boundary::None, City::SanFrancisco},
-        {L"金門大橋", Kind::City, Boundary::None, City::SanFrancisco},
-        {L"san francisco", Kind::City, Boundary::Word, City::SanFrancisco},
-        {L"golden gate", Kind::City, Boundary::Word, City::SanFrancisco},
-        {L"洛杉矶", Kind::City, Boundary::None, City::LosAngeles},
-        {L"洛杉磯", Kind::City, Boundary::None, City::LosAngeles},
-        {L"洛圣都", Kind::City, Boundary::None, City::LosAngeles},
-        {L"洛聖都", Kind::City, Boundary::None, City::LosAngeles},
-        {L"好莱坞", Kind::City, Boundary::None, City::LosAngeles},
-        {L"好萊塢", Kind::City, Boundary::None, City::LosAngeles},
-        {L"los angeles", Kind::City, Boundary::Word, City::LosAngeles},
-        {L"los santos", Kind::City, Boundary::Word, City::LosAngeles},
-        {L"gta5", Kind::City, Boundary::Word, City::LosAngeles},
-        {L"gta 5", Kind::City, Boundary::Word, City::LosAngeles},
-        {L"gta v", Kind::City, Boundary::Word, City::LosAngeles},
-        {L"迈阿密", Kind::City, Boundary::None, City::Miami},
-        {L"邁阿密", Kind::City, Boundary::None, City::Miami},
-        {L"miami", Kind::City, Boundary::Word, City::Miami},
-        {L"罪恶都市", Kind::City, Boundary::None, City::Miami},
-        {L"罪惡都市", Kind::City, Boundary::None, City::Miami},
-        {L"vice city", Kind::City, Boundary::Word, City::Miami},
-        {L"紫荆花", Kind::ChinaHongKongFlags}, {L"紫荊花", Kind::ChinaHongKongFlags},
-        {L"澳门", Kind::ChinaMacauFlags}, {L"澳門", Kind::ChinaMacauFlags},
-        {L"莲花", Kind::ChinaMacauFlags}, {L"蓮花", Kind::ChinaMacauFlags},
-        {L"云朵", Kind::Cloud}, {L"雲朵", Kind::Cloud}, {L"白云", Kind::Cloud},
-        {L"白雲", Kind::Cloud}, {L"云", Kind::Cloud}, {L"雲", Kind::Cloud},
-        {L"花朵", Kind::Flowers}, {L"鲜花", Kind::Flowers}, {L"鮮花", Kind::Flowers},
-        {L"花束", Kind::Flowers}, {L"花", Kind::Flowers},
-        {L"雨滴", Kind::Rain}, {L"雨", Kind::Rain},
-        {L"雪花", Kind::Snow}, {L"雪", Kind::Snow},
-        {L"微风", Kind::Wind}, {L"微風", Kind::Wind}, {L"风", Kind::Wind}, {L"風", Kind::Wind},
-        {L"星星", Kind::Stars}, {L"星", Kind::Stars},
-        {L"海浪", Kind::Sea}, {L"海", Kind::Sea},
-        {L"蝴蝶", Kind::Butterflies}, {L"蝶", Kind::Butterflies},
-        {L"clouds", Kind::Cloud, Boundary::Word}, {L"cloud", Kind::Cloud, Boundary::Word},
-        {L"flowers", Kind::Flowers, Boundary::Word}, {L"flower", Kind::Flowers, Boundary::Word},
-        {L"rain", Kind::Rain, Boundary::Word}, {L"raindrop", Kind::Rain, Boundary::Word},
-        {L"raindrops", Kind::Rain, Boundary::Word},
-        {L"snow", Kind::Snow, Boundary::Word}, {L"snowflake", Kind::Snow, Boundary::Word},
-        {L"snowflakes", Kind::Snow, Boundary::Word},
-        {L"wind", Kind::Wind, Boundary::Word}, {L"breeze", Kind::Wind, Boundary::Word},
-        {L"star", Kind::Stars, Boundary::Word}, {L"stars", Kind::Stars, Boundary::Word},
-        {L"sea", Kind::Sea, Boundary::Word}, {L"ocean", Kind::Sea, Boundary::Word},
-        {L"wave", Kind::Sea, Boundary::Word}, {L"waves", Kind::Sea, Boundary::Word},
-        {L"butterfly", Kind::Butterflies, Boundary::Word},
-        {L"butterflies", Kind::Butterflies, Boundary::Word},
-        {L"구름", Kind::Cloud, Boundary::Korean}, {L"꽃다발", Kind::Flowers, Boundary::Korean},
-        {L"꽃", Kind::Flowers, Boundary::Korean}, {L"빗방울", Kind::Rain, Boundary::Korean},
-        {L"비", Kind::Rain, Boundary::Korean},
-        {L"눈송이", Kind::Snow, Boundary::Korean}, {L"눈꽃", Kind::Snow, Boundary::Korean},
-        {L"바람", Kind::Wind, Boundary::Korean}, {L"별", Kind::Stars, Boundary::Korean},
-        {L"바다", Kind::Sea, Boundary::Korean}, {L"파도", Kind::Sea, Boundary::Korean},
-        {L"나비", Kind::Butterflies, Boundary::Korean},
-        {L"облако", Kind::Cloud, Boundary::Word}, {L"облака", Kind::Cloud, Boundary::Word},
-        {L"облаку", Kind::Cloud, Boundary::Word}, {L"облаком", Kind::Cloud, Boundary::Word},
-        {L"облаке", Kind::Cloud, Boundary::Word}, {L"облаков", Kind::Cloud, Boundary::Word},
-        {L"облакам", Kind::Cloud, Boundary::Word}, {L"облаками", Kind::Cloud, Boundary::Word},
-        {L"облаках", Kind::Cloud, Boundary::Word},
-        {L"цветок", Kind::Flowers, Boundary::Word}, {L"цветка", Kind::Flowers, Boundary::Word},
-        {L"цветку", Kind::Flowers, Boundary::Word}, {L"цветком", Kind::Flowers, Boundary::Word},
-        {L"цветке", Kind::Flowers, Boundary::Word}, {L"цветы", Kind::Flowers, Boundary::Word},
-        {L"цветов", Kind::Flowers, Boundary::Word}, {L"цветам", Kind::Flowers, Boundary::Word},
-        {L"цветами", Kind::Flowers, Boundary::Word}, {L"цветах", Kind::Flowers, Boundary::Word},
-        {L"дождь", Kind::Rain, Boundary::Word}, {L"дождя", Kind::Rain, Boundary::Word},
-        {L"снег", Kind::Snow, Boundary::Word}, {L"снега", Kind::Snow, Boundary::Word},
-        {L"снежинка", Kind::Snow, Boundary::Word}, {L"снежинки", Kind::Snow, Boundary::Word},
-        {L"ветер", Kind::Wind, Boundary::Word}, {L"ветра", Kind::Wind, Boundary::Word},
-        {L"звезда", Kind::Stars, Boundary::Word}, {L"звёзды", Kind::Stars, Boundary::Word},
-        {L"звезды", Kind::Stars, Boundary::Word},
-        {L"море", Kind::Sea, Boundary::Word}, {L"моря", Kind::Sea, Boundary::Word},
-        {L"волна", Kind::Sea, Boundary::Word}, {L"волны", Kind::Sea, Boundary::Word},
-        {L"бабочка", Kind::Butterflies, Boundary::Word}, {L"бабочки", Kind::Butterflies, Boundary::Word},
-    };
     const auto found = cues_.find(lineIndex);
     if (found != cues_.end())
         return found->second;
@@ -413,68 +229,35 @@ const std::vector<LyricEasterEggs::Cue>& LyricEasterEggs::cues(const LyricLine& 
     std::wstring text;
     for (const auto& token : line.chars)
         text += token.text;
-    std::transform(text.begin(), text.end(), text.begin(), fold);
-    constexpr std::wstring_view exclusions[] = {
-        L"花费", L"花費", L"花钱", L"花錢", L"花样", L"花樣", L"花招", L"花心",
-        L"花哨", L"花火", L"花粉", L"花白", L"花纹", L"花紋", L"云计算", L"雲計算",
-        L"风险", L"風險", L"风格", L"風格", L"风俗", L"風俗", L"星期", L"明星",
-        L"海关", L"海關", L"海报", L"海報", L"蝶泳",
-    };
+    // 片段位置基于行原文，按 offset 升序映射到逐字单元；逐字文本与原文不一致的片段不触发。
     size_t tokenIndex = 0;
     size_t tokenEnd = line.chars.empty() ? 0 : line.chars.front().text.size();
-    for (size_t offset = 0; offset < text.size();) {
-        size_t excluded = 0;
-        for (const auto word : exclusions)
-            if (std::wstring_view(text).substr(offset, word.size()) == word)
-                excluded = std::max(excluded, word.size());
-        if (excluded != 0) {
-            offset += excluded;
+    for (const auto& egg : line.easterEggs) {
+        const size_t offset = egg.offset;
+        const size_t end = offset + egg.length;
+        if (egg.length == 0 || egg.kind >= Kind::Count ||
+            (egg.kind == Kind::City && egg.city >= LyricEggCity::Count) || end > text.size() ||
+            end > line.text.size() || text.compare(offset, egg.length, line.text, offset,
+                                                   egg.length) != 0)
             continue;
-        }
-        const Keyword* best = nullptr;
-        for (const auto& keyword : kKeywords)
-            if ((!best || keyword.text.size() > best->text.size()) &&
-                matches(text, offset, keyword.text, keyword.boundary))
-                best = &keyword;
-        if (!best) {
-            ++offset;
-            continue;
-        }
         while (tokenIndex < line.chars.size() && offset >= tokenEnd) {
             ++tokenIndex;
             if (tokenIndex < line.chars.size())
                 tokenEnd += line.chars[tokenIndex].text.size();
         }
-        if (tokenIndex < line.chars.size()) {
-            const auto& token = line.chars[tokenIndex];
-            if (token.endMs > token.startMs)
-                result.push_back({best->kind, token.startMs, offset, best->city});
-            if ((best->kind == Kind::ChinaHongKongFlags || best->kind == Kind::ChinaMacauFlags ||
-                 best->kind == Kind::City) &&
-                best->text.back() == L'花') {
-                const size_t flowerOffset = offset + best->text.size() - 1;
-                size_t flowerToken = tokenIndex;
-                size_t flowerEnd = tokenEnd;
-                while (flowerToken < line.chars.size() && flowerOffset >= flowerEnd) {
-                    ++flowerToken;
-                    if (flowerToken < line.chars.size())
-                        flowerEnd += line.chars[flowerToken].text.size();
-                }
-                if (flowerToken < line.chars.size()) {
-                    const auto& flower = line.chars[flowerToken];
-                    if (flower.endMs > flower.startMs)
-                        result.push_back({Kind::Flowers, flower.startMs, flowerOffset});
-                }
-            }
-        }
-        offset += best->text.size();
+        if (tokenIndex >= line.chars.size())
+            break;
+        const auto& token = line.chars[tokenIndex];
+        if (token.endMs > token.startMs)
+            result.push_back({egg.kind, token.startMs, offset, egg.city});
     }
     return cues_.emplace(lineIndex, std::move(result)).first->second;
 }
 
 void LyricEasterEggs::draw(ID2D1DeviceContext* target, ID2D1SolidColorBrush* brush,
                          const LyricLine& line, int lineIndex, D2D1_RECT_F viewport,
-                         int64_t positionMs, int64_t emitFromMs, bool playing) {
+                         int64_t positionMs, int64_t emitFromMs, bool playing,
+                         LyricEggFestival festival) {
     if (!target || !brush || viewport.bottom <= viewport.top)
         return;
     const auto oldColor = brush->GetColor();
@@ -506,9 +289,16 @@ void LyricEasterEggs::draw(ID2D1DeviceContext* target, ID2D1SolidColorBrush* bru
                     now, static_cast<uint32_t>(cue.textOffset * 31 + lineIndex * 17)};
         }
     }
+    const auto running = [&](Kind kind) { return animations_[static_cast<size_t>(kind)].has_value(); };
+    const auto ageOf = [&](Kind kind) {
+        return static_cast<float>(now - animations_[static_cast<size_t>(kind)]->startedMs);
+    };
+    const bool festiveFireworks = festival == LyricEggFestival::NewYear ||
+                                  festival == LyricEggFestival::SpringFestival ||
+                                  festival == LyricEggFestival::NationalDay;
     auto drawAmbientKind = [&](Kind kind) {
         const auto& animation = animations_[static_cast<size_t>(kind)];
-        if (!animation || !ensureShapes(target))
+        if (!animation || !ensureShapes(target) || !ensureNatureShapes(target))
             return;
         const float age = static_cast<float>(now - animation->startedMs);
         switch (kind) {
@@ -532,9 +322,48 @@ void LyricEasterEggs::draw(ID2D1DeviceContext* target, ID2D1SolidColorBrush* bru
             break;
         case Kind::Sea:
             drawSea(target, brush, viewport, age, 1.0f, animation->seed);
+            if (festival == LyricEggFestival::DragonBoat && !running(Kind::DragonBoat))
+                drawDragonBoat(target, brush, viewport, age, 1.0f, animation->seed, true);
             break;
         case Kind::Butterflies:
             drawButterflies(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Moon:
+            drawMoon(target, brush, viewport, age, 1.0f, animation->seed,
+                     festival == LyricEggFestival::MidAutumn);
+            break;
+        case Kind::Sunshine:
+            drawSunshine(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Rainbow:
+            drawRainbow(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Leaves:
+            drawLeaves(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Fireflies:
+            drawFireflies(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Meteor:
+            drawMeteors(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Birds:
+            drawBirds(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Balloons:
+            drawBalloons(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Hearts:
+            drawHearts(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::Fireworks:
+            drawFireworks(target, brush, viewport, age, 1.0f, animation->seed, festiveFireworks);
+            break;
+        case Kind::Lanterns:
+            drawLanterns(target, brush, viewport, age, 1.0f, animation->seed);
+            break;
+        case Kind::DragonBoat:
+            drawDragonBoat(target, brush, viewport, age, 1.0f, animation->seed, false);
             break;
         case Kind::ChinaHongKongFlags:
         case Kind::ChinaMacauFlags:
@@ -543,8 +372,12 @@ void LyricEasterEggs::draw(ID2D1DeviceContext* target, ID2D1SolidColorBrush* bru
             break;
         }
     };
-    constexpr std::array<Kind, 6> edgeFadedKinds = {
+    // 阳光、彩虹和月亮位于最底层，其他彩蛋叠在其上。
+    for (const Kind kind : {Kind::Sunshine, Kind::Rainbow, Kind::Moon})
+        drawAmbientKind(kind);
+    constexpr std::array<Kind, 12> edgeFadedKinds = {
         Kind::Cloud, Kind::Rain, Kind::Snow, Kind::Wind, Kind::Sea, Kind::Butterflies,
+        Kind::Leaves, Kind::Fireflies, Kind::Meteor, Kind::Birds, Kind::Balloons, Kind::DragonBoat,
     };
     const bool hasEdgeFaded =
         std::any_of(edgeFadedKinds.begin(), edgeFadedKinds.end(), [&](Kind kind) {
@@ -567,6 +400,19 @@ void LyricEasterEggs::draw(ID2D1DeviceContext* target, ID2D1SolidColorBrush* bru
     }
     drawAmbientKind(Kind::Flowers);
     drawAmbientKind(Kind::Stars);
+    drawAmbientKind(Kind::Hearts);
+    drawAmbientKind(Kind::Fireworks);
+    drawAmbientKind(Kind::Lanterns);
+    // 节日点缀跟随已触发彩蛋的时间轴，不单独触发；贴角元素留在边缘遮罩之外。
+    if (festival == LyricEggFestival::Qingming && running(Kind::Rain) && ensureNatureShapes(target))
+        drawWillow(target, brush, viewport, ageOf(Kind::Rain), 1.0f);
+    if (festival == LyricEggFestival::SpringFestival && !running(Kind::Lanterns) &&
+        ensureNatureShapes(target)) {
+        const Kind host = running(Kind::Fireworks) ? Kind::Fireworks : Kind::Snow;
+        if (running(host))
+            drawLanterns(target, brush, viewport, ageOf(host), 1.0f,
+                         animations_[static_cast<size_t>(host)]->seed);
+    }
     // 为本行所有地标预留位置，后唱到的城市不会让已显示的城市左右跳动。
     // 上一行尚未结束的动画也参与排布，不相互覆盖、不强行截断。
     using City = LyricCityLandmarks::City;

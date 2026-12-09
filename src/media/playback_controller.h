@@ -3,8 +3,13 @@
 #include "app/messages.h"
 #include "media/smtc_monitor.h"
 #include "lyric/cover_provider.h"
+#include "lyric/ai_secondary_lyric.h"
+#include "lyric/ai_syllable_timing.h"
+#include "lyric/ai_easter_eggs.h"
+#include "lyric/ai_track_match.h"
 #include "lyric/lyric_provider.h"
 #include <functional>
+#include <optional>
 
 enum class CoverSource { None, Smtc, QqApi, NeteaseApi, MusicBrainz };
 
@@ -27,6 +32,83 @@ struct LyricPayload {
     LyricResult result;
 };
 
+struct AiSecondaryPayload {
+    std::wstring key;
+    uint64_t requestGeneration = 0;
+    uint64_t aiGeneration = 0;
+    uint64_t contentHash = 0;
+    AiSecondaryKind kind = AiSecondaryKind::Translation;
+    AiSecondaryResult result;
+};
+
+struct AiTrackMatchPayload {
+    std::wstring key;
+    uint64_t requestGeneration = 0;
+    AiTrackMatchResult result;
+};
+
+struct AiSyllablePayload {
+    std::wstring key;
+    uint64_t requestGeneration = 0;
+    uint64_t aiGeneration = 0;
+    uint64_t contentHash = 0;
+    AiSyllableResult result;
+};
+
+// 当前歌词的 AI 音节估算状态；每份歌词最多请求一次，歌词内容变化或关闭功能时重置。
+struct AiSyllableTaskState {
+    bool pending = false;
+    bool attempted = false;
+    uint64_t generation = 0;
+};
+
+struct AiEasterEggPayload {
+    std::wstring key;
+    uint64_t requestGeneration = 0;
+    uint64_t aiGeneration = 0;
+    uint64_t contentHash = 0;
+    AiEasterEggResult result;
+};
+
+// 当前歌词的 AI 歌词彩蛋判定状态；每份歌词最多请求一次，歌词内容变化或关闭功能时重置。
+struct AiEasterEggTaskState {
+    bool pending = false;
+    bool attempted = false;
+    uint64_t generation = 0;
+};
+
+// 每个歌词请求代次最多识别一次；代次变化即视为未尝试，无需在各切歌路径单独清理。
+struct AiTrackMatchState {
+    uint64_t requestGeneration = 0;
+    bool pending = false;
+    // 前置识别：识别完成后再按以下参数发起歌词请求；失败时回退为原始元数据请求。
+    bool identifyFirst = false;
+    bool forceOnline = false;
+    bool forceLocal = false;
+    bool persistOrder = false;
+};
+
+struct AiTrackMatchOptions {
+    AiServiceConfig service;
+    std::wstring cacheDir;
+};
+
+// 辅助歌词的一个版本：接口内容，或指定翻译版本的 AI 结果。罗马音的 AI 版本不区分版本，统一使用默认值。
+struct SecondaryVersion {
+    bool ai = false;
+    AiTranslationStyle style = AiTranslationStyle::Standard;
+    bool operator==(const SecondaryVersion&) const = default;
+};
+
+// 当前歌词的单类 AI 请求状态；歌词内容变化时整体重置。
+struct AiSecondaryTaskState {
+    bool pending = false;
+    bool failed = false;      // version 最近一次请求失败；自动同步不再重复请求，用户选择时重试
+    SecondaryVersion version; // 在途或最近一次请求的版本
+    uint64_t generation = 0;
+    std::wstring error;
+};
+
 struct PlaybackState {
     std::wstring currentKey;
     std::wstring currentTitle;
@@ -39,6 +121,8 @@ struct PlaybackState {
     ULONGLONG lyricDebounceDeadline_ = 0; // 防抖续等截止时刻（QQ 等新时间线，椒盐音乐等空标题恢复）
     bool lyricRequestStale_ = false;      // 当前在途/最近一次歌词请求是否发于时间线不可信期间
     std::vector<LyricLine> currentLyrics_;
+    std::vector<std::wstring> sourceTranslations_; // 歌词来源自带的翻译，按行对应，撤销 AI 翻译时恢复
+    std::vector<std::wstring> sourceRomanizations_; // 歌词来源自带的罗马音，按行对应，撤销 AI 罗马音时恢复
     bool currentLyricsFromLocal_ = false;
     bool currentLyricsFromManual_ = false;
     LyricOrigin currentLyricOrigin_ = LyricOrigin::Unknown;
@@ -50,6 +134,17 @@ struct PlaybackState {
     std::shared_ptr<const std::vector<uint8_t>> lastSmtcThumbnail;
     bool currentHasTranslation_ = false;
     bool currentHasRomanization_ = false;
+    AiSecondaryTaskState aiTranslation_;
+    AiSecondaryTaskState aiRomanization_;
+    AiSyllableTaskState aiSyllables_;
+    AiEasterEggTaskState aiEasterEggs_;
+    SecondaryVersion shownTranslation_;  // 当前显示的翻译版本
+    SecondaryVersion shownRomanization_; // 当前显示的罗马音版本
+    // 用户为本首歌在菜单或手动搜索中选择的版本，仅运行期有效，歌词内容变化时清除。
+    std::optional<SecondaryVersion> translationChoice_;
+    std::optional<SecondaryVersion> romanizationChoice_;
+    uint64_t aiGeneration_ = 0;
+    AiTrackMatchState aiTrackMatch_;
     bool hasAlbumColor_ = false; // 当前曲目是否已提取到主色调（切歌后失效）
     COLORREF albumColor_ = RGB(49, 194, 124);
     std::shared_ptr<const std::vector<uint8_t>>
@@ -66,13 +161,32 @@ struct TrackChange {
 // 独占当前曲目的状态及请求代次；窗口只能读取快照或提交明确的操作。
 class PlaybackController {
 public:
+    // 仅在需要发起识别时调用，返回含 API Key 的配置；未开启或服务不可用时返回空。
+    // identifyFirst 为 true 时只对设置为前置识别的播放器返回配置。
+    using AiTrackMatchSource =
+        std::function<std::optional<AiTrackMatchOptions>(const SmtcSnapshot&, bool identifyFirst)>;
+
     PlaybackController(std::function<SmtcSnapshot()> snapshot,
                        std::function<void(const SmtcSnapshot&, PresentationUpdate)> publish,
                        std::function<void(const SmtcSnapshot&)> logState,
                        std::function<void()> coverChanged);
     const PlaybackState& state() const { return state_; }
     LyricProvider& lyricProvider() { return provider; }
+    uint64_t requestManualAiSecondary(AiSecondaryRequest request,
+                                      AiSecondaryLyricProvider::ResultCallback cb);
+    void cancelManualAiSecondary(uint64_t token);
+    uint64_t requestManualAiTrackMatch(AiTrackMatchRequest request,
+                                       AiTrackMatchProvider::ResultCallback cb);
+    void cancelManualAiTrackMatch(uint64_t token);
+    void listAiModelsAsync(AiServiceConfig service,
+                           AiSecondaryLyricProvider::ModelListCallback cb);
+    void testAiConnectionAsync(AiServiceConfig service,
+                               AiSecondaryLyricProvider::ConnectionCallback cb);
     void setTimerWindow(HWND window) { timerWindow_ = window; }
+    void setMessageWindow(HWND window) { messageWindow_ = window; }
+    void setAiTrackMatchSource(AiTrackMatchSource source) {
+        aiTrackMatchSource_ = std::move(source);
+    }
     TrackChange updateTrack(const SmtcSnapshot& snap);
     bool matchesCurrentTrack(const SmtcSnapshot& snap) const;
     void closeSession();
@@ -90,27 +204,89 @@ public:
     void cancelLyricDebounce();
     void onLyricDebounce();
     void onLyricReady(std::unique_ptr<LyricPayload> payload);
+    // 当前歌曲已判定无歌词且本代次未识别过时，可补做 AI 识别（用于开启设置后立即生效）。
+    bool canStartAiTrackMatch() const;
+    bool startAiTrackMatch();
+    void onAiTrackMatchReady(std::unique_ptr<AiTrackMatchPayload> payload);
+    // 作废在途识别：前置识别改按原始元数据请求歌词，失败后识别按无歌词结束本次请求。
+    void discardAiTrackMatch();
     void onQqCoverInfoReady(std::unique_ptr<QqCoverInfoPayload> payload);
     void onCoverReady(std::unique_ptr<CoverPayload> payload);
     void reloadCurrentLyrics(bool forceOnline = false, bool forceLocal = false,
                              bool persistOrder = false);
+    const AiSecondaryTaskState& aiSecondaryTask(AiSecondaryKind kind) const;
+    const SecondaryVersion& shownSecondary(AiSecondaryKind kind) const;
+    const std::optional<SecondaryVersion>& secondaryChoice(AiSecondaryKind kind) const;
+    void setSecondaryChoice(AiSecondaryKind kind, std::optional<SecondaryVersion> version);
+    // 歌词已加载且正文以外文为主（罗马音为日语或韩语）时，可为该类辅助歌词请求 AI 结果。
+    bool aiSecondaryApplicable(AiSecondaryKind kind) const;
+    // 请求 version 的 AI 结果（读缓存或联网），替换在途的其他版本请求；结果整首覆盖接口内容。
+    // 已显示该版本、该版本正在请求或已失败（retryFailed 为 false）时不发起。返回是否已发起请求。
+    bool requestAiSecondary(AiSecondaryKind kind, const AiServiceConfig& service,
+                            const SecondaryVersion& version, const std::wstring& cacheDir,
+                            bool retryFailed);
+    void onAiSecondaryReady(std::unique_ptr<AiSecondaryPayload> payload);
+    // 改为显示接口内容并作废在途请求；返回显示内容是否变化。
+    bool showSourceSecondary(AiSecondaryKind kind);
+    // 作废在途请求，保留当前显示内容。
+    void cancelAiSecondary(AiSecondaryKind kind);
+    // 当前歌词已加载且本份歌词未请求过 AI 音节估算。
+    bool aiSyllablesRequestable() const;
+    // 为未带逐字时间轴且含外文的行请求音节估算；没有需要估算的行时不发起。返回是否已发起请求。
+    bool requestAiSyllables(const AiServiceConfig& service, const std::wstring& cacheDir);
+    void onAiSyllablesReady(std::unique_ptr<AiSyllablePayload> payload);
+    // 作废在途请求并撤下已应用的音节估算，之后可重新请求。
+    void clearAiSyllables();
+    // 当前歌词已加载且本份歌词未请求过 AI 歌词彩蛋判定。
+    bool aiEasterEggsRequestable() const;
+    // 以整首歌词请求彩蛋判定；没有可发送的歌词行时不发起。返回是否已发起请求。
+    bool requestAiEasterEggs(const AiServiceConfig& service, const std::wstring& cacheDir);
+    void onAiEasterEggsReady(std::unique_ptr<AiEasterEggPayload> payload);
+    // 作废在途请求并撤下已应用的彩蛋判定，之后可重新请求。
+    void clearAiEasterEggs();
+    // 清除 AI 翻译/罗马音/音节/彩蛋磁盘缓存前调用：取消在途请求防回写并重置尝试标记，
+    // 保留当前正在显示的歌词内容不受影响。
+    void invalidateAiSecondaryCacheState();
+    // 清除 AI 歌曲识别磁盘缓存前调用：作废在途识别并重置当前代次的尝试标记。
+    void invalidateAiTrackMatchCacheState();
 
 private:
+    LyricProvider::ReadyCallback lyricResultPoster() const;
+    void dispatchLyricRequest(const SmtcSnapshot& snap, bool forceOnline, bool forceLocal,
+                              bool persistOrder, const LyricQueryHint& hint);
+    bool aiTrackMatchAllowed(const SmtcSnapshot& snap) const;
+    bool requestAiTrackMatch(const AiTrackMatchOptions& options, const SmtcSnapshot& snap);
+    void finishAiTrackMatchMiss();
     CoverProvider::ReadyCallback coverReadyCallback(CoverSource source, bool reportFailure = false);
     void requestQqCoverFallback(const std::wstring& albummid, SmtcPlayerType player);
     void requestQqCoverInfoFallback(const SmtcSnapshot& snap);
     void requestNeteaseCoverFallback(const std::wstring& songId);
     void requestMusicBrainzCover(const SmtcSnapshot& snap);
+    AiSecondaryTaskState& aiSecondaryTaskMutable(AiSecondaryKind kind);
+    void resetAiSecondary();
+    // 新歌词内容生效时记录接口辅助歌词，并清空上一份歌词的 AI 状态与选择。
+    void beginSecondaryForNewLyrics();
+    // 用 AI 结果整首覆盖该类辅助歌词；texts 按行对应，空字符串表示该行无内容。
+    void overlayAiSecondary(AiSecondaryKind kind, std::vector<std::wstring>& texts);
 
     PlaybackState state_;
     std::wstring currentSourceAppId_;
     uint64_t currentSessionGeneration_ = 0;
-    DWORD mainThread_ = GetCurrentThreadId();
+    HWND messageWindow_ = nullptr;
     HWND timerWindow_ = nullptr;
     std::function<SmtcSnapshot()> snapshot_;
     std::function<void(const SmtcSnapshot&, PresentationUpdate)> publish_;
     std::function<void(const SmtcSnapshot&)> logState_;
     std::function<void()> coverChanged_;
+    AiTrackMatchSource aiTrackMatchSource_;
     LyricProvider provider;
     CoverProvider coverProvider;
+    AiSecondaryLyricProvider aiProvider_;
+    AiTrackMatchProvider aiTrackMatchProvider_;
+    AiSyllableTimingProvider aiSyllableProvider_;
+    AiEasterEggProvider aiEasterEggProvider_;
+    uint64_t activeAiSecondaryToken_[2]{};
+    uint64_t activeAiTrackMatchToken_ = 0;
+    uint64_t activeAiSyllablesToken_ = 0;
+    uint64_t activeAiEasterEggsToken_ = 0;
 };

@@ -45,6 +45,7 @@ constexpr auto kCleanupInterval = std::chrono::hours(1);
 constexpr uint64_t kResourceMemoryDeltaBytes = 1024ull * 1024ull;
 
 std::atomic<RuntimeLogger*> g_activeLogger{nullptr};
+std::atomic<ForwardSink> g_forwardSink{nullptr};
 struct FrameSample {
     TaskbarFrameRate rate;
     uint64_t frames = 0;
@@ -734,6 +735,30 @@ void RuntimeLogger::openDirectory() const {
         ShellExecuteW(nullptr, L"open", path.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
 }
 
+std::vector<cache_cleanup::FileRule> RuntimeLogger::historyFileRules() const {
+    std::wstring directoryCopy;
+    std::wstring sessionCopy;
+    if (impl_) {
+        std::lock_guard<std::recursive_mutex> lock(impl_->mutex);
+        directoryCopy = impl_->directory;
+        sessionCopy = impl_->sessionFileName;
+    }
+    std::vector<cache_cleanup::FileRule> rules;
+    if (!directoryCopy.empty())
+        rules.push_back({directoryCopy, kLogPrefix, kLogExtension, sessionCopy});
+    const std::wstring legacy = legacyDefaultDirectory();
+    auto stripTrailingSlash = [](std::wstring path) {
+        while (path.size() > 3 && (path.back() == L'\\' || path.back() == L'/'))
+            path.pop_back();
+        return path;
+    };
+    if (!legacy.empty() &&
+        _wcsicmp(stripTrailingSlash(legacy).c_str(),
+                 stripTrailingSlash(directoryCopy).c_str()) != 0)
+        rules.push_back({legacy, kLogPrefix, kLogExtension, sessionCopy});
+    return rules;
+}
+
 void RuntimeLogger::setPlayback(const std::wstring& title, const std::wstring& artist,
                                 int64_t durationMs, bool active) {
     if (!impl_)
@@ -868,6 +893,8 @@ void writef(const wchar_t* format, ...) {
         va_end(args);
         if (RuntimeLogger* logger = g_activeLogger.load(std::memory_order_acquire)) {
             logger->write(message);
+        } else if (ForwardSink sink = g_forwardSink.load(std::memory_order_acquire)) {
+            sink(message);
         } else {
             OutputDebugStringW(message.c_str());
             OutputDebugStringW(L"\n");
@@ -875,6 +902,10 @@ void writef(const wchar_t* format, ...) {
     } catch (...) {
         OutputDebugStringW(L"[logger] format failed\n");
     }
+}
+
+void setForwardSink(ForwardSink sink) {
+    g_forwardSink.store(sink, std::memory_order_release);
 }
 
 } // namespace runtime_log

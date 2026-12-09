@@ -1,6 +1,7 @@
 #pragma once
 
 #include "idle/idle_types.h"
+#include "lyric/ai_secondary_types.h"
 #include "media/generic_smtc_filter.h"
 #include "model/display_types.h"
 #include <nlohmann/json_fwd.hpp>
@@ -16,6 +17,10 @@ struct MonitorTaskbarSettings {
     double taskbarAnchorRatio = 1.0;
     TaskbarAnchorEdge taskbarAnchorEdge = TaskbarAnchorEdge::End;
     AppBarEdge appBarEdge = AppBarEdge::Top;
+    FloatingLayout floating;
+    // 横向与竖向分别保存，任务栏方向变化时互不覆盖。
+    int embeddedWidthPercent = kEmbeddedLengthPercentDefault;
+    int embeddedVerticalLengthPercent = kEmbeddedLengthPercentDefault;
     int immersiveBackgroundBlur = 88;
     int dockBackgroundBlur = 88;
     int immersiveBackgroundAdjustment = 0;
@@ -30,7 +35,6 @@ struct MonitorTaskbarSettings {
     bool dockResourceSmallFont = false;
     bool dockResourceHideLabels = false;
     ResourcePlacement dockResourcePlacement = ResourcePlacement::End;
-    DockResourceOrder dockResourceOrder = defaultDockResourceOrder();
 
     constexpr bool hasAnyResourceMetric() const noexcept {
         return dockResourceCpuUsage || dockResourceMemoryUsage || dockResourceDownload ||
@@ -52,7 +56,6 @@ struct AppSettings {
     std::wstring fontFamily_ = kDefaultUiFontFamily; // 与普通窗口默认字体族一致
     float fontSize_ = 16.0f;
     LyricFontStyle fontStyle_ = LyricFontStyle::Normal;
-    int fontWeight_ = kDefaultFontWeight; // 100-900，仅表达字重；斜体仍由 fontStyle_ 表达
     UiFontSource uiFontSource_ = UiFontSource::Independent;
     std::wstring uiFontFamily_ = kDefaultUiFontFamily;
     LyricFontStyle uiFontStyle_ = LyricFontStyle::Normal;
@@ -93,9 +96,6 @@ struct AppSettings {
     int immersiveBackgroundAdjustment_ = 0;
     int dockBackgroundAdjustment_ = 0;
     bool embeddedResourceMonitor_ = false;
-    // 内嵌模式内容长度：自动取任务栏最大空白区；关闭后使用 embeddedMaxWidth_（DIP）。
-    bool embeddedAutoWidth_ = true;
-    int embeddedMaxWidth_ = kEmbeddedMaxWidthDefault;
     bool dockResourceCpuUsage_ = true;
     bool dockResourceMemoryUsage_ = true;
     bool dockResourceGpuUsage_ = false;
@@ -105,7 +105,6 @@ struct AppSettings {
     bool dockResourceSmallFont_ = false; // 性能监测小字模式
     bool dockResourceHideLabels_ = false; // 性能监测隐藏标签，仅翻页或悬停时短暂提示
     ResourcePlacement dockResourcePlacement_ = ResourcePlacement::End; // 仅内嵌模式生效
-    DockResourceOrder dockResourceOrder_ = defaultDockResourceOrder(); // 指标显示顺序
     bool taskbarContextMenuEnabled_ = true;
     bool hoverPlaybackControls_ = true;
     HoverControlStyle hoverControlStyle_ = HoverControlStyle::Inline;
@@ -136,10 +135,29 @@ struct AppSettings {
     int progressBackgroundOpacity_ = 25;
     int taskbarBackground_ = 0;
     int coverBackgroundOpacity_ = 60;
-    bool autoCheckOnStartup_ = true;
+    bool autoCheckOnStartup_ = true; // 自动检查更新（涵盖启动后与运行期间）
+    bool useGiteeUpdateSource_ = false;
+    bool useSystemUpdateNotification_ = false;
+    int64_t updateLastCheckUnixSec_ = 0;
+    std::string updateGithubEtag_;
+    std::wstring updateGithubEtagVersion_;
+    std::string updateGiteeEtag_;
+    std::wstring updateGiteeEtagVersion_;
+    std::wstring skippedUpdateVersion_;
     bool lyricFollowAlbum_ = false;
     bool secondaryLyricEnabled_ = true;
     bool preferRomanization_ = false;
+    // AI 辅助服务总开关：关闭时停用全部 AI 功能，保留服务配置和各功能开关。
+    bool aiServiceEnabled_ = true;
+    bool aiSecondaryEnabled_ = false;
+    bool aiAlwaysTranslate_ = false; // 自动获取的歌词默认使用 AI 翻译（设置版本）
+    bool aiTrackMatchEnabled_ = false; // 常规匹配失败后由 AI 识别歌名再检索
+    bool aiSyllableTimingEnabled_ = false; // 逐行歌词模拟逐字时由 AI 估算音节数
+    bool aiEasterEggsEnabled_ = false;     // 由 AI 结合歌词语境判定歌词彩蛋
+    std::vector<GenericSmtcAppRule> aiTrackMatchFirstPlayers_; // 每首歌先由 AI 识别歌名的播放器
+    AiTranslationStyle aiTranslationStyle_ = AiTranslationStyle::Standard;
+    std::wstring aiBaseUrl_;
+    std::wstring aiModel_;
     bool doubleLineLyricsEnabled_ = false;
     uint32_t lyricEffects_ = 0;
     bool lyricPlayedGradient_ = false;
@@ -148,11 +166,6 @@ struct AppSettings {
     LyricAlignment idleQuoteAlignment_ = LyricAlignment::Left;
     bool songInfoVisible_ = true;
     bool albumCoverVisible_ = true;
-    // 桌宠：Dock/沉浸任务栏与媒体卡片里的小宠物是否显示，默认关闭。
-    bool dockPetVisible_ = false;
-    // 双击资源监视区域启动指定应用（默认关闭）。
-    bool resourceDoubleClickLaunch_ = false;
-    std::wstring resourceLaunchApp_;
     bool platformIconVisible_ = false;
     AlbumCoverEffect albumCoverEffect_ = AlbumCoverEffect::Default;
     bool qqLocalLyricsEnabled_ = false;

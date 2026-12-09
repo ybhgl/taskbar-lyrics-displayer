@@ -14,4 +14,5 @@ enum class DialogKind : WPARAM {
     FontPicker = 4,
     FontColor = 5,
     RuntimeLog = 6,
+    Onboarding = 7,
 };

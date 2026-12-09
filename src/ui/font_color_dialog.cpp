@@ -4,6 +4,7 @@
 #include "ui/app_icon.h"
 #include "ui/color_picker_dialog.h"
 #include "ui/dialog_notify.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_controls.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_theme.h"
@@ -46,13 +47,13 @@ constexpr float kOptionsHeight =
 constexpr float kMinClientWidthDip =
     fluent::metrics::pagePadding + kOptionsWidth + fluent::metrics::pagePadding;
 constexpr float kMinClientHeightDip =
-    fluent::metrics::pagePadding + 30.0f + 20.0f + fluent::metrics::sectionGap +
+    fluent::metrics::pagePadding +
     fluent::metrics::controlHeight + fluent::metrics::sectionGap + fluent::metrics::controlHeight +
     fluent::metrics::sectionGap + kOptionsHeight + fluent::metrics::sectionGap + kPreviewHeight +
     fluent::metrics::sectionGap + fluent::metrics::controlHeight + fluent::metrics::pagePadding;
-constexpr float kMinClientAspectRatio = kMinClientWidthDip / kMinClientHeightDip;
 constexpr float kAlphaEditorW = 44.0f;
 constexpr UINT_PTR kAlphaEditSubclassId = 1;
+constexpr UINT_PTR kMotionTimer = 0x4C02;
 
 const wchar_t kSampleText[] = L"我是你爸爸，养你这么大";
 
@@ -125,11 +126,11 @@ struct FontColorDialog::Impl {
     State state; // 工作副本：确定前的一切修改只落在这里和预览上
     fluent::FluentDialogSurface surface;
     fluent::FluentEdit alphaValueEdit;
+    fluent::CaptionBar caption;
+    fluent::ControlMotion motion{kMotionTimer};
     bool alphaEditOpen = false;
     bool alphaEditCommitting = false;
 
-    D2D1_RECT_F titleRect{};
-    D2D1_RECT_F subtitleRect{};
     D2D1_RECT_F globalLabelRect{};
     D2D1_RECT_F tabsRect{};
     D2D1_RECT_F optionsRect{};
@@ -174,7 +175,9 @@ struct FontColorDialog::Impl {
         }
         if (enabled && (focusedId == kIdTabDark || focusedId == kIdTabLight))
             focusedId = kIdToggleGlobal;
+        const float from = motion.togglePosition(kIdToggleGlobal, state.global);
         state.global = enabled;
+        motion.beginToggle(kIdToggleGlobal, from);
         runtime_log::writef(L"[action][font-color] global=%s", enabled ? L"on" : L"off");
         layout();
         surface.invalidate();
@@ -243,49 +246,24 @@ struct FontColorDialog::Impl {
         }
     }
 
-    void drawTab(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect,
-                 const wchar_t* text, int id, bool selected) {
-        const auto& p = fluent::palette();
-        const bool hovered = hoverId == id;
-        const bool pressed = pressedId == id;
-        const D2D1_COLOR_F fill = selected ? p.listSelected
-                                           : (pressed   ? p.controlPressed
-                                              : hovered ? p.controlHover
-                                                        : p.controlFill);
-        painter.fillRoundRect(fill, rect, fluent::metrics::controlRadius);
-        painter.strokeRoundRect(selected ? p.accent : p.cardStroke, rect, 1.0f,
-                                fluent::metrics::controlRadius);
-        if (focusedId == id && focusVisible) {
-            painter.strokeRoundRect(p.accent,
-                                    D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f,
-                                                rect.right - 1.5f, rect.bottom - 1.5f),
-                                    1.5f, std::max(1.0f, fluent::metrics::controlRadius - 1.0f));
-        }
-        painter.drawText(text, painter.textFormat(fluent::font_sizes::label, selected ? 600 : 400, true, true), rect,
-                         p.text);
+    // 深色/浅色两个页签合成一个分段选择器，两个选项保留各自的命中 ID。
+    void drawTabs(fluent::FluentDialogSurface::Painter& painter) {
+        const std::wstring options[] = {L"深色模式", L"浅色模式"};
+        fluent::SegmentedState state;
+        state.selected = activeTab;
+        state.position = motion.segmentPosition(kIdTabDark, activeTab);
+        state.pressed = pressedId == kIdTabDark ? 0 : pressedId == kIdTabLight ? 1 : -1;
+        state.focused = focusVisible && (focusedId == kIdTabDark || focusedId == kIdTabLight);
+        fluent::drawSegmented(painter, tabsRect, options, state, [this](int option) {
+            return motion.hover(option == 0 ? kIdTabDark : kIdTabLight);
+        });
     }
 
     void drawButton(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect,
                     const wchar_t* text, bool accent, int id) {
-        const auto& p = fluent::palette();
-        const bool hovered = hoverId == id;
-        const bool pressed = pressedId == id;
-        const D2D1_COLOR_F fill = accent ? (pressed   ? p.accentPressed
-                                            : hovered ? p.accentHover
-                                                      : p.accent)
-                                         : (pressed   ? p.controlPressed
-                                            : hovered ? p.controlHover
-                                                      : p.controlFill);
-        const D2D1_COLOR_F textColor = accent ? p.textOnAccent : p.text;
-        painter.fillRoundRect(fill, rect);
-        if (!accent)
-            painter.strokeRoundRect(p.controlStroke, rect);
-        if (focusedId == id && focusVisible) {
-            painter.strokeRoundRect(accent ? p.textOnAccent : p.accent,
-                                    D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f,
-                                                rect.right - 1.5f, rect.bottom - 1.5f),
-                                    1.5f, fluent::metrics::controlRadius - 1.0f);
-        }
+        const D2D1_COLOR_F textColor =
+            fluent::drawButtonFace(painter, rect, accent, true, motion.hover(id), pressedId == id,
+                                   focusedId == id && focusVisible);
         painter.drawText(text, painter.textFormat(fluent::font_sizes::button, 400, true, true),
                          D2D1::RectF(rect.left + 4.0f, rect.top, rect.right - 4.0f, rect.bottom),
                          textColor);
@@ -294,15 +272,14 @@ struct FontColorDialog::Impl {
     void drawSwatch(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect,
                     COLORREF color, int id) {
         const auto& p = fluent::palette();
-        const bool hovered = hoverId == id;
         const bool pressed = pressedId == id;
+        const float hover = motion.hover(id);
         const D2D1_RECT_F outer =
             D2D1::RectF(rect.left + 0.5f, rect.top + 0.5f, rect.right - 0.5f, rect.bottom - 0.5f);
-        painter.fillRoundRect(pressed   ? p.controlPressed
-                              : hovered ? p.controlHover
-                                        : p.controlFill,
-                              outer);
-        painter.strokeRoundRect(hovered ? p.accent : p.cardStroke, outer);
+        painter.fillRoundRect(
+            pressed ? p.controlPressed : fluent::mixColor(p.controlFill, p.controlHover, hover),
+            outer);
+        painter.strokeRoundRect(fluent::mixColor(p.cardStroke, p.accent, hover), outer);
 
         const D2D1_RECT_F inner = D2D1::RectF(outer.left + 4.0f, outer.top + 4.0f,
                                               outer.right - 4.0f, outer.bottom - 4.0f);
@@ -317,34 +294,15 @@ struct FontColorDialog::Impl {
 
     void drawToggle(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect,
                     bool checked, int id) {
-        const auto& p = fluent::palette();
-        const bool hovered = hoverId == id;
-        const bool focused = focusedId == id && focusVisible;
-        const float trackH = std::min(20.0f, rect.bottom - rect.top);
-        const float centerY = (rect.top + rect.bottom) * 0.5f;
-        const D2D1_RECT_F track = D2D1::RectF(rect.left + 0.5f, centerY - trackH * 0.5f,
-                                              rect.right - 0.5f, centerY + trackH * 0.5f);
-        const float radius = trackH * 0.5f;
-        const float knobR = trackH * 0.5f - 3.5f;
-        const float knobX = checked ? track.right - trackH * 0.5f : track.left + trackH * 0.5f;
-        if (checked) {
-            painter.fillRoundRect(hovered ? p.accentHover : p.accent, track, radius);
-            if (auto* br = painter.brush(p.textOnAccent))
-                painter.target()->FillEllipse(
-                    D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR, knobR), br);
-        } else {
-            painter.fillRoundRect(hovered ? p.controlHover : p.controlFill, track, radius);
-            painter.strokeRoundRect(p.textSecondary, track, 1.0f, radius);
-            if (auto* br = painter.brush(p.textSecondary))
-                painter.target()->FillEllipse(
-                    D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR, knobR), br);
-        }
-        if (focused) {
-            painter.strokeRoundRect(p.accent,
-                                    D2D1::RectF(track.left + 1.5f, track.top + 1.5f,
-                                                track.right - 1.5f, track.bottom - 1.5f),
-                                    1.5f, std::max(1.0f, radius - 1.5f));
-        }
+        fluent::drawToggleSwitch(painter, rect, motion.togglePosition(id, checked), true,
+                                 motion.hover(id), focusedId == id && focusVisible);
+    }
+
+    // 切换开关并让滑块从当前位置滑到新状态。
+    void flipToggle(int id, bool& value) {
+        const float from = motion.togglePosition(id, value);
+        value = !value;
+        motion.beginToggle(id, from);
     }
 
     void drawAlphaSlider(fluent::FluentDialogSurface::Painter& painter) {
@@ -481,16 +439,10 @@ struct FontColorDialog::Impl {
     void paint(fluent::FluentDialogSurface::Painter& painter, float, float) {
         const auto& p = fluent::palette();
         const LyricAppearance& theme = activeThemeState();
-        painter.drawText(L"歌词字体颜色与效果", painter.textFormat(fluent::font_sizes::title, 600), titleRect, p.text);
-        painter.drawText(L"调整歌词颜色、不透明度、光晕和描边", painter.textFormat(fluent::font_sizes::label, 400),
-                         subtitleRect, p.textSecondary);
-
         painter.drawText(L"全局设置", painter.textFormat(fluent::font_sizes::label, 400), globalLabelRect, p.text);
         drawToggle(painter, globalToggleRect, state.global, kIdToggleGlobal);
-        if (!state.global) {
-            drawTab(painter, tabDarkRect, L"深色模式", kIdTabDark, activeTab == 0);
-            drawTab(painter, tabLightRect, L"浅色模式", kIdTabLight, activeTab == 1);
-        }
+        if (!state.global)
+            drawTabs(painter);
 
         painter.fillRoundRect(p.cardFill, optionsRect, fluent::metrics::cardRadius);
         painter.strokeRoundRect(p.cardStroke, optionsRect, 1.0f, fluent::metrics::cardRadius);
@@ -518,6 +470,7 @@ struct FontColorDialog::Impl {
         drawPreview(painter);
         drawButton(painter, okRect, L"确定", true, kIdOk);
         drawButton(painter, cancelRect, L"取消", false, kIdCancel);
+        caption.paint(painter);
     }
 
     int hitTest(float x, float y) const {
@@ -690,6 +643,7 @@ struct FontColorDialog::Impl {
         if (state.global || activeTab == tab)
             return;
         closePicker();
+        motion.beginSegment(kIdTabDark, motion.segmentPosition(kIdTabDark, activeTab), tab);
         activeTab = tab;
         runtime_log::writef(L"[action][font-color] tab=%s", tab == 0 ? L"dark" : L"light");
         draggingSlider = false;
@@ -724,10 +678,10 @@ struct FontColorDialog::Impl {
             openPicker(id);
             break;
         case kIdToggleGlow:
-            activeThemeState().glowOn = !activeThemeState().glowOn;
+            flipToggle(kIdToggleGlow, activeThemeState().glowOn);
             break;
         case kIdToggleOutline:
-            activeThemeState().outlineOn = !activeThemeState().outlineOn;
+            flipToggle(kIdToggleOutline, activeThemeState().outlineOn);
             break;
         case kIdOk:
             applyAndClose();
@@ -743,12 +697,23 @@ struct FontColorDialog::Impl {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (LRESULT result = 0; caption.handle(msg, wp, lp, result))
+            return result;
         switch (msg) {
+        case WM_TIMER:
+            if (motion.onTimer(wp))
+                return 0;
+            break;
         case WM_CREATE:
             backdrop = fluent::styleDialogWindow(hwnd);
             surface.initialize(hwnd, backdrop);
+            motion.attach(hwnd, [this] { surface.invalidate(); });
+            caption.attach(hwnd, surface, kDialogStyle, kDialogExStyle,
+                           [this](float x, float y) { return hitTest(x, y) != 0; });
+            caption.setTitle(settings_icon::Kind::TextColor, L"歌词字体颜色与效果");
             createAlphaEditor();
             layout();
+            caption.update(backdrop);
             return 0;
         case WM_SIZE:
             layout();
@@ -761,7 +726,8 @@ struct FontColorDialog::Impl {
             return 0;
         case WM_SIZING:
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
-                                                    kMinClientAspectRatio);
+                                                    caption.minClientAspectRatio(
+                                                        kMinClientWidthDip, kMinClientHeightDip));
             return TRUE;
         case WM_DPICHANGED: {
             fluent::applyDialogDpiChange(hwnd, wp, reinterpret_cast<RECT*>(lp), kDialogStyle,
@@ -775,6 +741,8 @@ struct FontColorDialog::Impl {
         case WM_THEMECHANGED:
             backdrop = fluent::restyleDialogWindow(hwnd, backdrop);
             surface.setBackdrop(backdrop);
+            caption.update(backdrop);
+            layout();
             alphaValueEdit.refreshTheme();
             surface.invalidate();
             return 0;
@@ -804,6 +772,7 @@ struct FontColorDialog::Impl {
                 TrackMouseEvent(&tme);
             }
             const int id = hitTest(x, y);
+            motion.setHover(id);
             if (id != hoverId) {
                 hoverId = id;
                 surface.invalidate();
@@ -811,6 +780,8 @@ struct FontColorDialog::Impl {
             return 0;
         }
         case WM_MOUSELEAVE:
+            if (!draggingSlider)
+                motion.setHover(0);
             if (!draggingSlider && hoverId != 0) {
                 hoverId = 0;
                 surface.invalidate();
@@ -934,6 +905,7 @@ struct FontColorDialog::Impl {
             destroy();
             return 0;
         case WM_DESTROY:
+            motion.stop();
             closePicker();
             surface.discard();
             hwnd = nullptr;
@@ -955,12 +927,6 @@ struct FontColorDialog::Impl {
         const float h = std::max(0.0f, static_cast<float>(rc.bottom - rc.top) / s);
         const float pad = fluent::metrics::pagePadding;
         const float gap = fluent::metrics::controlGap;
-        const float titleH = fluent::metrics::titleHeight;
-        const float subtitleH = fluent::metrics::subtitleHeight;
-
-        titleRect = D2D1::RectF(pad, pad, std::max(pad, w - pad), pad + titleH);
-        subtitleRect =
-            D2D1::RectF(pad, pad + titleH, std::max(pad, w - pad), pad + titleH + subtitleH);
 
         const float rowH = fluent::metrics::controlHeight;
         const float labelH = 20.0f;
@@ -975,7 +941,7 @@ struct FontColorDialog::Impl {
         const float toggleH = 20.0f;
         const float toggleX = swatchX - 10.0f - toggleW;
 
-        const float globalY = pad + titleH + subtitleH + fluent::metrics::sectionGap;
+        const float globalY = caption.contentTop(pad);
         globalLabelRect = D2D1::RectF(pad, globalY + (rowH - labelH) * 0.5f, pad + labelW,
                                       globalY + (rowH - labelH) * 0.5f + labelH);
         globalToggleRect =
@@ -987,16 +953,9 @@ struct FontColorDialog::Impl {
         tabLightRect = {};
         float optionsY = globalY + rowH + fluent::metrics::sectionGap;
         if (!state.global) {
-            const float tabInset = 2.0f;
-            const float tabGap = fluent::metrics::compactGap;
             tabsRect = D2D1::RectF(pad, optionsY, std::max(pad, w - pad), optionsY + rowH);
-            const float tabW =
-                std::max(0.0f, (tabsRect.right - tabsRect.left - tabInset * 2.0f - tabGap) * 0.5f);
-            tabDarkRect = D2D1::RectF(tabsRect.left + tabInset, tabsRect.top + tabInset,
-                                      tabsRect.left + tabInset + tabW, tabsRect.bottom - tabInset);
-            tabLightRect =
-                D2D1::RectF(tabDarkRect.right + tabGap, tabsRect.top + tabInset,
-                            tabDarkRect.right + tabGap + tabW, tabsRect.bottom - tabInset);
+            tabDarkRect = fluent::segmentedOptionRect(tabsRect, 2, 0);
+            tabLightRect = fluent::segmentedOptionRect(tabsRect, 2, 1);
             optionsY = tabsRect.bottom + fluent::metrics::sectionGap;
         }
 
@@ -1048,7 +1007,7 @@ struct FontColorDialog::Impl {
         const float previewBottom = std::max(previewY, buttonY - fluent::metrics::sectionGap);
         previewRect = D2D1::RectF(pad, previewY, std::max(pad, w - pad), previewBottom);
         fluent::offsetDialogRects(
-            content.offsetX, {&titleRect, &subtitleRect, &globalLabelRect, &tabsRect, &optionsRect,
+            content.offsetX, {&globalLabelRect, &tabsRect, &optionsRect,
                               &previewRect, &alphaSliderRect, &alphaValueRect, &okRect, &cancelRect,
                               &globalToggleRect, &tabDarkRect, &tabLightRect});
         for (auto& rect : labelRects)

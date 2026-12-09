@@ -17,4 +17,10 @@ std::vector<LyricChar> synthesizeSimulatedKaraokeChars(const std::vector<LyricLi
                                                        size_t lineIndex,
                                                        int64_t trackDurationMs);
 
+// 行内含拉丁、希腊或西里尔字母单词，或含日文假名时，本地规则难以估算音节，适合交给 AI。
+bool needsSyllableEstimate(const std::wstring& text);
+
+// 模拟逐字的发音词元（不含空白与标点），顺序与 LyricLine::syllableCounts 对应。
+std::vector<std::wstring> vocalTokens(const std::wstring& text);
+
 } // namespace lyric_timing

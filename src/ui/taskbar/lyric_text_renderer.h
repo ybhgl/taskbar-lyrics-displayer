@@ -3,6 +3,7 @@
 #include "ui/taskbar/lyric_effects_renderer.h"
 #include "ui/taskbar/text_effects_cache.h"
 #include <d2d1_1.h>
+#include <optional>
 #include <wrl/client.h>
 
 struct LyricTextDrawContext {

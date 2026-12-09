@@ -68,4 +68,33 @@ int selectDragAnchorIndex(const std::vector<TaskbarAnchorSlot>& anchors, int eff
                           bool vertical, int currentIndex, int hysteresisPx);
 std::wstring formatTaskbarAnchorLabel(const std::vector<TaskbarAnchorOption>& options,
                                       size_t index);
+
+enum class FloatingDockEdge {
+    None,
+    Top,
+    Bottom,
+    Left,
+    Right,
+};
+
+// 悬浮模式窗口几何：按当前样式保存的中心比例定位并完整落在工作区内；
+// dockEdge 不为 None 时贴住该工作区边缘。尺寸均为物理像素。
+struct FloatingPlacementInput {
+    RECT work{};
+    FloatingLayout layout;
+    int width = 0;
+    int height = 0;
+    FloatingDockEdge dockEdge = FloatingDockEdge::None;
+};
+WindowPlacement floatingPlacement(const FloatingPlacementInput& input);
+// 窗口按保存位置摆放后与工作区边缘的距离不超过 tolerance 时视为贴边；不会移动窗口。
+// 横向只检查顶部和底部，竖向只检查左侧和右侧。
+FloatingDockEdge floatingEdgeContact(const RECT& work, const WindowPlacement& window,
+                                     int tolerance, bool vertical);
+// 拖动松手后按窗口中心推导当前样式的新位置偏好。
+FloatingLayout floatingLayoutAt(const RECT& work, const WindowPlacement& window,
+                                FloatingLayout layout);
+bool sameWindowGeometry(const WindowPlacement& a, const WindowPlacement& b);
+WindowPlacement interpolateWindowPlacement(const WindowPlacement& from,
+                                           const WindowPlacement& to, float t);
 } // namespace taskbar_detail

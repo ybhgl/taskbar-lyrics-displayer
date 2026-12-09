@@ -314,33 +314,45 @@ void SettingsArtwork::drawLyricEffectArtwork(fluent::FluentDialogSurface::Painte
             rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), 12, 12), brush, 1.0f);
         }
     }
-    if (effect == LyricEffect::EasterEggs) {
-        if (auto* brush = painter.brush(tone(D2D1::ColorF(0.78f, 0.87f, 0.98f), 0.85f))) {
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 20, cy - 7), 7, 4), brush);
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 16, cy - 10), 5, 5), brush);
-            rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx - 11, cy - 7), 6, 4), brush);
-        }
-        if (auto* brush = painter.brush(tone(D2D1::ColorF(0.95f, 0.58f, 0.72f), 0.9f))) {
-            for (int i = 0; i < 5; ++i) {
-                const float angle = i * 6.2831853f / 5;
-                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 23 + std::cos(angle) * 3,
-                                                                        cy + std::sin(angle) * 3),
-                                             2.4f, 2.4f), brush);
-            }
+    const auto softAccent =
+        D2D1::ColorF(p.accent.r + (1 - p.accent.r) * 0.6f, p.accent.g + (1 - p.accent.g) * 0.6f,
+                     p.accent.b + (1 - p.accent.b) * 0.6f, p.accent.a);
+    if (effect == LyricEffect::LongNoteGlow) {
+        for (float radius : {11.0f, 8.0f, 5.0f}) {
+            if (auto* brush = painter.brush(tone(softAccent, 0.09f)))
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 21.0f, cy), radius, radius * 0.8f),
+                                brush);
         }
     }
-    if (effect == LyricEffect::WordWave) {
+    if (effect == LyricEffect::Spotlight) {
+        for (float radius : {13.0f, 10.0f, 7.0f, 4.0f}) {
+            if (auto* brush = painter.brush(tone(softAccent, 0.08f)))
+                rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx + 7.0f, cy), radius, radius * 0.7f),
+                                brush);
+        }
+    }
+    if (effect == LyricEffect::WordWave || effect == LyricEffect::PopIn) {
         const wchar_t* letters[] = {L"听", L"见", L"音", L"乐"};
         const float offsets[] = {0.2f, 1.0f, 1.5f, 0.5f};
         for (int i = 0; i < 4; ++i) {
             const float left = cx - 28.0f + i * 14.0f;
+            const float offset = effect == LyricEffect::WordWave ? offsets[i] : 0.0f;
+            const bool popped = effect == LyricEffect::PopIn && i == 2;
+            D2D1_MATRIX_3X2_F previous{};
+            if (popped) {
+                rt->GetTransform(&previous);
+                rt->SetTransform(D2D1::Matrix3x2F::Scale(1.18f, 1.18f,
+                                                         D2D1::Point2F(left + 7.0f, cy)) *
+                                 previous);
+            }
             painter.drawText(letters[i], format,
-                D2D1::RectF(left, textRect.top + offsets[i], left + 14.0f,
-                            textRect.bottom + offsets[i]), tone(p.accent, 0.82f));
+                D2D1::RectF(left, textRect.top + offset, left + 14.0f,
+                            textRect.bottom + offset), tone(p.accent, 0.82f));
+            if (popped)
+                rt->SetTransform(previous);
         }
     } else {
-        painter.drawText(effect == LyricEffect::EasterEggs ? L"歌词彩蛋" : L"听见音乐",
-                         format, textRect, tone(p.accent, 0.82f));
+        painter.drawText(L"听见音乐", format, textRect, tone(p.accent, 0.82f));
     }
     if (effect == LyricEffect::FollowLight) {
         rt->PushAxisAlignedClip(D2D1::RectF(cx - 8, panel.top, cx + 8, panel.bottom),
@@ -469,10 +481,15 @@ void SettingsArtwork::drawSpectrumBackgroundArtwork(fluent::FluentDialogSurface:
 }
 
 void SettingsArtwork::drawCoverEffectArtwork(fluent::FluentDialogSurface::Painter& painter,
-                                             const D2D1_RECT_F& bounds, bool vinyl, bool enabled) {
+                                             const D2D1_RECT_F& bounds, AlbumCoverEffect effect,
+                                             bool enabled) {
     const auto tone = [enabled](D2D1_COLOR_F color) {
         if (!enabled)
             color.a *= 0.42f;
+        return color;
+    };
+    const auto withOpacity = [](D2D1_COLOR_F color, float opacity) {
+        color.a *= opacity;
         return color;
     };
     const auto fillEllipse = [&](D2D1_COLOR_F color, D2D1_POINT_2F center, float radius) {
@@ -499,11 +516,11 @@ void SettingsArtwork::drawCoverEffectArtwork(fluent::FluentDialogSurface::Painte
     const D2D1_COLOR_F ink = D2D1::ColorF(0.13f, 0.14f, 0.16f);
     const D2D1_COLOR_F vinylEdge = D2D1::ColorF(0.25f, 0.26f, 0.28f);
 
-    if (!vinyl) {
-        // 默认模式：歌曲封面会占满这块圆角方形，不再画成“封面套封面”。
-        const D2D1_RECT_F cover = D2D1::RectF(left + 2.0f, top + 2.0f, right - 2.0f, bottom - 2.0f);
+    // 普通封面示意：外框与内页之间留 3 DIP，线条按内页位置排布。
+    const auto drawPlainCover = [&](const D2D1_RECT_F& cover) {
         const D2D1_RECT_F artwork =
-            D2D1::RectF(left + 5.0f, top + 5.0f, right - 5.0f, bottom - 5.0f);
+            D2D1::RectF(cover.left + 3.0f, cover.top + 3.0f, cover.right - 3.0f,
+                        cover.bottom - 3.0f);
         painter.fillRoundRect(tone(clay), cover, 6.0f);
         painter.fillRoundRect(tone(paper), artwork, 4.0f);
         drawLine(ink, D2D1::Point2F(artwork.left + 3.0f, artwork.top + 8.0f),
@@ -512,6 +529,44 @@ void SettingsArtwork::drawCoverEffectArtwork(fluent::FluentDialogSurface::Painte
                  D2D1::Point2F(artwork.left + 14.0f, artwork.top + 12.0f), 1.5f);
         drawLine(clay, D2D1::Point2F(artwork.left + 4.0f, artwork.bottom - 6.0f),
                  D2D1::Point2F(artwork.right - 4.0f, artwork.top + 16.0f), 1.8f);
+    };
+
+    if (effect == AlbumCoverEffect::Default) {
+        // 默认模式：歌曲封面会占满这块圆角方形，不再画成“封面套封面”。
+        drawPlainCover(D2D1::RectF(left + 2.0f, top + 2.0f, right - 2.0f, bottom - 2.0f));
+        return;
+    }
+
+    if (effect == AlbumCoverEffect::Glow) {
+        // 呼吸光晕：封面略收，四周用由内向外变淡的主色光晕包住。
+        const D2D1_RECT_F cover = D2D1::RectF(left + 6.0f, top + 6.0f, right - 6.0f, bottom - 6.0f);
+        for (int i = 3; i >= 1; --i) {
+            const float inflate = 1.6f * static_cast<float>(i);
+            painter.fillRoundRect(tone(withOpacity(clay, 0.20f)),
+                                  D2D1::RectF(cover.left - inflate, cover.top - inflate,
+                                              cover.right + inflate, cover.bottom + inflate),
+                                  6.0f + inflate);
+        }
+        drawPlainCover(cover);
+        return;
+    }
+
+    if (effect == AlbumCoverEffect::Stack) {
+        // 叠放卡片：前卡在左下，两张主色卡片依次向右上错开。
+        const float slot = std::max(0.0f, std::min(right - left, bottom - top) - 4.0f);
+        const float slotLeft = (left + right - slot) * 0.5f;
+        const float slotTop = (top + bottom - slot) * 0.5f;
+        const float size = slot * 0.82f;
+        const float step = (slot - size) * 0.5f;
+        const auto card = [&](float index) {
+            return D2D1::RectF(slotLeft + step * index, slotTop + step * (2.0f - index),
+                               slotLeft + step * index + size,
+                               slotTop + step * (2.0f - index) + size);
+        };
+        painter.fillRoundRect(tone(withOpacity(clay, 0.34f)), card(2.0f), 6.0f);
+        painter.fillRoundRect(tone(withOpacity(clay, 0.62f)), card(1.0f), 6.0f);
+        painter.strokeRoundRect(tone(withOpacity(paper, 0.55f)), card(1.0f), 0.8f, 6.0f);
+        drawPlainCover(card(0.0f));
         return;
     }
 
@@ -771,7 +826,8 @@ void SettingsArtwork::drawHoverControlStyleArtwork(fluent::FluentDialogSurface::
                                   brush, 3);
 
     // 封面与歌曲信息：封面比例保持 80x80，右侧用不同长度的线表现标题/歌手。
-    drawCoverEffectArtwork(painter, popupRect(16.0f, 44.0f, 96.0f, 124.0f), false, enabled);
+    drawCoverEffectArtwork(painter, popupRect(16.0f, 44.0f, 96.0f, 124.0f),
+                           AlbumCoverEffect::Default, enabled);
     drawLine(primary, popupPoint(112.0f, 57.0f), popupPoint(286.0f, 57.0f), 2.0f);
     drawLine(secondary, popupPoint(112.0f, 86.0f), popupPoint(236.0f, 86.0f), 1.6f);
     drawLine(secondary, popupPoint(112.0f, 97.0f), popupPoint(198.0f, 97.0f), 1.2f);

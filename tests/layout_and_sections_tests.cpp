@@ -1,6 +1,7 @@
 #include "test_support.h"
 
 #include "ui/media_popup/page_layout.h"
+#include "ui/lyric_effects.h"
 #include "ui/settings/search_model.h"
 #include "ui/settings/sections.h"
 #include "ui/taskbar/layout.h"
@@ -115,6 +116,19 @@ TEST_CASE("taskbar_layout.horizontal_vertical_and_dynamic_background_merging") {
     EXPECT_TRUE(tallVertical.showControls);
     const auto crampedVertical = verticalLayout(48.0f, 90.0f, DisplayScene::Lyrics, true, true);
     EXPECT_FALSE(crampedVertical.showControls);
+
+    // 竖向基准长度缩放后，超出基准的部分仍优先留给歌曲信息，歌词区跟随基准长度伸缩
+    const auto defaultInfo = verticalLayout(48.0f, 400.0f, DisplayScene::Lyrics, true, false);
+    const auto shortBase = verticalLayout(48.0f, 400.0f, DisplayScene::Lyrics, true, false, false,
+                                          0.0f, true, ResourcePlacement::End, false, false,
+                                          240.0f);
+    EXPECT_TRUE(shortBase.songInfo.bottom - shortBase.songInfo.top >
+                defaultInfo.songInfo.bottom - defaultInfo.songInfo.top);
+    const auto exactBase = verticalLayout(48.0f, 240.0f, DisplayScene::Lyrics, true, false, false,
+                                          0.0f, true, ResourcePlacement::End, false, false,
+                                          240.0f);
+    EXPECT_TRUE(exactBase.songInfo.bottom <= exactBase.songInfo.top);
+    EXPECT_NEAR(exactBase.lyricBottom, 240.0f - taskbar_detail::kTextPadding, 1e-4);
 
     const auto sideDock = expandedSideLayout(1920.0f, true, 160.0f);
     EXPECT_NEAR(sideDock.clockWidth, 0.0, 1e-4);
@@ -277,6 +291,102 @@ TEST_CASE("settings_sections.search_and_interdependent_row_states") {
     EXPECT_TRUE(fsMonitor->enabled);
     EXPECT_TRUE(fsTarget->enabled);
     EXPECT_EQ(fsTarget->selected, 2);
+}
+
+TEST_CASE("settings_sections.toggle_notice_linked_changes_and_requirement") {
+    SettingsSections sections;
+    sections.state.lyricEffects = lyricEffectBit(LyricEffect::WordWave);
+    sections.state.secondaryEnabled = true;
+    sections.create();
+    // 模拟应用层：开启星尘跟唱后关闭辅助歌词并同步回设置页。
+    sections.actions.onLyricEffect = [&](int, bool) {
+        auto synced = sections.state;
+        synced.secondaryEnabled = false;
+        sections.update(synced);
+    };
+    sections.onCommand(settings_ui::kIdLyricEffectFirst);
+    const auto linked = sections.takeNotice();
+    EXPECT_EQ(linked.sourceId, settings_ui::kIdLyricEffectFirst);
+    EXPECT_TRUE(linked.sourceChecked);
+    EXPECT_EQ(linked.linked.size(), 2u);
+    EXPECT_EQ(linked.requiredId, 0);
+    for (const auto& [id, checked] : linked.linked) {
+        EXPECT_TRUE(id == settings_ui::kIdSecondaryOn ||
+                    id == settings_ui::kIdLyricEffectFirst + static_cast<int>(LyricEffect::WordWave));
+        EXPECT_FALSE(checked);
+    }
+    EXPECT_TRUE(sections.takeNotice().empty());
+
+    sections.onCommand(settings_ui::kIdLyricEffectFirst + 1);
+    EXPECT_TRUE(sections.takeNotice().empty());
+
+    sections.state.aiBaseUrl = L"https://example.com/v1";
+    sections.state.aiModel = L"model";
+    sections.state.aiApiKeyConfigured = true;
+    sections.state.simulateWordByWordLyrics = false;
+    sections.create();
+    sections.onCommand(settings_ui::kIdAiSyllableTimingEnabled);
+    const auto required = sections.takeNotice();
+    EXPECT_EQ(required.requiredId, settings_ui::kIdSimulateWordByWord);
+    EXPECT_TRUE(required.linked.empty());
+    sections.onCommand(settings_ui::kIdAiSyllableTimingEnabled);
+    EXPECT_TRUE(sections.takeNotice().empty());
+}
+
+TEST_CASE("settings_sections.disabled_row_reasons") {
+    SettingsSections lengthRows;
+    lengthRows.state.taskbarViewMode = 0;
+    lengthRows.state.embeddedWidthPercent = 150;
+    lengthRows.state.embeddedVerticalLengthPercent = 80;
+    lengthRows.create();
+    const auto* length = lengthRows.findRow(settings_ui::kIdEmbeddedLength);
+    EXPECT_TRUE(length != nullptr);
+    EXPECT_TRUE(length->enabled);
+    EXPECT_EQ(length->value, 150);
+    EXPECT_EQ(length->maxValue, kEmbeddedWidthPercentMax);
+    auto verticalState = lengthRows.state;
+    verticalState.editingMonitorVertical = true;
+    lengthRows.update(verticalState);
+    EXPECT_EQ(length->value, 80);
+    EXPECT_EQ(length->maxValue, kEmbeddedVerticalLengthPercentMax);
+    // 拖动竖向滑块只写入竖向高度，横向宽度保留
+    bool lengthReported = false;
+    lengthRows.actions.onEmbeddedLength = [&](int) { lengthReported = true; };
+    lengthRows.findRow(settings_ui::kIdEmbeddedLength)->value = 120;
+    lengthRows.onCommand(settings_ui::kIdEmbeddedLength);
+    EXPECT_TRUE(lengthReported);
+    EXPECT_EQ(lengthRows.state.embeddedVerticalLengthPercent, 120);
+    EXPECT_EQ(lengthRows.state.embeddedWidthPercent, 150);
+    auto dockState = lengthRows.state;
+    dockState.taskbarViewMode = 2;
+    lengthRows.update(dockState);
+    EXPECT_FALSE(length->enabled);
+    EXPECT_EQ(lengthRows.disabledReason(settings_ui::kIdEmbeddedLength)[1].rowId,
+              settings_ui::kIdTaskbarViewMode);
+
+    SettingsSections reasons;
+    reasons.state.spectrumOn = false;
+    reasons.state.idleTextEnabled = false;
+    reasons.state.quickStartEnabled = false;
+    reasons.state.tickTickEnabled = false;
+    reasons.state.hoverControls = false;
+    reasons.create();
+    const auto spectrumStyle = reasons.disabledReason(settings_ui::kIdSpectrumStyle);
+    EXPECT_EQ(spectrumStyle.size(), 2u);
+    EXPECT_EQ(spectrumStyle[1].rowId, settings_ui::kIdSpectrum);
+    const auto cardTrigger = reasons.disabledReason(settings_ui::kIdFloatingCardTrigger);
+    EXPECT_TRUE(cardTrigger.size() > 2u);
+    EXPECT_EQ(cardTrigger[1].rowId, settings_ui::kIdHoverControlStyle);
+    EXPECT_TRUE(reasons.disabledReason(settings_ui::kIdSongInfo).empty());
+
+    auto minimalState = reasons.state;
+    minimalState.renderMode = settings_ui::kRenderModeMinimal;
+    reasons.update(minimalState);
+    const auto simulate = reasons.disabledReason(settings_ui::kIdSimulateWordByWord);
+    EXPECT_EQ(simulate.size(), 3u);
+    EXPECT_EQ(simulate[1].rowId, settings_ui::kIdRenderMode);
+    EXPECT_EQ(reasons.disabledReason(settings_ui::kIdFloatingCardTrigger)[1].rowId,
+              settings_ui::kIdRenderMode);
 }
 
 TEST_CASE("settings_sections.per_monitor_mode_constraints_and_single_display_guard") {
@@ -448,4 +558,83 @@ TEST_CASE("lyric_section.dynamic_source_order_preview") {
     EXPECT_EQ(preview->infoLines[4].steps[1].text, L"自定义本地");
     EXPECT_EQ(preview->infoLines[5].steps.size(), 3u); // 通用：手动 -> 自定义本地（已指定） -> 在线
     EXPECT_EQ(preview->infoLines[5].steps[1].text, L"自定义本地（已指定）");
+}
+
+TEST_CASE("settings_sections.monitor_scope_and_ai_easter_eggs_sync") {
+    SettingsSections sections;
+    sections.state.multiMonitorConnected = false;
+    sections.state.taskbarMonitorLabel = L"显示器 1";
+    sections.state.taskbarViewMode = 0;
+    sections.state.floatingStyle = 0;
+    sections.state.aiServiceEnabled = true;
+    sections.state.aiBaseUrl = L"https://api.example.com/v1";
+    sections.state.aiModel = L"gpt-4o-mini";
+    sections.state.aiApiKeyConfigured = true;
+    sections.state.aiEasterEggsEnabled = true;
+    sections.state.lyricEffects = lyricEffectBit(LyricEffect::Stardust);
+    sections.create();
+
+    // 单显示器下作用域栏在所有页面均隐藏
+    for (int page = 0; page < settings_ui::kSettingsPageCount; ++page) {
+        EXPECT_FALSE(sections.monitorScopeVisible(page));
+        EXPECT_FALSE(sections.scopeRowOnPage(page, settings_ui::kIdTaskbarMonitor));
+    }
+
+    // 多显示器下在展示模式、频谱、歌词与 AI 页可见，且仅展示模式页显示开关与同步按钮
+    auto multi = sections.state;
+    multi.multiMonitorConnected = true;
+    multi.monitorEnabled = true;
+    sections.update(multi);
+    EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kTaskbarModePage));
+    EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kSpectrumPage));
+    EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kLyricsPage));
+    EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kAiPage));
+    EXPECT_FALSE(sections.monitorScopeVisible(settings_ui::kPerformancePage));
+    EXPECT_TRUE(sections.scopeRowOnPage(settings_ui::kTaskbarModePage, settings_ui::kIdMonitorEnabled));
+    EXPECT_TRUE(
+        sections.scopeRowOnPage(settings_ui::kTaskbarModePage, settings_ui::kIdApplyMonitorToAll));
+    EXPECT_TRUE(sections.scopeRowOnPage(settings_ui::kAiPage, settings_ui::kIdTaskbarMonitor));
+    EXPECT_FALSE(sections.scopeRowOnPage(settings_ui::kAiPage, settings_ui::kIdMonitorEnabled));
+
+    // 通过命令直接切到悬浮胶囊：AI 歌词彩蛋与星尘跟唱应立即置灰并保留勾选偏好
+    const auto* easterEggs = sections.findRow(settings_ui::kIdAiEasterEggsEnabled);
+    const auto* stardust = sections.findRow(settings_ui::kIdLyricEffectFirst);
+    auto* viewMode = sections.findRow(settings_ui::kIdTaskbarViewMode);
+    auto* floatingStyle = sections.findRow(settings_ui::kIdFloatingStyle);
+    EXPECT_TRUE(easterEggs != nullptr && stardust != nullptr && viewMode != nullptr &&
+                floatingStyle != nullptr);
+    EXPECT_TRUE(easterEggs->enabled);
+    EXPECT_TRUE(easterEggs->checked);
+    viewMode->selected = 3;
+    sections.onCommand(settings_ui::kIdTaskbarViewMode);
+    EXPECT_TRUE(easterEggs->enabled);
+    floatingStyle->selected = 1;
+    sections.onCommand(settings_ui::kIdFloatingStyle);
+    EXPECT_FALSE(easterEggs->enabled);
+    EXPECT_TRUE(easterEggs->checked);
+    EXPECT_FALSE(stardust->enabled);
+    const auto multiReason = sections.disabledReason(settings_ui::kIdAiEasterEggsEnabled);
+    EXPECT_EQ(multiReason.size(), 1u);
+    EXPECT_TRUE(multiReason[0].text.find(L"页面标题右侧") != std::wstring::npos);
+
+    // 单显示器胶囊下禁用提示不包含切换显示器引导；切回透明条后恢复可用
+    auto singleCapsule = sections.state;
+    singleCapsule.multiMonitorConnected = false;
+    sections.update(singleCapsule);
+    const auto singleReason = sections.disabledReason(settings_ui::kIdAiEasterEggsEnabled);
+    EXPECT_EQ(singleReason.size(), 1u);
+    EXPECT_TRUE(singleReason[0].text.find(L"页面标题右侧") == std::wstring::npos);
+
+    floatingStyle->selected = 0;
+    sections.onCommand(settings_ui::kIdFloatingStyle);
+    EXPECT_TRUE(easterEggs->enabled);
+
+    // 关闭 AI 总开关时禁用原因指向总开关行
+    auto aiOff = sections.state;
+    aiOff.aiServiceEnabled = false;
+    sections.update(aiOff);
+    EXPECT_FALSE(easterEggs->enabled);
+    const auto offReason = sections.disabledReason(settings_ui::kIdAiEasterEggsEnabled);
+    EXPECT_EQ(offReason.size(), 2u);
+    EXPECT_EQ(offReason[1].rowId, settings_ui::kIdAiServiceEnabled);
 }

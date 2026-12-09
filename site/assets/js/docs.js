@@ -121,3 +121,21 @@ for (const link of docTocLinks) {
 }
 
 updateActiveDocSection();
+
+const docImageDialog = document.getElementById('docImageDialog');
+const docImageDialogImg = document.getElementById('docImageDialogImg');
+
+if (docImageDialog && docImageDialogImg) {
+  for (const zoom of document.querySelectorAll('.doc-figure-zoom')) {
+    zoom.addEventListener('click', () => {
+      const image = zoom.querySelector('img');
+      if (!image) return;
+      docImageDialogImg.src = image.currentSrc || image.src;
+      docImageDialogImg.alt = image.alt;
+      docImageDialog.showModal();
+    });
+  }
+  docImageDialog.addEventListener('click', event => {
+    if (event.target === docImageDialog || event.target === docImageDialogImg) docImageDialog.close();
+  });
+}

@@ -56,6 +56,7 @@ private:
     struct DockResourceCell {
         std::wstring value;
         std::wstring label;
+        std::wstring prefix;
     };
     struct DockResourceRow {
         DockResourceCell left, right;
@@ -67,6 +68,7 @@ private:
         float verticalStackedWidth = 0.0f;
         float verticalMinWidth = 0.0f;
         float verticalLineHeight = 0.0f;
+        float trailingInkOverhang = 0.0f;
     };
     std::vector<Reading> readings() const;
     std::vector<DockResourceRow> rows() const;
@@ -77,7 +79,8 @@ private:
     static std::wstring formatNetworkRate(uint64_t bytesPerSecond);
     static std::wstring formatFrequency(bool available, double gigahertz);
     static float measureResourceTextWidth(IDWriteFactory* dwrite, IDWriteTextFormat* format,
-                                          const std::wstring& text, float* lineHeight = nullptr);
+                                          const std::wstring& text, float* lineHeight = nullptr,
+                                          float* trailingOverhang = nullptr);
     system_monitor::ResourceMonitor resourceMonitor_;
     uint64_t resourceSnapshotRevision_ = 0;
     ULONGLONG nextResourceSnapshotPollMs_ = 0;
@@ -95,6 +98,7 @@ private:
     float verticalStackedWidth_ = 0.0f;
     float verticalMinWidth_ = 0.0f;
     float verticalLineHeight_ = 0.0f;
+    float trailingInkOverhang_ = 0.0f;
     bool compact_ = false;
     bool vertical_ = false;
     bool transientLabelActive_ = false;

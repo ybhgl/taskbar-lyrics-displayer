@@ -3,6 +3,7 @@
 
 #include "ui/app_icon.h"
 #include "ui/dialog_notify.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_theme.h"
 #include "ui/text_edit_buffer.h"
@@ -35,7 +36,9 @@ constexpr DWORD kDialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
 constexpr float kMinClientWidthDip = 520.0f;
 constexpr float kMinClientHeightDip = 468.0f;
 // 最小尺寸更宽，比例下限保留原设计比例。
-constexpr float kMinClientAspectRatio = 600.0f / 560.0f;
+constexpr float kAspectWidthDip = 600.0f;
+constexpr float kAspectHeightDip = 560.0f;
+constexpr UINT_PTR kMotionTimer = 0x4C02;
 
 constexpr float kListRowHeight = 32.0f;
 constexpr float kScrollBarWidth = 3.0f;
@@ -154,8 +157,8 @@ struct FontPickerDialog::Impl {
     int styleSelected = 0; // 仅界面字体模式使用
     bool initialRevealPending = false; // 首帧布局完成后需要把当前字体/字号滚动到中部
 
-    D2D1_RECT_F titleRect{};
-    D2D1_RECT_F subtitleRect{};
+    fluent::CaptionBar caption;
+    fluent::ControlMotion motion{kMotionTimer};
     D2D1_RECT_F filterRect{};
     D2D1_RECT_F weightLabelRect{};
     D2D1_RECT_F weightSliderRect{};
@@ -645,57 +648,30 @@ struct FontPickerDialog::Impl {
     }
 
     void drawStyleGroup(fluent::FluentDialogSurface::Painter& painter) {
-        const auto& p = fluent::palette();
-        auto* format = painter.textFormat(fluent::font_sizes::label, 400, false, true);
+        auto* format = painter.textFormat(fluent::font_sizes::label, 600, false, true);
         if (!format)
             return;
-
+        // 样式以分段选择器呈现；各段宽度按最长的样式名统一。
+        const auto& names = styleNames();
+        std::vector<std::wstring> options(names.begin(), names.end());
+        float optionW = 72.0f;
+        for (const auto& option : options)
+            optionW = std::max(optionW, std::ceil(painter.measureTextWidth(option, format)) + 28.0f);
+        const D2D1_RECT_F track = D2D1::RectF(
+            styleRect.left, styleRect.top,
+            std::min(styleRect.right, styleRect.left + optionW * static_cast<float>(options.size())),
+            styleRect.bottom);
         styleOptionRects.clear();
-        constexpr float circleSize = 16.0f;
-        constexpr float textGap = 8.0f;
-        constexpr float optionGap = 20.0f;
-        const float cy = (styleRect.top + styleRect.bottom) * 0.5f;
-        float x = styleRect.left;
-        for (int i = 0; i < static_cast<int>(styleNames().size()); ++i) {
-            const std::wstring text = styleNames()[i];
-            const float textWidth = painter.measureTextWidth(text, format);
-            const D2D1_RECT_F optionRect =
-                D2D1::RectF(x, styleRect.top, x + circleSize + textGap + textWidth,
-                            styleRect.bottom);
-            styleOptionRects.push_back(optionRect);
-            const bool selected = i == styleSelected;
-            const bool hovered = hoverId == kIdStyleGroup && hoverOption == i;
-            const bool pressed = pressedId == kIdStyleGroup && pressedOption == i;
-            D2D1_ELLIPSE circle{D2D1::Point2F(x + circleSize * 0.5f, cy), circleSize * 0.5f,
-                                circleSize * 0.5f};
-            if (selected) {
-                painter.target()->FillEllipse(
-                    circle, painter.brush(hovered || pressed ? p.accentHover : p.accent));
-                painter.target()->FillEllipse(D2D1::Ellipse(circle.point, 4.0f, 4.0f),
-                                              painter.brush(p.textOnAccent));
-            } else {
-                if (hovered)
-                    painter.target()->FillEllipse(circle, painter.brush(p.listHover));
-                painter.target()->DrawEllipse(circle, painter.brush(p.textSecondary),
-                                              pressed ? 1.5f : 1.0f);
-            }
-            painter.drawText(text, format,
-                             D2D1::RectF(x + circleSize + textGap, styleRect.top,
-                                         x + circleSize + textGap + textWidth + 1.0f,
-                                         styleRect.bottom),
-                             p.text);
-            x += circleSize + textGap + textWidth + optionGap;
-        }
-
-        if (focusedId == kIdStyleGroup && focusVisible && styleSelected >= 0 &&
-            styleSelected < static_cast<int>(styleOptionRects.size())) {
-            const auto& rect = styleOptionRects[styleSelected];
-            painter.strokeRoundRect(
-                p.accent,
-                D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f, rect.right - 1.5f,
-                            rect.bottom - 1.5f),
-                1.5f, std::max(1.0f, fluent::metrics::controlRadius - 1.0f));
-        }
+        for (size_t i = 0; i < options.size(); ++i)
+            styleOptionRects.push_back(fluent::segmentedOptionRect(track, options.size(), i));
+        fluent::SegmentedState state;
+        state.selected = styleSelected;
+        state.position = motion.segmentPosition(kIdStyleGroup, styleSelected);
+        state.pressed = pressedId == kIdStyleGroup ? pressedOption : -1;
+        state.focused = focusedId == kIdStyleGroup && focusVisible;
+        fluent::drawSegmented(painter, track, options, state, [this](int option) {
+            return motion.hover(kIdStyleGroup, option);
+        });
     }
 
     void drawWeightRow(fluent::FluentDialogSurface::Painter& painter) {
@@ -967,24 +943,9 @@ struct FontPickerDialog::Impl {
 
     void drawButton(fluent::FluentDialogSurface::Painter& painter,
                     const D2D1_RECT_F& rect, const wchar_t* text, bool accent, int id) {
-        const auto& p = fluent::palette();
-        const bool hovered = hoverId == id;
-        const bool pressed = pressedId == id;
-        const D2D1_COLOR_F fill = accent
-                                      ? (pressed ? p.accentPressed : hovered ? p.accentHover : p.accent)
-                                      : (pressed ? p.controlPressed
-                                                 : hovered ? p.controlHover : p.controlFill);
-        const D2D1_COLOR_F textColor = accent ? p.textOnAccent : p.text;
-        painter.fillRoundRect(fill, rect);
-        if (!accent)
-            painter.strokeRoundRect(p.controlStroke, rect);
-        if (focusedId == id && focusVisible) {
-            painter.strokeRoundRect(
-                accent ? p.textOnAccent : p.accent,
-                D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f, rect.right - 1.5f,
-                            rect.bottom - 1.5f),
-                1.5f, fluent::metrics::controlRadius - 1.0f);
-        }
+        const D2D1_COLOR_F textColor =
+            fluent::drawButtonFace(painter, rect, accent, true, motion.hover(id), pressedId == id,
+                                   focusedId == id && focusVisible);
         painter.drawText(text, painter.textFormat(fluent::font_sizes::button, 400, true, true),
                          D2D1::RectF(rect.left + 4.0f, rect.top, rect.right - 4.0f, rect.bottom),
                          textColor);
@@ -1002,7 +963,8 @@ struct FontPickerDialog::Impl {
         painter.drawText(interfaceFont ? L"界面字体" : L"选择字体",
                          painter.textFormat(fluent::font_sizes::title, 600), titleRect, p.text);
         painter.drawText(interfaceFont ? L"选择字体、粗细和斜体并实时预览"
-                                      : L"搜索字体、字号与字重并实时预览", painter.textFormat(fluent::font_sizes::label, 400),
+                                      : L"搜索字体、字号与字重并实时预览",
+                         painter.textFormat(fluent::font_sizes::label, 400),
                          subtitleRect, p.textSecondary);
         drawTextField(painter, filterRect, filterEdit, kIdFilterEdit);
         if (interfaceFont) {
@@ -1027,6 +989,7 @@ struct FontPickerDialog::Impl {
         }
         drawButton(painter, okRect, L"确定", true, kIdOk);
         drawButton(painter, cancelRect, L"取消", false, kIdCancel);
+        caption.paint(painter);
     }
 
     int hitTest(float x, float y, int* row = nullptr, int* option = nullptr) const {
@@ -1106,6 +1069,9 @@ struct FontPickerDialog::Impl {
     void selectStyle(int option) {
         if (option < 0 || option >= static_cast<int>(styleNames().size()))
             return;
+        if (option != styleSelected)
+            motion.beginSegment(kIdStyleGroup,
+                                motion.segmentPosition(kIdStyleGroup, styleSelected), option);
         styleSelected = option;
         surface.invalidate();
     }
@@ -1157,8 +1123,12 @@ struct FontPickerDialog::Impl {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (LRESULT result = 0; caption.handle(msg, wp, lp, result))
+            return result;
         switch (msg) {
         case WM_TIMER:
+            if (motion.onTimer(wp))
+                return 0;
             if (familyScrollView.tick(wp) || sizeScrollView.tick(wp))
                 return 0;
             break;
@@ -1174,9 +1144,15 @@ struct FontPickerDialog::Impl {
                     invalidateListScroll(false, redraw);
                 })))
                 return -1;
+            motion.attach(hwnd, [this] { surface.invalidate(); });
+            caption.attach(hwnd, surface, kDialogStyle, kDialogExStyle,
+                           [this](float x, float y) { return hitTest(x, y) != 0; });
+            caption.setTitle(interfaceFont ? settings_icon::Kind::UiFont : settings_icon::Kind::Font,
+                             interfaceFont ? L"界面字体" : L"选择字体");
             enumerateFonts();
             createControls();
             layout();
+            caption.update(backdrop);
             return 0;
         case WM_SIZE:
             familyScroll = familyScrollView.offset();
@@ -1201,7 +1177,8 @@ struct FontPickerDialog::Impl {
             return 0;
         case WM_SIZING:
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
-                                                     kMinClientAspectRatio);
+                                                     caption.minClientAspectRatio(
+                                                         kAspectWidthDip, kAspectHeightDip));
             return TRUE;
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
@@ -1211,6 +1188,8 @@ struct FontPickerDialog::Impl {
             sizeScrollView.stop();
             backdrop = fluent::restyleDialogWindow(hwnd, backdrop);
             surface.setBackdrop(backdrop);
+            caption.update(backdrop);
+            layout();
             surface.invalidate();
             return 0;
         case WM_PAINT: {
@@ -1251,6 +1230,11 @@ struct FontPickerDialog::Impl {
             int row = -1;
             int option = -1;
             const int id = hitTest(x, y, &row, &option);
+            // 只有按钮与样式选择使用悬停淡入淡出；字体列表重绘成本高，保持即时悬停。
+            if (id == kIdStyleGroup)
+                motion.setHover(id, option);
+            else
+                motion.setHover(id == kIdOk || id == kIdCancel ? id : 0);
             if (id != hoverId || row != hoverRow || option != hoverOption) {
                 hoverId = id;
                 hoverRow = row;
@@ -1260,6 +1244,7 @@ struct FontPickerDialog::Impl {
             return 0;
         }
         case WM_MOUSELEAVE:
+            motion.setHover(0);
             hoverId = 0;
             hoverRow = -1;
             hoverOption = -1;
@@ -1498,6 +1483,7 @@ struct FontPickerDialog::Impl {
             destroy();
             return 0;
         case WM_DESTROY:
+            motion.stop();
             familyScrollView.reset();
             sizeScrollView.reset();
             surface.discard();
@@ -1521,13 +1507,7 @@ struct FontPickerDialog::Impl {
         const float pad = fluent::metrics::pagePadding;
         const float gap = fluent::metrics::controlGap;
 
-        const float titleH = fluent::metrics::titleHeight;
-        const float subtitleH = fluent::metrics::subtitleHeight;
-        titleRect = D2D1::RectF(pad, pad, std::max(pad, w - pad), pad + titleH);
-        subtitleRect = D2D1::RectF(pad, pad + titleH, std::max(pad, w - pad),
-                                    pad + titleH + subtitleH);
-
-        const float filterY = pad + titleH + subtitleH + fluent::metrics::sectionGap;
+        const float filterY = caption.contentTop(pad);
         filterRect = D2D1::RectF(pad, filterY, std::max(pad, w - pad),
                                  filterY + fluent::metrics::controlHeight);
 

@@ -2,6 +2,7 @@
 #include "ui/font_sizes.h"
 
 #include "ui/app_icon.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_controls.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_theme.h"
@@ -12,7 +13,6 @@
 
 namespace {
 
-constexpr int kIdTitle = 501;
 constexpr int kIdSubtitle = 502;
 constexpr int kIdNameEdit = 503;
 constexpr int kIdOk = 504;
@@ -21,7 +21,8 @@ constexpr int kIdCancel = 505;
 constexpr DWORD kDialogStyle = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME | WS_CLIPCHILDREN;
 constexpr DWORD kDialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
 constexpr float kClientW = 600.0f;
-constexpr float kBaseClientH = 216.0f + fluent::metrics::titleHeight;
+// 窗口名称显示在标题栏，客户区内容从说明文字开始。
+constexpr float kBaseClientH = 216.0f;
 constexpr float kShortEditH = 48.0f;
 constexpr float kLongEditH = 136.0f;
 constexpr float kSubtitleLineHeightDip = fluent::metrics::subtitleHeight;
@@ -67,7 +68,8 @@ struct IdleAppNameDialog::Impl {
     HWND hwnd = nullptr;
     bool backdrop = false;
 
-    fluent::FluentLabel titleLabel;
+    fluent::FluentDialogSurface surface;
+    fluent::CaptionBar caption;
     fluent::FluentLabel subtitleLabel;
     fluent::FluentEdit nameEdit;
     fluent::FluentButton okButton;
@@ -109,7 +111,6 @@ struct IdleAppNameDialog::Impl {
     }
 
     void refreshTheme() {
-        titleLabel.refreshTheme();
         subtitleLabel.refreshTheme();
         nameEdit.refreshTheme();
         okButton.refreshTheme();
@@ -117,7 +118,6 @@ struct IdleAppNameDialog::Impl {
     }
 
     void createControls() {
-        titleLabel.create(hwnd, kIdTitle, title.c_str(), false, fluent::font_sizes::title, 600);
         subtitleLabel.create(hwnd, kIdSubtitle, subtitle.c_str(), true, fluent::font_sizes::label, 400);
         const bool wrapText = editHeightDip() > kShortEditH;
         nameEdit.create(hwnd, kIdNameEdit, placeholder.c_str(), false, fluent::font_sizes::body, wrapText);
@@ -144,14 +144,13 @@ struct IdleAppNameDialog::Impl {
         const int h = rc.bottom - rc.top;
         const int pad = px(fluent::metrics::pagePadding);
         const int gap = px(fluent::metrics::controlGap);
-        const int titleH = px(fluent::metrics::titleHeight);
         const int subtitleH = px(measureSubtitleHeightDip(
             subtitle, static_cast<float>(w - pad * 2) / s));
         const int buttonH = px(fluent::metrics::controlHeight);
 
-        titleLabel.move(originX + pad, pad, w - pad * 2, titleH);
-        subtitleLabel.move(originX + pad, pad + titleH, w - pad * 2, subtitleH);
-        const int editY = pad + titleH + subtitleH + px(fluent::metrics::sectionGap);
+        const int top = px(caption.contentTop(fluent::metrics::pagePadding));
+        subtitleLabel.move(originX + pad, top, w - pad * 2, subtitleH);
+        const int editY = top + subtitleH + px(fluent::metrics::sectionGap);
 
         const int cancelW = px(88.0f);
         const int okW = px(96.0f);
@@ -181,11 +180,17 @@ struct IdleAppNameDialog::Impl {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (LRESULT result = 0; caption.handle(msg, wp, lp, result))
+            return result;
         switch (msg) {
         case WM_CREATE:
             backdrop = fluent::styleDialogWindow(hwnd);
+            surface.initialize(hwnd, backdrop);
+            caption.attach(hwnd, surface, kDialogStyle, kDialogExStyle, {});
+            caption.setTitle(settings_icon::Kind::Pencil, title);
             createControls();
             layout();
+            caption.update(backdrop);
             return 0;
         case WM_SIZE:
             layout();
@@ -205,6 +210,9 @@ struct IdleAppNameDialog::Impl {
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
             backdrop = fluent::restyleDialogWindow(hwnd, backdrop);
+            surface.setBackdrop(backdrop);
+            caption.update(backdrop);
+            layout();
             refreshTheme();
             RedrawWindow(hwnd, nullptr, nullptr,
                          RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -212,12 +220,15 @@ struct IdleAppNameDialog::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            fluent::paintDialogBackground(hwnd, hdc, backdrop);
+            surface.paint(hdc, backdrop,
+                          [this](fluent::FluentDialogSurface::Painter& painter, float, float) {
+                              caption.paint(painter);
+                          });
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_ERASEBKGND:
-            fluent::paintDialogBackground(hwnd, reinterpret_cast<HDC>(wp), backdrop);
+            surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_COMMAND:
             onCommand(LOWORD(wp), HIWORD(wp));
@@ -226,6 +237,7 @@ struct IdleAppNameDialog::Impl {
             destroy();
             return 0;
         case WM_DESTROY:
+            surface.discard();
             hwnd = nullptr;
             return 0;
         }

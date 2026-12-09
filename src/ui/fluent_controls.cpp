@@ -235,7 +235,10 @@ bool FluentButton::create(HWND parent, int id, const wchar_t* text, bool accent)
     text_ = text ? text : L"";
     accent_ = accent;
     clearAlpha_ = 1.0f / 255.0f; // 整个按钮面可点击（防 alpha=0 穿透）
-    return createLayered(parent, L"QQMusicLyricFluentButton", wndProc, id, true, true);
+    if (!createLayered(parent, L"QQMusicLyricFluentButton", wndProc, id, true, true))
+        return false;
+    motion_.attach(hwnd_, [this] { renderNow(); });
+    return true;
 }
 
 void FluentButton::setAccent(bool accent) {
@@ -263,6 +266,10 @@ LRESULT CALLBACK FluentButton::wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 LRESULT FluentButton::handle(UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+    case WM_TIMER:
+        if (motion_.onTimer(wp))
+            return 0;
+        break;
     case WM_NCHITTEST:
         // 分层窗口按像素 alpha 命中测试，透明区域会穿透；按钮整个矩形都要可点
         return HTCLIENT;
@@ -282,12 +289,12 @@ LRESULT FluentButton::handle(UINT msg, WPARAM wp, LPARAM lp) {
             TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd_, 0};
             TrackMouseEvent(&tme);
             hover_ = true;
-            renderNow();
+            motion_.setHover(1);
         }
         return 0;
     case WM_MOUSELEAVE:
         hover_ = false;
-        renderNow();
+        motion_.setHover(0);
         return 0;
     case WM_LBUTTONDOWN:
         if (!IsWindowEnabled(hwnd_))
@@ -329,6 +336,7 @@ LRESULT FluentButton::handle(UINT msg, WPARAM wp, LPARAM lp) {
         renderNow();
         return 0;
     case WM_DESTROY:
+        motion_.stop();
         hwnd_ = nullptr;
         return 0;
     }
@@ -336,36 +344,16 @@ LRESULT FluentButton::handle(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void FluentButton::render(ID2D1DCRenderTarget* rt, float wDip, float hDip) {
-    const Palette& p = palette();
-    bool enabled = IsWindowEnabled(hwnd_) != FALSE;
-    D2D1_RECT_F rect = D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f);
     auto* br = brush(rt);
     if (!br)
         return;
-
-    D2D1_COLOR_F fill;
-    D2D1_COLOR_F textColor;
-    if (!enabled) {
-        fill = p.listHover;
-        textColor = p.disabled;
-    } else if (accent_) {
-        fill = pressed_ ? p.accentPressed : (hover_ ? p.accentHover : p.accent);
-        textColor = p.textOnAccent;
-    } else {
-        fill = pressed_ ? p.controlPressed : (hover_ ? p.controlHover : p.controlFill);
-        textColor = p.text;
+    const bool enabled = IsWindowEnabled(hwnd_) != FALSE;
+    D2D1_COLOR_F textColor{};
+    {
+        FluentDialogSurface::Painter painter(rt, dwrite());
+        textColor = drawButtonFace(painter, D2D1::RectF(0.5f, 0.5f, wDip - 0.5f, hDip - 0.5f),
+                                   accent_, enabled, motion_.hover(1), pressed_, focused_);
     }
-    fillRoundRect(rt, br, fill, rect);
-    if (!accent_ || !enabled)
-        strokeRoundRect(rt, br, p.controlStroke, rect);
-
-    if (focused_ && enabled) {
-        D2D1_COLOR_F focusColor = accent_ ? p.textOnAccent : p.accent;
-        strokeRoundRect(rt, br, focusColor,
-                        D2D1::RectF(1.5f, 1.5f, wDip - 1.5f, hDip - 1.5f), 1.5f,
-                        std::max(1.0f, kCornerRadius - 1.0f));
-    }
-
     if (auto* fmt = textFormat(fluent::font_sizes::body, 400, true)) {
         br->SetColor(textColor);
         rt->DrawTextW(text_.c_str(), static_cast<UINT32>(text_.size()), fmt,
@@ -1436,41 +1424,9 @@ LRESULT FluentToggle::handle(UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 void FluentToggle::render(ID2D1DCRenderTarget* rt, float wDip, float hDip) {
-    const Palette& p = palette();
-    auto* br = brush(rt);
-    if (!br)
-        return;
-    const bool enabled = IsWindowEnabled(hwnd_) != FALSE;
-
-    // 轨道：整个控件区域的内切圆角长条
-    const float trackH = std::min(kHeight, hDip);
-    const float centerY = hDip * 0.5f;
-    D2D1_RECT_F track =
-        D2D1::RectF(0.5f, centerY - trackH * 0.5f, wDip - 0.5f, centerY + trackH * 0.5f);
-    const float radius = trackH * 0.5f;
-    const float knobR = trackH * 0.5f - 3.5f;
-    const float knobX = checked_ ? track.right - trackH * 0.5f : track.left + trackH * 0.5f;
-
-    if (!enabled) {
-        fillRoundRect(rt, br, p.listHover, track, radius);
-        strokeRoundRect(rt, br, p.controlStroke, track, 1.0f, radius);
-        br->SetColor(p.disabled);
-    } else if (checked_) {
-        fillRoundRect(rt, br, hover_ ? p.accentHover : p.accent, track, radius);
-        br->SetColor(p.textOnAccent);
-    } else {
-        fillRoundRect(rt, br, hover_ ? p.controlHover : p.controlFill, track, radius);
-        strokeRoundRect(rt, br, p.textSecondary, track, 1.0f, radius);
-        br->SetColor(p.textSecondary);
-    }
-    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR, knobR), br);
-    if (focusVisible_ && enabled) {
-        br->SetColor(p.accent);
-        D2D1_RECT_F focusRect = D2D1::RectF(
-            track.left + 1.5f, track.top + 1.5f, track.right - 1.5f, track.bottom - 1.5f);
-        strokeRoundRect(rt, br, p.accent, focusRect, 1.5f,
-                        std::max(1.0f, radius - 1.5f));
-    }
+    FluentDialogSurface::Painter painter(rt, dwrite());
+    drawToggleSwitch(painter, D2D1::RectF(0.0f, 0.0f, wDip, hDip), checked_ ? 1.0f : 0.0f,
+                     IsWindowEnabled(hwnd_) != FALSE, hover_ ? 1.0f : 0.0f, focusVisible_);
 }
 
 // ---------------- FluentRadioGroup ----------------

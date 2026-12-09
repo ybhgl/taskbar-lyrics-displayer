@@ -263,7 +263,9 @@ void fillSpeaker(ID2D1RenderTarget* target, const D2D1_POINT_2F& center, float s
     if (!factory)
         return;
     ID2D1PathGeometry* geometry = nullptr;
-    if (FAILED(factory->CreatePathGeometry(&geometry)) || !geometry)
+    const HRESULT created = factory->CreatePathGeometry(&geometry);
+    factory->Release();
+    if (FAILED(created) || !geometry)
         return;
     ID2D1GeometrySink* sink = nullptr;
     if (FAILED(geometry->Open(&sink)) || !sink) {
@@ -306,7 +308,9 @@ void strokeWaveArc(ID2D1RenderTarget* target, const D2D1_POINT_2F& center, float
     if (!factory)
         return;
     ID2D1PathGeometry* geometry = nullptr;
-    if (FAILED(factory->CreatePathGeometry(&geometry)) || !geometry)
+    const HRESULT created = factory->CreatePathGeometry(&geometry);
+    factory->Release();
+    if (FAILED(created) || !geometry)
         return;
     ID2D1GeometrySink* sink = nullptr;
     if (FAILED(geometry->Open(&sink)) || !sink) {
@@ -534,6 +538,7 @@ void drawMusicNote(ID2D1RenderTarget* target, const D2D1_POINT_2F& center, float
             }
             dwrite->Release();
         }
+        factory->Release();
     }
 
     if (glyph) {

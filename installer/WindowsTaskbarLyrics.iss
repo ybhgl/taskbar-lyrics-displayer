@@ -8,7 +8,7 @@
 #endif
 
 #ifndef AppVersion
-#define AppVersion "2.25.1"
+#define AppVersion "3.0.0"
 #endif
 #ifndef AppVersionNumeric
 #define AppVersionNumeric AppVersion + ".0"
@@ -73,7 +73,7 @@ Source: "prereq\vc_redist.x64.exe"; DestDir: "{tmp}"; Flags: deleteafterinstall
 #endif
 
 [Icons]
-Name: "{autoprograms}\Windows 任务栏歌词"; Filename: "{app}\WindowsTaskbarLyrics.exe"; WorkingDir: "{app}"
+Name: "{autoprograms}\Windows 任务栏歌词"; Filename: "{app}\WindowsTaskbarLyrics.exe"; WorkingDir: "{app}"; AppUserModelID: "H0308.WindowsTaskbarLyrics"
 
 [Run]
 #ifexist "prereq\vc_redist.x64.exe"

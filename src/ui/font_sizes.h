@@ -19,6 +19,9 @@ inline constexpr float heading = 19.0f;
 inline constexpr float code = 13.0f;
 
 namespace settings {
+inline constexpr float pageTitle = 28.0f;
+inline constexpr float windowTitle = 14.0f;
+inline constexpr float navigationGroup = 12.0f;
 inline constexpr float shortcut = 11.5f;
 inline constexpr float searchTrigger = 14.5f;
 inline constexpr float navigationFooter = 13.5f;

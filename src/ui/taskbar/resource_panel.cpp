@@ -84,7 +84,7 @@ std::vector<ResourcePanel::DockResourceRow> ResourcePanel::rows() const {
         if (hideLabels)
             cells.push_back({reading.value, reading.label});
         else
-            cells.push_back({std::wstring(reading.label) + L": " + reading.value, {}});
+            cells.push_back({reading.value, {}, std::wstring(reading.label) + L": "});
     }
     std::vector<DockResourceRow> rows;
     if (compact_) {
@@ -328,35 +328,54 @@ void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D
     const size_t page = std::min(dockResourcePage_, pageCount - 1);
     const float gap = columnGap();
     const bool hideLabels = dockResourceVisibility_.hideLabels;
+    const auto previousAlignment = format->GetTextAlignment();
 
     auto drawText = [&](const std::wstring& text, const D2D1_RECT_F& rect,
-                        D2D1_DRAW_TEXT_OPTIONS options, float opacityScale) {
+                        D2D1_DRAW_TEXT_OPTIONS options, float opacityScale,
+                        DWRITE_TEXT_ALIGNMENT alignment) {
         if (text.empty() || opacityScale <= 0.001f)
             return;
         const float previousOpacity = brush->GetOpacity();
         if (opacityScale < 0.999f)
             brush->SetOpacity(previousOpacity * opacityScale);
+        if (alignment != previousAlignment)
+            format->SetTextAlignment(alignment);
         rt->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), format, rect, brush, options,
                       DWRITE_MEASURING_MODE_NATURAL);
+        if (alignment != previousAlignment)
+            format->SetTextAlignment(previousAlignment);
         if (opacityScale < 0.999f)
             brush->SetOpacity(previousOpacity);
     };
+    // 右列标签位置固定、数值贴右边缘，让列宽预留的余量落在列内而不是面板右侧。
     auto drawCell = [&](const DockResourceCell& cell, float left, float rowTop, float cellW,
-                        float cellH, D2D1_DRAW_TEXT_OPTIONS options) {
+                        float cellH, D2D1_DRAW_TEXT_OPTIONS options, bool alignValueEnd) {
         if (cell.value.empty() && cell.label.empty())
             return;
         if (cellW <= 0.0f || cellH <= 0.0f)
             return;
         const D2D1_RECT_F rect = D2D1::RectF(left, rowTop, left + cellW, rowTop + cellH);
+        const D2D1_RECT_F valueRect =
+            alignValueEnd ? D2D1::RectF(rect.left, rect.top, rect.right - trailingInkOverhang_,
+                                        rect.bottom)
+                          : rect;
+        const DWRITE_TEXT_ALIGNMENT valueAlignment =
+            alignValueEnd ? DWRITE_TEXT_ALIGNMENT_TRAILING : DWRITE_TEXT_ALIGNMENT_LEADING;
         if (!hideLabels) {
-            drawText(cell.value, rect, options, 1.0f);
+            if (alignValueEnd) {
+                drawText(cell.prefix, rect, options, 1.0f, DWRITE_TEXT_ALIGNMENT_LEADING);
+                drawText(cell.value, valueRect, options, 1.0f, valueAlignment);
+            } else {
+                drawText(cell.prefix + cell.value, rect, options, 1.0f,
+                         DWRITE_TEXT_ALIGNMENT_LEADING);
+            }
             return;
         }
         const float labelAlpha = transientLabelAlpha_;
         if (labelAlpha < 0.999f)
-            drawText(cell.value, rect, options, 1.0f - labelAlpha);
+            drawText(cell.value, valueRect, options, 1.0f - labelAlpha, valueAlignment);
         if (labelAlpha > 0.001f)
-            drawText(cell.label, rect, options, labelAlpha);
+            drawText(cell.label, valueRect, options, labelAlpha, valueAlignment);
     };
 
     if (compact_) {
@@ -369,7 +388,9 @@ void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D
             const float cellRight = std::min(x + width, cellX + resourceSingleLineWidths_[i]);
             if (cellRight <= cellX)
                 break;
-            drawCell(*cells[i], cellX, 0.0f, cellRight - cellX, h, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            const bool fullCell = cellRight - cellX >= resourceSingleLineWidths_[i];
+            drawCell(*cells[i], cellX, 0.0f, cellRight - cellX, h, D2D1_DRAW_TEXT_OPTIONS_CLIP,
+                     i == 1 && fullCell);
             cellX += resourceSingleLineWidths_[i] + gap;
         }
         rt->PopAxisAlignedClip();
@@ -390,9 +411,9 @@ void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D
     const float leftColumnW = std::min(columnWidths[0], width);
     const float rightColumnX = x + leftColumnW + gap;
     const float rightColumnW = width - leftColumnW - gap;
-    const D2D1_DRAW_TEXT_OPTIONS drawOptions = width >= ResourcePanel::width()
-                                                   ? D2D1_DRAW_TEXT_OPTIONS_NONE
-                                                   : D2D1_DRAW_TEXT_OPTIONS_CLIP;
+    const bool fullWidth = width >= ResourcePanel::width();
+    const D2D1_DRAW_TEXT_OPTIONS drawOptions =
+        fullWidth ? D2D1_DRAW_TEXT_OPTIONS_NONE : D2D1_DRAW_TEXT_OPTIONS_CLIP;
 
     const bool singleRow =
         visibleRows[1].left.value.empty() && visibleRows[1].left.label.empty() &&
@@ -401,16 +422,18 @@ void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D
         const auto& current = visibleRows[row];
         const float rowTop = singleRow ? top + (blockH - rowH) * 0.5f : top + row * rowH;
         if (current.right.value.empty() && current.right.label.empty()) {
-            drawCell(current.left, x, rowTop, width, rowH, drawOptions);
+            drawCell(current.left, x, rowTop, width, rowH, drawOptions, false);
         } else {
-            drawCell(current.left, x, rowTop, leftColumnW, rowH, drawOptions);
-            drawCell(current.right, rightColumnX, rowTop, rightColumnW, rowH, drawOptions);
+            drawCell(current.left, x, rowTop, leftColumnW, rowH, drawOptions, false);
+            drawCell(current.right, rightColumnX, rowTop, rightColumnW, rowH, drawOptions,
+                     fullWidth);
         }
     }
 }
 
 float ResourcePanel::measureResourceTextWidth(IDWriteFactory* dwrite, IDWriteTextFormat* format,
-                                              const std::wstring& text, float* lineHeight) {
+                                              const std::wstring& text, float* lineHeight,
+                                              float* trailingOverhang) {
     if (!dwrite || !format || text.empty())
         return 0.0f;
     IDWriteTextLayout* layout = nullptr;
@@ -421,14 +444,18 @@ float ResourcePanel::measureResourceTextWidth(IDWriteFactory* dwrite, IDWriteTex
     layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     float measuredWidth = 0.0f;
     DWRITE_TEXT_METRICS metrics{};
-    if (SUCCEEDED(layout->GetMetrics(&metrics))) {
+    const bool hasMetrics = SUCCEEDED(layout->GetMetrics(&metrics));
+    if (hasMetrics) {
         measuredWidth = std::max(measuredWidth, metrics.widthIncludingTrailingWhitespace);
         if (lineHeight)
             *lineHeight = std::max(*lineHeight, metrics.height);
     }
     DWRITE_OVERHANG_METRICS overhangs{};
-    if (SUCCEEDED(layout->GetOverhangMetrics(&overhangs)))
+    if (SUCCEEDED(layout->GetOverhangMetrics(&overhangs))) {
         measuredWidth = std::max(measuredWidth, overhangs.right);
+        if (trailingOverhang && hasMetrics)
+            *trailingOverhang = std::max(*trailingOverhang, overhangs.right - metrics.width);
+    }
     layout->Release();
     return measuredWidth;
 }
@@ -462,6 +489,7 @@ ResourcePanel::ColumnMetrics ResourcePanel::measureColumnMetrics(IDWriteFactory*
     float verticalStackedWidth = 0.0f;
     float verticalMinWidth = 0.0f;
     float verticalLineHeight = 0.0f;
+    float trailingOverhang = 0.0f;
     size_t cellIndex = 0;
     auto measureCell = [&](const std::vector<std::wstring>& samples) {
         const size_t indexInPage = cellIndex % 4;
@@ -476,11 +504,14 @@ ResourcePanel::ColumnMetrics ResourcePanel::measureColumnMetrics(IDWriteFactory*
         verticalMinWidth = std::max(verticalMinWidth, labelWidth);
         verticalStackedWidth = std::max(verticalStackedWidth, labelWidth);
         if (hideLabels) {
+            measureResourceTextWidth(dwrite, format, label, nullptr, &trailingOverhang);
             columnWidth = std::max(columnWidth, labelWidth);
             result.singleLineWidths[cellIndex % 2] =
                 std::max(result.singleLineWidths[cellIndex % 2], labelWidth);
         }
-        for (const auto& sample : samples) {
+        for (size_t i = 0; i < samples.size(); ++i) {
+            const auto& sample = samples[i];
+            measureResourceTextWidth(dwrite, format, sample, nullptr, &trailingOverhang);
             const float measured = measureResourceTextWidth(
                 dwrite, format, hideLabels ? sample : prefix + sample, &verticalLineHeight);
             columnWidth = std::max(columnWidth, measured);
@@ -534,19 +565,25 @@ ResourcePanel::ColumnMetrics ResourcePanel::measureColumnMetrics(IDWriteFactory*
         }
     }
 
+    // 靠右绘制的数值会内缩字形外延，右列需同时容纳这段内缩，避免与左侧标签贴合。
+    trailingOverhang = std::ceil(std::max(0.0f, trailingOverhang));
     for (auto& [left, right] : result.pageColumnWidths) {
         left = std::max(1.0f, std::ceil(left) + kResourceCellSafetyPadding);
         if (right > 0.0f)
-            right = std::ceil(right) + kResourceCellSafetyPadding;
+            right = std::ceil(right) + trailingOverhang + kResourceCellSafetyPadding;
     }
-    for (float& cellWidth : result.singleLineWidths)
+    for (size_t i = 0; i < result.singleLineWidths.size(); ++i) {
+        float& cellWidth = result.singleLineWidths[i];
         if (cellWidth > 0.0f)
-            cellWidth = std::ceil(cellWidth) + kResourceCellSafetyPadding;
+            cellWidth = std::ceil(cellWidth) + (i == 1 ? trailingOverhang : 0.0f) +
+                        kResourceCellSafetyPadding;
+    }
 
     result.verticalInlineWidth = std::ceil(verticalInlineWidth);
     result.verticalStackedWidth = verticalStackedWidth;
     result.verticalMinWidth = std::ceil(verticalMinWidth);
     result.verticalLineHeight = std::ceil(verticalLineHeight);
+    result.trailingInkOverhang = trailingOverhang;
     return result;
 }
 
@@ -565,13 +602,15 @@ bool ResourcePanel::updateColumnWidths(IDWriteFactory* dwrite, IDWriteTextFormat
                          measured.verticalInlineWidth != verticalInlineWidth_ ||
                          measured.verticalStackedWidth != verticalStackedWidth_ ||
                          measured.verticalMinWidth != verticalMinWidth_ ||
-                         measured.verticalLineHeight != verticalLineHeight_;
+                         measured.verticalLineHeight != verticalLineHeight_ ||
+                         measured.trailingInkOverhang != trailingInkOverhang_;
     resourcePageColumnWidths_.swap(measured.pageColumnWidths);
     resourceSingleLineWidths_ = measured.singleLineWidths;
     verticalInlineWidth_ = measured.verticalInlineWidth;
     verticalStackedWidth_ = measured.verticalStackedWidth;
     verticalMinWidth_ = measured.verticalMinWidth;
     verticalLineHeight_ = measured.verticalLineHeight;
+    trailingInkOverhang_ = measured.trailingInkOverhang;
     return changed;
 }
 

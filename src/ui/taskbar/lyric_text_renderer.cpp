@@ -221,8 +221,12 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
             ? LyricEffectsRenderer::starRadius(context.fontSize) * 2.0f + 10.0f
             : 0.0f;
     const float wavePad = wave ? 2.0f : 0.0f;
-    D2D1_RECT_F clip{x, y - effectTopPad - wavePad,
-                    x + areaW + (rightFade ? rightExtend : 0.0f), y + textH + wavePad};
+    // 逐字弹入只作用于单份绘制的演唱行，放大的字上下需要额外留白。
+    const auto pop = karaokeBrush ? context.effects.lyricPop(effectLine, textW)
+                                  : std::optional<LyricEffectsRenderer::LyricPop>{};
+    const float popPad = pop ? textH * 0.06f : 0.0f;
+    D2D1_RECT_F clip{x, y - effectTopPad - wavePad - popPad,
+                    x + areaW + (rightFade ? rightExtend : 0.0f), y + textH + wavePad + popPad};
     static constexpr float kDirs[8][2] = {
         {1.0f, 0.0f},  {0.7071f, 0.7071f},   {0.0f, 1.0f},  {-0.7071f, 0.7071f},
         {-1.0f, 0.0f}, {-0.7071f, -0.7071f}, {0.0f, -1.0f}, {0.7071f, -0.7071f}};
@@ -281,52 +285,84 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
         else
             rt->DrawTextLayout(origin, layout, drawBrush);
     };
-    if (fxBmp) {
-        constexpr float textFxPad = 3.0f;
-        const float textFxW = textW + textFxPad * 2.0f;
-        const float textFxH = textH + textFxPad * 2.0f;
-        for (int i = 0; i < n; ++i)
-            rt->DrawBitmap(fxBmp,
-                           D2D1::RectF(bases[i] - textFxPad, y - textFxPad,
-                                       bases[i] - textFxPad + textFxW, y - textFxPad + textFxH),
-                           opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
-    } else {
-        if (glow || outline) {
-            for (int i = 0; i < n; ++i) {
-                if (glow) {
-                    for (auto& d : kDirs)
-                        drawText(D2D1::Point2F(bases[i] + d[0] * 2.4f, y + d[1] * 2.4f), glow);
-                }
-                if (outline) {
-                    for (auto& d : kDirs)
-                        drawText(D2D1::Point2F(bases[i] + d[0] * 1.2f, y + d[1] * 1.2f), outline);
+    drawOverlay(false);
+    auto drawLayers = [&]() {
+        if (fxBmp) {
+            constexpr float textFxPad = 3.0f;
+            const float textFxW = textW + textFxPad * 2.0f;
+            const float textFxH = textH + textFxPad * 2.0f;
+            for (int i = 0; i < n; ++i)
+                rt->DrawBitmap(fxBmp,
+                               D2D1::RectF(bases[i] - textFxPad, y - textFxPad,
+                                           bases[i] - textFxPad + textFxW,
+                                           y - textFxPad + textFxH),
+                               opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        } else {
+            if (glow || outline) {
+                for (int i = 0; i < n; ++i) {
+                    if (glow) {
+                        for (auto& d : kDirs)
+                            drawText(D2D1::Point2F(bases[i] + d[0] * 2.4f, y + d[1] * 2.4f),
+                                     glow);
+                    }
+                    if (outline) {
+                        for (auto& d : kDirs)
+                            drawText(D2D1::Point2F(bases[i] + d[0] * 1.2f, y + d[1] * 1.2f),
+                                     outline);
+                    }
                 }
             }
+            if (!fullGradient)
+                for (int i = 0; i < n; ++i)
+                    drawText(D2D1::Point2F(bases[i], y), brush);
         }
-        if (!fullGradient)
+        // 无逐字时间轴的演唱行及退场行也使用已播放色，预览与辅助歌词保持原色。
+        if (fullGradient) {
+            auto* gradient = playedBrush(context, brush, D2D1::Point2F(0.0f, y + textH),
+                                         D2D1::Point2F(0.0f, y));
+            const float previous = gradient->GetOpacity();
+            if (fxBmp)
+                gradient->SetOpacity(previous * opacity);
             for (int i = 0; i < n; ++i)
-                drawText(D2D1::Point2F(bases[i], y), brush);
-    }
-    // 无逐字时间轴的演唱行及退场行也使用已播放色，预览与辅助歌词保持原色。
-    if (fullGradient) {
-        auto* gradient = playedBrush(context, brush, D2D1::Point2F(0.0f, y + textH),
-                                     D2D1::Point2F(0.0f, y));
-        const float previous = gradient->GetOpacity();
-        if (fxBmp)
-            gradient->SetOpacity(previous * opacity);
-        for (int i = 0; i < n; ++i)
-            drawText(D2D1::Point2F(bases[i], y), gradient);
-        gradient->SetOpacity(previous);
-    }
-    // 逐字高亮层：裁剪到填充进度
-    if (karaokeBrush && karaokeX > 0.0f) {
-        rt->PushAxisAlignedClip(D2D1::RectF(bases[0], y - wavePad, bases[0] + karaokeX,
-                                          y + textH + wavePad),
+                drawText(D2D1::Point2F(bases[i], y), gradient);
+            gradient->SetOpacity(previous);
+        }
+        // 逐字高亮层：裁剪到填充进度
+        if (karaokeBrush && karaokeX > 0.0f) {
+            rt->PushAxisAlignedClip(D2D1::RectF(bases[0], y - wavePad, bases[0] + karaokeX,
+                                              y + textH + wavePad),
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            drawText(D2D1::Point2F(bases[0], y),
+                     playedBrush(context, karaokeBrush, D2D1::Point2F(0.0f, y + textH),
+                                 D2D1::Point2F(0.0f, y)));
+            rt->PopAxisAlignedClip();
+        }
+    };
+    if (!pop) {
+        drawLayers();
+    } else {
+        // 当前字以外的部分照常绘制，当前字在自身字框内绕中心缩放后单独补画，避免叠出两份字形。
+        const float popLeft = bases[0] + pop->left;
+        const float popRight = bases[0] + pop->right;
+        rt->PushAxisAlignedClip(D2D1::RectF(clip.left, clip.top, popLeft, clip.bottom),
                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-        drawText(D2D1::Point2F(bases[0], y),
-                 playedBrush(context, karaokeBrush, D2D1::Point2F(0.0f, y + textH),
-                              D2D1::Point2F(0.0f, y)));
+        drawLayers();
         rt->PopAxisAlignedClip();
+        rt->PushAxisAlignedClip(D2D1::RectF(popRight, clip.top, clip.right, clip.bottom),
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        drawLayers();
+        rt->PopAxisAlignedClip();
+        D2D1_MATRIX_3X2_F previousTransform{};
+        rt->GetTransform(&previousTransform);
+        rt->SetTransform(D2D1::Matrix3x2F::Scale(
+                             pop->scale, pop->scale,
+                             D2D1::Point2F((popLeft + popRight) * 0.5f, y + textH * 0.5f)) *
+                         previousTransform);
+        rt->PushAxisAlignedClip(D2D1::RectF(popLeft, y - wavePad, popRight, y + textH + wavePad),
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+        drawLayers();
+        rt->PopAxisAlignedClip();
+        rt->SetTransform(previousTransform);
     }
     drawOverlay(true);
     if (fadeBrush)

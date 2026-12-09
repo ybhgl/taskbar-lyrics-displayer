@@ -216,12 +216,35 @@ void IdleController::refreshHolidayCalendar(bool force) {
     state_.holidayRequestAttemptAt_ = now;
     const uint64_t generation = state_.holidayRequestGeneration_;
     idleQuoteProvider_.requestHolidayYearAsync(
-        year, [this, generation](HolidayCalendarResult result) {
+        year, [window = messageWindow_, generation](HolidayCalendarResult result) {
             auto* payload = new HolidayPayload{generation, std::move(result)};
-            if (!PostThreadMessageW(mainThread_, kMsgHolidayReady, 0,
-                                    reinterpret_cast<LPARAM>(payload)))
+            if (!PostMessageW(window, kMsgHolidayReady, 0, reinterpret_cast<LPARAM>(payload)))
                 delete payload;
         });
+}
+
+bool IdleController::hasCachedData() const {
+    return !settings_.idleQuoteCacheText_.empty() || !settings_.holidayCalendar_.empty() ||
+           settings_.holidayCalendarUpdatedAt_ > 0;
+}
+
+void IdleController::clearCachedData() {
+    settings_.idleQuoteCacheSource_.clear();
+    settings_.idleQuoteCachePeriod_.clear();
+    settings_.idleQuoteCacheText_.clear();
+    settings_.idleQuoteCacheOrigin_.clear();
+    settings_.idleQuoteCacheUuid_.clear();
+    settings_.holidayCalendarYear_ = 0;
+    settings_.holidayCalendarUpdatedAt_ = 0;
+    settings_.holidayCalendar_.clear();
+    // 清除上次请求记录，并递增代次作废在途请求，确保清除后按既有刷新时机重新获取。
+    ++state_.idleQuoteRequestGeneration_;
+    ++state_.holidayRequestGeneration_;
+    state_.idleQuoteRequestKey_.clear();
+    state_.idleQuoteAttemptKey_.clear();
+    state_.holidayRequestYear_ = 0;
+    state_.holidayRequestAttemptAt_ = 0;
+    save_();
 }
 
 IdleDayType IdleController::todayDayType() const {
@@ -405,10 +428,10 @@ void IdleController::refreshIdleQuote(bool force) {
     const uint64_t generation = state_.idleQuoteRequestGeneration_;
     const IdleQuoteSource source = settings_.idleQuoteSource_;
     idleQuoteProvider_.requestAsync(
-        source, settings_.jinrishiciToken_, [this, generation](IdleQuoteResult result) {
+        source, settings_.jinrishiciToken_,
+        [window = messageWindow_, generation](IdleQuoteResult result) {
             auto* payload = new IdleQuotePayload{generation, std::move(result)};
-            if (!PostThreadMessageW(mainThread_, kMsgIdleQuoteReady, 0,
-                                    reinterpret_cast<LPARAM>(payload)))
+            if (!PostMessageW(window, kMsgIdleQuoteReady, 0, reinterpret_cast<LPARAM>(payload)))
                 delete payload;
         });
     publish_();
@@ -610,10 +633,10 @@ void IdleController::refreshTickTickTasks() {
     publish_();
     tickTickProvider_.requestTodayTasksAsync(
         state_.tickTickService_, state_.tickTickApiToken_,
-        [this, generation](TickTickTasksResult result) {
+        [window = messageWindow_, generation](TickTickTasksResult result) {
             auto* payload = new TickTickTasksPayload{generation, std::move(result)};
-            if (!PostThreadMessageW(mainThread_, kMsgTickTickTasksReady, 0,
-                                    reinterpret_cast<LPARAM>(payload)))
+            if (!PostMessageW(window, kMsgTickTickTasksReady, 0,
+                              reinterpret_cast<LPARAM>(payload)))
                 delete payload;
         });
 }
@@ -636,10 +659,10 @@ void IdleController::completeTickTickTask(const IdleTaskInfo& task) {
     publish_();
     tickTickProvider_.completeTaskAsync(
         state_.tickTickService_, state_.tickTickApiToken_, task.projectId, task.id,
-        [this, generation, taskId = task.id](TickTickTaskMutationResult result) {
+        [window = messageWindow_, generation, taskId = task.id](TickTickTaskMutationResult result) {
             auto* payload = new TickTickTaskCompletePayload{generation, taskId, std::move(result)};
-            if (!PostThreadMessageW(mainThread_, kMsgTickTickTaskCompleteReady, 0,
-                                    reinterpret_cast<LPARAM>(payload)))
+            if (!PostMessageW(window, kMsgTickTickTaskCompleteReady, 0,
+                              reinterpret_cast<LPARAM>(payload)))
                 delete payload;
         });
 }

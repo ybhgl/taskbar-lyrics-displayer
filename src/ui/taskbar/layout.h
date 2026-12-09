@@ -122,10 +122,12 @@ void layoutInlineHoverControls(float left, float width, float height, bool canRe
                                float& cy, float& radius, bool canSeek = false);
 
 // 纯几何计算。渲染与命中检测读取同一份布局，窗口句柄和设备资源不进入计算。
+// baseLength 为封面与歌词的基准长度：超出部分优先留给歌曲信息，不足时先压缩歌曲信息。
 LayoutMetrics horizontalLayout(const HorizontalLayoutInput& input);
 VerticalLayout verticalLayout(float width, float height, DisplayScene scene, bool albumCoverVisible,
                               bool showControls, bool canSwitchSource = false,
                               float resourceHeight = 0.0f, bool songInfoVisible = true,
                               ResourcePlacement resourcePlacement = ResourcePlacement::End,
-                              bool resourceOnly = false, bool canSeek = false);
+                              bool resourceOnly = false, bool canSeek = false,
+                              float baseLength = kVerticalBaseLengthDip);
 } // namespace taskbar_detail

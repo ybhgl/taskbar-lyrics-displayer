@@ -1,8 +1,10 @@
 #include "app/application_internal.h"
+#include "idle/holiday_festival.h"
 #include "settings/display_rules.h"
 #include "ui/font_style.h"
 #include <algorithm>
 #include <cwchar>
+#include <ctime>
 
 namespace lyrics_app {
 void App::enforceSecondaryLyricConstraint() {
@@ -42,14 +44,36 @@ void App::applyPlatformIconVisible(bool on) {
     commitAppearanceSettings();
 }
 
-void App::applyCoverEffect(bool vinyl) {
-    settings_.albumCoverEffect_ = vinyl ? AlbumCoverEffect::Vinyl : AlbumCoverEffect::Default;
-    logSettingBool(L"album-cover-vinyl", vinyl);
+void App::applyCoverEffect(AlbumCoverEffect effect) {
+    settings_.albumCoverEffect_ = effect;
+    logSettingInt(L"album-cover-effect", static_cast<int>(effect));
     commitAppearanceSettings();
 }
 
+bool App::editingMonitorAllowsSpectrum() const {
+    const auto displays = enumerateTaskbarDisplays();
+    const std::wstring editingId = resolveEditingMonitorDeviceName(displays);
+    const auto editingDisplayIt =
+        std::find_if(displays.begin(), displays.end(),
+                     [&](const auto& item) { return item.deviceName == editingId; });
+    const MonitorTaskbarSettings editingProfile =
+        editingDisplayIt != displays.end() ? monitorSettingsForDisplay(*editingDisplayIt)
+                                           : monitorSettingsForDevice(editingId);
+    if (editingProfile.viewMode == TaskbarViewMode::Floating)
+        return false;
+    const TaskbarHost* editingHost = findHostForMonitor(editingId);
+    const bool editingVertical =
+        editingHost ? editingHost->isVerticalSystemTaskbar()
+                    : (editingDisplayIt != displays.end()
+                           ? (editingDisplayIt->taskbarWindow && !editingDisplayIt->horizontalTaskbar)
+                           : taskbarVertical_);
+    if (editingVertical && editingProfile.viewMode != TaskbarViewMode::AppBar)
+        return false;
+    return true;
+}
+
 void App::applySpectrumOn(bool on) {
-    if (taskbarVertical_)
+    if (!editingMonitorAllowsSpectrum())
         return;
     settings_.spectrumOn_ = on;
     if (settings_.spectrumOn_)
@@ -60,7 +84,7 @@ void App::applySpectrumOn(bool on) {
 }
 
 void App::applySpectrumStyle(int style) {
-    if (taskbarVertical_)
+    if (!editingMonitorAllowsSpectrum())
         return;
     settings_.spectrumStyle_ = static_cast<SpectrumStyle>(std::clamp(style, 0, 4));
     publishTaskbarAppearance();
@@ -70,7 +94,7 @@ void App::applySpectrumStyle(int style) {
 }
 
 void App::applySpectrumColorMode(int mode) {
-    if (taskbarVertical_)
+    if (!editingMonitorAllowsSpectrum())
         return;
     const int normalizedMode = std::clamp(mode, 0, 2);
     settings_.spectrumCustomColor_ = normalizedMode == 2;
@@ -80,7 +104,7 @@ void App::applySpectrumColorMode(int mode) {
 }
 
 void App::applySpectrumColor(COLORREF color) {
-    if (taskbarVertical_)
+    if (!editingMonitorAllowsSpectrum())
         return;
     settings_.spectrumColor_ = color;
     settings_.spectrumCustomColor_ = true;
@@ -91,7 +115,7 @@ void App::applySpectrumColor(COLORREF color) {
 }
 
 void App::applySpectrumGradient(bool on) {
-    if (taskbarVertical_)
+    if (!editingMonitorAllowsSpectrum())
         return;
     settings_.spectrumGradient_ = on;
     logSettingBool(L"spectrum-gradient", settings_.spectrumGradient_);
@@ -111,7 +135,7 @@ void App::applySpectrumEffect(int effect, bool on) {
 }
 
 void App::applyLyricEffect(int effect, bool on) {
-    if (effect < 0 || effect >= kLyricEffectCount)
+    if (effect < 0 || effect >= kLyricEffectCount || lyricEffectRetired(effect))
         return;
     settings_.lyricEffects_ = withLyricEffect(settings_.lyricEffects_,
                                              static_cast<LyricEffect>(effect), on);
@@ -123,7 +147,7 @@ void App::applyLyricEffect(int effect, bool on) {
 }
 
 void App::applySpectrumBackground(bool on) {
-    if (taskbarVertical_)
+    if (!editingMonitorAllowsSpectrum())
         return;
     settings_.spectrumBackground_ = on;
     logSettingBool(L"spectrum-background", settings_.spectrumBackground_);
@@ -161,7 +185,7 @@ void App::applyCoverBackgroundOpacity(int percent) {
 }
 
 void App::applyTaskbarViewModeForMonitor(const std::wstring& deviceName, int mode) {
-    mode = std::clamp(mode, 0, 2);
+    mode = std::clamp(mode, 0, 3);
     const auto displays = enumerateTaskbarDisplays();
     const std::wstring targetId =
         deviceName.empty() ? resolveEditingMonitorDeviceName(displays) : deviceName;
@@ -177,6 +201,10 @@ void App::applyTaskbarViewModeForMonitor(const std::wstring& deviceName, int mod
         if (taskbarHost) {
             syncTaskbarOrientation();
             applyEffectiveTaskbarSettings();
+            // 悬浮模式不显示频谱，且可能不受全屏自动切换影响；模式变化后重新推导。
+            syncSpectrumWithMode();
+            if (fullscreenRenderModeActive_)
+                syncFullscreenRenderMode(true);
             publishPresentationFrame(monitor.snapshot(), {.lyricsChanged = true});
         }
     }
@@ -216,6 +244,157 @@ void App::applyAppBarEdgeForMonitor(const std::wstring& deviceName, int edge) {
 void App::applyAppBarEdge(int edge) {
     const auto displays = enumerateTaskbarDisplays();
     applyAppBarEdgeForMonitor(resolveEditingMonitorDeviceName(displays), edge);
+}
+
+void App::updateFloatingLayoutForMonitor(const std::wstring& deviceName,
+                                         const std::function<void(FloatingLayout&)>& mutator,
+                                         const wchar_t* logName, int logValue, bool continuous) {
+    const auto displays = enumerateTaskbarDisplays();
+    const std::wstring targetId =
+        deviceName.empty() ? resolveEditingMonitorDeviceName(displays) : deviceName;
+    const MonitorTaskbarSettings before = monitorSettingsForDevice(targetId);
+    FloatingLayout next = before.floating;
+    mutator(next);
+    if (next == before.floating)
+        return;
+    if (!updateMonitorSettings(targetId,
+                               [&next](MonitorTaskbarSettings& profile) { profile.floating = next; }))
+        return;
+    if (TaskbarHost* host = findHostForMonitor(targetId))
+        host->applyAppearance(appearanceForHost(host));
+    if (next.style != before.floating.style ||
+        next.capsuleVertical != before.floating.capsuleVertical)
+        syncTaskbarOrientation();
+    if (next.style != before.floating.style)
+        syncAiEasterEggs();
+    if (next.ignoreFullscreenRenderMode != before.floating.ignoreFullscreenRenderMode)
+        syncFullscreenRenderMode(true);
+    if (continuous) {
+        // 滑块拖动期间连续触发：只更新宿主，日志与保存合并到防抖定时器。
+        floatingSliderLogPending_ = true;
+        backgroundBlurSettingsSavePending_ = true;
+        if (!trayHwnd || SetTimer(trayHwnd, kTimerBackgroundSettingsSave,
+                                  kBackgroundSettingsSaveDebounceMs, nullptr) == 0)
+            flushBackgroundBlurSettingsSave();
+        return;
+    }
+    logSettingInt(logName, logValue);
+    saveSettings();
+    refreshSettingsDialog(true);
+}
+
+void App::applyFloatingStyle(const std::wstring& deviceName, int style) {
+    const FloatingStyle target = style == 1 ? FloatingStyle::Capsule : FloatingStyle::LyricBar;
+    updateFloatingLayoutForMonitor(
+        deviceName, [target](FloatingLayout& layout) { layout.style = target; }, L"floating-style",
+        target == FloatingStyle::Capsule ? 1 : 0);
+}
+
+void App::applyFloatingCapsuleAutoHide(const std::wstring& deviceName, bool on) {
+    updateFloatingLayoutForMonitor(
+        deviceName, [on](FloatingLayout& layout) { layout.capsuleAutoHide = on; },
+        L"floating-capsule-auto-collapse", on ? 1 : 0);
+}
+
+void App::applyFloatingCapsuleVertical(const std::wstring& deviceName, bool vertical) {
+    updateFloatingLayoutForMonitor(
+        deviceName, [vertical](FloatingLayout& layout) { layout.capsuleVertical = vertical; },
+        L"floating-capsule-vertical", vertical ? 1 : 0);
+}
+
+void App::applyFloatingInvertBackground(const std::wstring& deviceName, bool on) {
+    updateFloatingLayoutForMonitor(
+        deviceName, [on](FloatingLayout& layout) { layout.invertBackground = on; },
+        L"floating-invert-background", on ? 1 : 0);
+}
+
+void App::applyFloatingTopmost(const std::wstring& deviceName, bool on) {
+    updateFloatingLayoutForMonitor(
+        deviceName, [on](FloatingLayout& layout) { layout.topmost = on; }, L"floating-topmost",
+        on ? 1 : 0);
+}
+
+void App::applyFloatingIgnoreFullscreen(const std::wstring& deviceName, bool on) {
+    updateFloatingLayoutForMonitor(
+        deviceName, [on](FloatingLayout& layout) { layout.ignoreFullscreenRenderMode = on; },
+        L"floating-ignore-fullscreen", on ? 1 : 0);
+}
+
+void App::applyFloatingBarScale(int percent) {
+    const int value = std::clamp(percent, kFloatingBarScaleMin, kFloatingBarScaleMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.barScalePercent = value; },
+        L"floating-bar-scale", value, true);
+}
+
+void App::applyEmbeddedLength(int percent) {
+    const auto displays = enumerateTaskbarDisplays();
+    const std::wstring targetId = resolveEditingMonitorDeviceName(displays);
+    const TaskbarHost* host = findHostForMonitor(targetId);
+    const auto display =
+        std::find_if(displays.begin(), displays.end(),
+                     [&](const auto& item) { return item.deviceName == targetId; });
+    // 与设置页显示的滑块一致：以该显示器系统任务栏的方向决定写入宽度还是高度。
+    const bool vertical =
+        host ? host->isVerticalSystemTaskbar()
+             : (display != displays.end() ? display->taskbarWindow && !display->horizontalTaskbar
+                                          : taskbarVertical_);
+    const int value =
+        vertical ? std::clamp(percent, kEmbeddedVerticalLengthPercentMin,
+                              kEmbeddedVerticalLengthPercentMax)
+                 : std::clamp(percent, kEmbeddedWidthPercentMin, kEmbeddedWidthPercentMax);
+    if (!updateMonitorSettings(targetId, [vertical, value](MonitorTaskbarSettings& profile) {
+            (vertical ? profile.embeddedVerticalLengthPercent : profile.embeddedWidthPercent) =
+                value;
+        }))
+        return;
+    if (TaskbarHost* target = findHostForMonitor(targetId))
+        target->applyAppearance(appearanceForHost(target));
+    embeddedLengthLogPending_ = true;
+    backgroundBlurSettingsSavePending_ = true;
+    if (!trayHwnd || SetTimer(trayHwnd, kTimerBackgroundSettingsSave,
+                              kBackgroundSettingsSaveDebounceMs, nullptr) == 0)
+        flushBackgroundBlurSettingsSave();
+}
+
+// 两种样式的默认背景不同，滑块只调整当前所选样式的值。
+void App::applyFloatingBackgroundOpacity(int percent) {
+    const int value = std::clamp(percent, 0, 100);
+    updateFloatingLayoutForMonitor(
+        {},
+        [value](FloatingLayout& layout) {
+            if (layout.style == FloatingStyle::Capsule)
+                layout.capsuleBackgroundOpacity = value;
+            else
+                layout.barBackgroundOpacity = value;
+        },
+        L"floating-background-opacity", value, true);
+}
+
+void App::applyFloatingLocked(const std::wstring& deviceName, bool on) {
+    updateFloatingLayoutForMonitor(
+        deviceName, [on](FloatingLayout& layout) { layout.locked = on; }, L"floating-locked",
+        on ? 1 : 0);
+}
+
+void App::onFloatingLayoutDragged(TaskbarHost* host, const FloatingLayout& layout) {
+    const std::wstring deviceName = host->monitorDeviceName();
+    if (!updateMonitorSettings(deviceName, [&layout](MonitorTaskbarSettings& profile) {
+            profile.floating.barCenterX = layout.barCenterX;
+            profile.floating.barCenterY = layout.barCenterY;
+            profile.floating.capsuleCenterX = layout.capsuleCenterX;
+            profile.floating.capsuleCenterY = layout.capsuleCenterY;
+        }))
+        return;
+    // 拖动期间可能有其他外观更新带着旧位置到达宿主；回写一次合并后的完整偏好。
+    host->applyAppearance(appearanceForHost(host));
+    const bool capsule = layout.style == FloatingStyle::Capsule;
+    runtime_log::writef(L"[action][floating] moved monitor=%s style=%s x=%.4f y=%.4f",
+                        deviceName.c_str(), capsule ? L"capsule" : L"bar",
+                        capsule ? layout.capsuleCenterX : layout.barCenterX,
+                        capsule ? layout.capsuleCenterY : layout.barCenterY);
+    saveSettings();
+    refreshSettingsDialog(true);
 }
 
 void App::applyImmersiveBackgroundBlur(int percent) {
@@ -277,6 +456,17 @@ void App::flushBackgroundBlurSettingsSave() {
     if (dockBackgroundBlurLogPending_) {
         dockBackgroundBlurLogPending_ = false;
         logSettingInt(L"dock-background-blur", profile.dockBackgroundBlur);
+    }
+    if (floatingSliderLogPending_) {
+        floatingSliderLogPending_ = false;
+        logSettingInt(L"floating-bar-scale", profile.floating.barScalePercent);
+        logSettingInt(L"floating-bar-opacity", profile.floating.barBackgroundOpacity);
+        logSettingInt(L"floating-capsule-opacity", profile.floating.capsuleBackgroundOpacity);
+    }
+    if (embeddedLengthLogPending_) {
+        embeddedLengthLogPending_ = false;
+        logSettingInt(L"embedded-width-percent", profile.embeddedWidthPercent);
+        logSettingInt(L"embedded-vertical-length-percent", profile.embeddedVerticalLengthPercent);
     }
     saveSettings();
 }
@@ -516,11 +706,16 @@ TaskbarAppearance App::appearanceForHost(bool vertical, RenderMode mode,
     context.renderMode = mode;
     context.vertical = vertical;
     context.monitorSettings = monitorSettings;
-    context.lyricAppearance = currentLyricAppearance();
-    context.playedColor = effectivePlayedColor();
+    // 悬浮窗口反转背景后，歌词颜色与效果改用相反深浅色下的配置，保证在新背景上可读。
+    const bool invert = monitorSettings && monitorSettings->viewMode == TaskbarViewMode::Floating &&
+                        monitorSettings->floating.invertBackground;
+    const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Taskbar) != invert;
+    context.lyricAppearance = lyricAppearanceForTheme(dark);
+    context.playedColor = effectivePlayedColor(context.lyricAppearance);
     context.albumColor = playback_.state().albumColor_;
     context.albumColorAvailable = playback_.state().hasAlbumColor_;
     context.floatingCardBackground = effectiveFloatingCardBackgroundColor();
+    context.festival = lyricEggFestival_;
     return resolveTaskbarAppearance(settings_, context);
 }
 
@@ -539,13 +734,39 @@ void App::publishTaskbarAppearance() {
     forEachHost([&](TaskbarHost* host) { host->applyAppearance(appearanceForHost(host)); });
 }
 
+void App::syncLyricEggFestival() {
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    char date[11] = {};
+    std::strftime(date, sizeof(date), "%Y-%m-%d", &local);
+    const LyricEggFestival festival =
+        holiday_festival::festivalOn(settings_.holidayCalendar_, date);
+    if (festival == lyricEggFestival_)
+        return;
+    lyricEggFestival_ = festival;
+    runtime_log::writef(L"[lyric][easter-eggs] festival=%d", static_cast<int>(festival));
+    publishTaskbarAppearance();
+}
+
 void App::applyEffectiveTaskbarSettings() {
     publishTaskbarAppearance();
     syncTaskbarView(monitor.snapshot());
+    syncAiEasterEggs();
+}
+
+bool App::hostIgnoresFullscreenRenderMode(const TaskbarHost* host) const {
+    if (!host)
+        return false;
+    // 全屏检测按 500ms 轮询；这里只读已保存的偏好，不枚举显示器。
+    const MonitorTaskbarSettings profile =
+        settings_.monitorTaskbarSettingsFor(host->monitorDeviceName(), false);
+    return profile.viewMode == TaskbarViewMode::Floating &&
+           profile.floating.ignoreFullscreenRenderMode;
 }
 
 RenderMode App::effectiveRenderModeForHost(const TaskbarHost* host) const {
-    if (fullscreenRenderModeActive_) {
+    if (fullscreenRenderModeActive_ && !hostIgnoresFullscreenRenderMode(host)) {
         if (fullscreenTargetAllMonitors() ||
             (host && host->monitorDeviceName() == settings_.fullscreenRenderModeMonitorId_)) {
             return settings_.fullscreenRenderMode_;
@@ -557,22 +778,26 @@ RenderMode App::effectiveRenderModeForHost(const TaskbarHost* host) const {
 int App::desiredRenderMode() const {
     if (!fullscreenRenderModeActive_)
         return userRenderMode_;
-    if (fullscreenTargetAllMonitors())
-        return static_cast<int>(settings_.fullscreenRenderMode_);
     if (!taskbarHost)
-        return isRenderMode(RenderMode::Stopped)
+        return fullscreenTargetAllMonitors() || isRenderMode(RenderMode::Stopped)
                    ? static_cast<int>(settings_.fullscreenRenderMode_)
                    : userRenderMode_;
+    // 不受全屏控制的悬浮宿主与未被选中的显示器一样，按用户选择的模式运行。
+    const auto targeted = [this](const TaskbarHost* host) {
+        return !hostIgnoresFullscreenRenderMode(host) &&
+               (fullscreenTargetAllMonitors() ||
+                host->monitorDeviceName() == settings_.fullscreenRenderModeMonitorId_);
+    };
     bool anyTargetHost = false;
     bool anyOtherHost = false;
-    if (taskbarHost->monitorDeviceName() == settings_.fullscreenRenderModeMonitorId_)
+    if (targeted(taskbarHost.get()))
         anyTargetHost = true;
     else
         anyOtherHost = true;
     for (const auto& host : additionalTaskbarHosts_) {
         if (!host)
             continue;
-        if (host->monitorDeviceName() == settings_.fullscreenRenderModeMonitorId_)
+        if (targeted(host.get()))
             anyTargetHost = true;
         else
             anyOtherHost = true;
@@ -951,6 +1176,7 @@ void App::refreshThemeWindows() {
     };
     refresh(settingsDialog ? settingsDialog->hwnd() : nullptr);
     refresh(aboutDialog ? aboutDialog->hwnd() : nullptr);
+    refresh(onboardingDialog ? onboardingDialog->hwnd() : nullptr);
     refresh(manualSearchDialog ? manualSearchDialog->hwnd() : nullptr);
     refresh(fontPickerDialog ? fontPickerDialog->hwnd() : nullptr);
     refresh(uiFontPickerDialog ? uiFontPickerDialog->hwnd() : nullptr);
@@ -961,6 +1187,7 @@ void App::refreshThemeWindows() {
     refresh(idleAppNameDialog ? idleAppNameDialog->hwnd() : nullptr);
     refresh(idleWelcomeDialog ? idleWelcomeDialog->hwnd() : nullptr);
     refresh(tickTickApiTokenDialog ? tickTickApiTokenDialog->hwnd() : nullptr);
+    refresh(aiServiceFieldDialog_ ? aiServiceFieldDialog_->hwnd() : nullptr);
     refresh(updatePromptHwnd_);
     if (songToast_)
         songToast_->refreshTheme();
@@ -1011,7 +1238,7 @@ void App::applyDoubleLineLyrics(bool on) {
 }
 
 void App::applyLyricAlignment(int alignment) {
-    if (!anyHorizontalEmbeddedHostConfigured())
+    if (!anyAlignmentEditableHostConfigured())
         return;
     settings_.lyricAlignment_ = alignment == 1   ? LyricAlignment::Center
                                 : alignment == 2 ? LyricAlignment::Right
@@ -1047,6 +1274,7 @@ void App::applySecondaryEnabled(bool on) {
     enforceSecondaryLyricConstraint();
     logSettingBool(L"secondary-lyrics", on);
     commitAppearanceSettings();
+    syncAiSecondary();
 }
 
 void App::applyPreferRomanization(bool on) {
@@ -1054,9 +1282,10 @@ void App::applyPreferRomanization(bool on) {
     enforceSecondaryLyricConstraint();
     logSettingBool(L"prefer-romanization", on);
     commitAppearanceSettings();
+    syncAiSecondary();
 }
 
-void App::applySecondaryChoice(bool romanization) {
+void App::applySecondaryChoice(bool romanization, bool userInitiated) {
     // 从右键菜单选择具体类型同时代表开启辅助歌词，避免关闭后菜单只能停留在关闭状态。
     settings_.secondaryLyricEnabled_ = true;
     settings_.preferRomanization_ = romanization;
@@ -1064,6 +1293,573 @@ void App::applySecondaryChoice(bool romanization) {
     logSettingBool(L"secondary-lyrics", true);
     logSettingBool(L"prefer-romanization", romanization);
     commitAppearanceSettings();
+    syncAiSecondary(userInitiated);
+}
+
+void App::applyAiSecondaryEnabled(bool on) {
+    settings_.aiSecondaryEnabled_ = on;
+    logSettingBool(L"ai-secondary", on);
+    saveSettings();
+    syncAiSecondary();
+    refreshSettingsDialog(true);
+}
+
+void App::applyAiServiceEnabled(bool on) {
+    settings_.aiServiceEnabled_ = on;
+    logSettingBool(L"ai-service", on);
+    saveSettings();
+    // 关闭时立即更新有效外观撤下正在播放的彩蛋动画，并撤下 AI 辅助歌词与在途识别；
+    // 开启时按保留的各项开关恢复。
+    publishTaskbarAppearance();
+    syncAiSecondary();
+    syncAiSyllables();
+    syncAiEasterEggs();
+    if (on)
+        playback_.startAiTrackMatch();
+    else
+        playback_.discardAiTrackMatch();
+    refreshSettingsDialog(true);
+}
+
+void App::applyAiTranslationStyle(int style) {
+    const auto value =
+        static_cast<AiTranslationStyle>(std::clamp(style, 0, kAiTranslationStyleCount - 1));
+    if (value == settings_.aiTranslationStyle_)
+        return;
+    settings_.aiTranslationStyle_ = value;
+    runtime_log::writef(L"[settings] ai-translation-style=%S", aiTranslationStyleCode(value));
+    saveSettings();
+    syncAiSecondary();
+    refreshSettingsDialog(true);
+}
+
+void App::applyAiAlwaysTranslate(bool on) {
+    settings_.aiAlwaysTranslate_ = on;
+    logSettingBool(L"ai-always-translate", on);
+    saveSettings();
+    syncAiSecondary();
+    refreshSettingsDialog(true);
+}
+
+void App::applyAiTrackMatchEnabled(bool on) {
+    settings_.aiTrackMatchEnabled_ = on;
+    logSettingBool(L"ai-track-match", on);
+    saveSettings();
+    if (!on) {
+        playback_.discardAiTrackMatch();
+    } else {
+        playback_.startAiTrackMatch();
+    }
+    refreshSettingsDialog(true);
+}
+
+void App::applyAiSyllableTimingEnabled(bool on) {
+    settings_.aiSyllableTimingEnabled_ = on;
+    logSettingBool(L"ai-syllable-timing", on);
+    saveSettings();
+    syncAiSyllables();
+    refreshSettingsDialog(true);
+}
+
+void App::syncAiSyllables() {
+    if (!settings_.simulateWordByWordLyrics_ || !settings_.aiSyllableTimingEnabled_ ||
+        !aiServiceActive()) {
+        playback_.clearAiSyllables();
+        return;
+    }
+    if (!playback_.aiSyllablesRequestable())
+        return;
+    AiServiceConfig service{settings_.aiBaseUrl_, settings_.aiModel_, {}};
+    if (!ai_secondary::loadApiKey(service.apiKey)) {
+        aiApiKeyConfigured_ = false;
+        refreshSettingsDialog(true);
+        return;
+    }
+    playback_.requestAiSyllables(service, aiSyllableTimingCacheDir());
+}
+
+void App::applyAiEasterEggsEnabled(bool on) {
+    settings_.aiEasterEggsEnabled_ = on;
+    logSettingBool(L"ai-easter-eggs", on);
+    commitAppearanceSettings();
+    syncAiEasterEggs();
+}
+
+bool App::anyHostDisplaysLyricEasterEggs() const {
+    bool supported = false;
+    forEachHost([&](const TaskbarHost* host) {
+        if (supported)
+            return;
+        const RenderMode mode = effectiveRenderModeForHost(host);
+        if (mode == RenderMode::Minimal || mode == RenderMode::Stopped)
+            return;
+        if (host->isVerticalTaskbar() || host->isCompactTaskbar())
+            return;
+        if (appearanceForHost(host).lyricEasterEggs)
+            supported = true;
+    });
+    return supported;
+}
+
+void App::syncAiEasterEggs() {
+    if (!settings_.aiEasterEggsEnabled_ || !aiServiceActive()) {
+        playback_.clearAiEasterEggs();
+        return;
+    }
+    if (!anyHostDisplaysLyricEasterEggs() || !playback_.aiEasterEggsRequestable())
+        return;
+    // 彩蛋按逐字时间触发，逐行歌词未开启模拟逐字时不请求。
+    const auto& lines = playback_.state().currentLyrics_;
+    if (!settings_.simulateWordByWordLyrics_ &&
+        std::none_of(lines.begin(), lines.end(),
+                     [](const LyricLine& line) { return !line.chars.empty(); }))
+        return;
+    AiServiceConfig service{settings_.aiBaseUrl_, settings_.aiModel_, {}};
+    if (!ai_secondary::loadApiKey(service.apiKey)) {
+        aiApiKeyConfigured_ = false;
+        refreshSettingsDialog(true);
+        return;
+    }
+    playback_.requestAiEasterEggs(service, aiEasterEggsCacheDir());
+}
+
+void App::applyOnboardingPreset(int preset) {
+    struct Preset {
+        bool spectrum;
+        uint32_t lyricEffects;
+        uint32_t spectrumEffects;
+        bool songToast;
+        bool mediaCard;
+        int frameRate; // 0 为 30 Hz，1 为 60 Hz
+    };
+    const uint32_t followLight = lyricEffectBit(LyricEffect::FollowLight);
+    const std::array<Preset, 4> presets{{
+        {false, 0, 0, false, false, 1},
+        {true, followLight, 0, true, true, 1},
+        {true,
+         followLight | lyricEffectBit(LyricEffect::LongNoteGlow) |
+             lyricEffectBit(LyricEffect::Spotlight) | lyricEffectBit(LyricEffect::PopIn),
+         spectrumEffectBit(SpectrumEffect::Glow), true, true, 1},
+        {false, 0, 0, false, false, 0},
+    }};
+    if (preset < 0 || preset >= static_cast<int>(presets.size()))
+        return;
+    const Preset& value = presets[static_cast<size_t>(preset)];
+    // 预设不包含星尘跟唱，不会与辅助歌词或逐字浮波产生互斥。
+    settings_.lyricEffects_ = value.lyricEffects;
+    settings_.spectrumEffects_ = value.spectrumEffects;
+    settings_.frameRate_ = value.frameRate;
+    settings_.hoverPlaybackControls_ = true;
+    settings_.hoverControlStyle_ =
+        value.mediaCard ? HoverControlStyle::Popup : HoverControlStyle::Inline;
+    settings_.songToastEnabled_ = value.songToast;
+    settings_.spectrumOn_ = value.spectrum;
+    if (settings_.spectrumOn_)
+        taskbarSpectrumSuppressedForNoSpace_ = false;
+    syncSpectrumWithMode();
+    logSettingInt(L"onboarding-preset", preset);
+    commitAppearanceSettings();
+}
+
+std::optional<AiTrackMatchOptions> App::aiTrackMatchOptions(const SmtcSnapshot& snap,
+                                                            bool identifyFirst) {
+    if (!settings_.aiTrackMatchEnabled_ || !aiServiceActive() ||
+        (identifyFirst && !aiTrackMatchIdentifiesFirst(snap)))
+        return std::nullopt;
+    AiTrackMatchOptions options;
+    options.service = {settings_.aiBaseUrl_, settings_.aiModel_, {}};
+    if (!ai_secondary::loadApiKey(options.service.apiKey)) {
+        aiApiKeyConfigured_ = false;
+        refreshSettingsDialog(true);
+        return std::nullopt;
+    }
+    options.cacheDir = aiTrackMatchCacheDir();
+    return options;
+}
+
+std::wstring App::aiSecondaryCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\ai_secondary_lyrics";
+}
+
+std::wstring App::aiTrackMatchCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\ai_track_match";
+}
+
+std::wstring App::aiSyllableTimingCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\ai_syllable_timing";
+}
+
+std::wstring App::aiEasterEggsCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\ai_easter_eggs";
+}
+
+std::vector<fluent::FluentMenuItem> App::aiTranslationStyleMenuItems(int idBase) const {
+    std::vector<fluent::FluentMenuItem> items;
+    for (int i = 0; i < kAiTranslationStyleCount; ++i) {
+        fluent::FluentMenuItem item;
+        item.id = idBase + i;
+        item.text = aiTranslationStyleLabel(static_cast<AiTranslationStyle>(i));
+        item.checked = static_cast<int>(settings_.aiTranslationStyle_) == i;
+        items.push_back(std::move(item));
+    }
+    return items;
+}
+
+void App::showAiTranslationStyleMenu() {
+    if (!settingsDialog || !settingsDialog->isOpen())
+        return;
+    POINT pt{};
+    GetCursorPos(&pt);
+    fluent::FluentMenu::show(settingsDialog->hwnd(), pt, aiTranslationStyleMenuItems(1),
+                             [this](int cmd) { applyAiTranslationStyle(cmd - 1); });
+}
+
+bool App::aiServiceConfigured() const {
+    return !settings_.aiBaseUrl_.empty() && !settings_.aiModel_.empty() && aiApiKeyConfigured_;
+}
+
+bool App::aiServiceActive() const {
+    return settings_.aiServiceEnabled_ && aiServiceConfigured();
+}
+
+ManualSearchAiSettings App::manualSearchAiSettings() const {
+    ManualSearchAiSettings value;
+    value.serviceConfigured = aiServiceActive();
+    value.secondaryEnabled = settings_.aiSecondaryEnabled_ && value.serviceConfigured;
+    value.trackMatchEnabled = settings_.aiServiceEnabled_ && settings_.aiTrackMatchEnabled_;
+    value.style = settings_.aiTranslationStyle_;
+    return value;
+}
+
+std::optional<ManualSearchAiService> App::manualSearchAiService() {
+    if (!aiServiceActive())
+        return std::nullopt;
+    ManualSearchAiService value;
+    value.service = {settings_.aiBaseUrl_, settings_.aiModel_, {}};
+    if (!ai_secondary::loadApiKey(value.service.apiKey)) {
+        aiApiKeyConfigured_ = false;
+        refreshSettingsDialog(true);
+        return std::nullopt;
+    }
+    value.secondaryCacheDir = aiSecondaryCacheDir();
+    value.trackMatchCacheDir = aiTrackMatchCacheDir();
+    return value;
+}
+
+bool App::aiSecondaryAvailable() const {
+    return settings_.aiSecondaryEnabled_ && aiServiceActive();
+}
+
+SecondaryVersion App::aiSecondaryVersion(AiSecondaryKind kind, AiTranslationStyle style) const {
+    if (kind == AiSecondaryKind::Romanization)
+        return {.ai = true};
+    return {true, style};
+}
+
+bool App::aiSecondaryOffered(AiSecondaryKind kind) const {
+    return aiSecondaryAvailable() && playback_.aiSecondaryApplicable(kind);
+}
+
+bool App::alwaysAiTranslationApplies() const {
+    return aiSecondaryAvailable() && settings_.aiAlwaysTranslate_ &&
+           !playback_.state().currentLyricsFromManual_;
+}
+
+SecondaryVersion App::effectiveSecondaryVersion(AiSecondaryKind kind) const {
+    if (!settings_.aiServiceEnabled_ || !settings_.aiSecondaryEnabled_)
+        return {};
+    if (const auto& choice = playback_.secondaryChoice(kind))
+        return *choice;
+    if (kind == AiSecondaryKind::Translation && alwaysAiTranslationApplies())
+        return aiSecondaryVersion(kind, settings_.aiTranslationStyle_);
+    return {};
+}
+
+void App::syncAiSecondary(bool userInitiated) {
+    bool started = false;
+    std::optional<AiServiceConfig> service;
+    for (const auto kind : {AiSecondaryKind::Translation, AiSecondaryKind::Romanization}) {
+        const SecondaryVersion target = effectiveSecondaryVersion(kind);
+        if (!target.ai || !playback_.aiSecondaryApplicable(kind)) {
+            playback_.showSourceSecondary(kind);
+            continue;
+        }
+        if (playback_.shownSecondary(kind) == target) {
+            playback_.cancelAiSecondary(kind);
+            continue;
+        }
+        // 只为正在显示的一类发起请求；另一类在切换显示时再同步，避免无用请求。
+        const bool displayed = settings_.secondaryLyricEnabled_ &&
+                               settings_.preferRomanization_ ==
+                                   (kind == AiSecondaryKind::Romanization);
+        if (!displayed || !aiServiceActive())
+            continue;
+        if (!service) {
+            service = AiServiceConfig{settings_.aiBaseUrl_, settings_.aiModel_, {}};
+            if (!ai_secondary::loadApiKey(service->apiKey)) {
+                aiApiKeyConfigured_ = false;
+                service.reset();
+                refreshSettingsDialog(true);
+                continue;
+            }
+        }
+        started = playback_.requestAiSecondary(kind, *service, target, aiSecondaryCacheDir(),
+                                               userInitiated) ||
+                  started;
+    }
+    if (started)
+        refreshSettingsDialog(true);
+}
+
+void App::chooseSecondaryVersion(AiSecondaryKind kind, const SecondaryVersion& version) {
+    const bool translation = kind == AiSecondaryKind::Translation;
+    runtime_log::writef(L"[action][menu] secondary-version kind=%ls ai=%d style=%S",
+                        translation ? L"translation" : L"romanization", version.ai ? 1 : 0,
+                        aiTranslationStyleCode(version.style));
+    if (translation && version.ai && alwaysAiTranslationApplies()) {
+        // 「始终使用 AI 翻译」生效时，菜单中的 AI 版本与设置同步。
+        playback_.setSecondaryChoice(kind, std::nullopt);
+        if (settings_.aiTranslationStyle_ != version.style) {
+            settings_.aiTranslationStyle_ = version.style;
+            runtime_log::writef(L"[settings] ai-translation-style=%S",
+                                aiTranslationStyleCode(version.style));
+            saveSettings();
+        }
+    } else {
+        playback_.setSecondaryChoice(kind, version);
+    }
+    applySecondaryChoice(!translation, true);
+    refreshSettingsDialog(true);
+}
+
+std::wstring App::aiSecondaryStatusText() const {
+    if (!settings_.aiServiceEnabled_ || !settings_.aiSecondaryEnabled_)
+        return {};
+    const auto& translation = playback_.aiSecondaryTask(AiSecondaryKind::Translation);
+    const auto& romanization = playback_.aiSecondaryTask(AiSecondaryKind::Romanization);
+    if (translation.pending)
+        return std::wstring(L"正在生成 AI 翻译（") +
+               aiTranslationStyleLabel(translation.version.style) + L"）…";
+    if (romanization.pending)
+        return L"正在生成 AI 罗马音…";
+    const auto kind = settings_.preferRomanization_ ? AiSecondaryKind::Romanization
+                                                    : AiSecondaryKind::Translation;
+    const auto& selected = settings_.preferRomanization_ ? romanization : translation;
+    if (selected.failed && selected.version == effectiveSecondaryVersion(kind))
+        return L"AI 补全失败：" + selected.error;
+    return {};
+}
+
+void App::editAiServiceField(int field) {
+    aiServiceFieldDialog_.reset();
+    auto dialog = std::make_unique<IdleAppNameDialog>();
+    HWND parent = settingsDialog ? settingsDialog->hwnd() : trayHwnd;
+    bool created = false;
+    if (field == 0) {
+        created = dialog->create(GetModuleHandleW(nullptr), parent, settings_.aiBaseUrl_,
+                                 L"设置 AI 接口地址",
+                                 L"填写服务商提供的 OpenAI 兼容接口 Base URL",
+                                 L"输入接口地址", 512);
+    } else {
+        created = dialog->create(GetModuleHandleW(nullptr), parent, std::wstring(),
+                                 L"设置 AI API Key", L"保存在 Windows 凭据管理器；留空可清除",
+                                 L"输入 API Key", 512);
+    }
+    if (!created)
+        return;
+    dialog->setApplyCallback([this, field](const std::wstring& text) {
+        const size_t begin = text.find_first_not_of(L" \t\r\n");
+        const std::wstring value =
+            begin == std::wstring::npos
+                ? std::wstring()
+                : text.substr(begin, text.find_last_not_of(L" \t\r\n") - begin + 1);
+        if (field == 0) {
+            settings_.aiBaseUrl_ = value;
+            runtime_log::writef(L"[settings] ai-base-url=%s", value.c_str());
+            saveSettings();
+        } else {
+            ai_secondary::saveApiKey(value);
+            std::wstring stored;
+            aiApiKeyConfigured_ = ai_secondary::loadApiKey(stored);
+            runtime_log::writef(L"[settings] ai-api-key configured=%d", aiApiKeyConfigured_ ? 1 : 0);
+        }
+        resetAiServiceStatus();
+        playback_.clearAiSyllables();
+        playback_.clearAiEasterEggs();
+        syncAiSecondary(true);
+        syncAiSyllables();
+        syncAiEasterEggs();
+        refreshSettingsDialog(true);
+    });
+    aiServiceFieldDialog_ = std::move(dialog);
+    aiServiceFieldDialog_->show();
+}
+
+void App::resetAiServiceStatus() {
+    ++aiConnectionTestRevision_;
+    aiConnectionTesting_ = false;
+    aiConnectionStatus_.clear();
+    ++aiModelListRevision_;
+    aiModelsLoading_ = false;
+    aiModelStatus_.clear();
+}
+
+void App::fetchAiModels() {
+    if (!settings_.aiServiceEnabled_ || aiModelsLoading_ || settings_.aiBaseUrl_.empty() ||
+        !aiApiKeyConfigured_)
+        return;
+    AiServiceConfig service{settings_.aiBaseUrl_, {}, {}};
+    if (!ai_secondary::loadApiKey(service.apiKey)) {
+        aiApiKeyConfigured_ = false;
+        refreshSettingsDialog(true);
+        return;
+    }
+    GetCursorPos(&aiModelMenuPoint_);
+    aiModelsLoading_ = true;
+    aiModelStatus_ = L"正在获取模型列表…";
+    const uint64_t revision = ++aiModelListRevision_;
+    playback_.listAiModelsAsync(
+        std::move(service), [window = appMessageHwnd_, revision](AiModelListResult result) {
+            auto* payload = new AiModelListPayload{revision, std::move(result)};
+            if (!PostMessageW(window, kMsgAiModelListReady, 0, reinterpret_cast<LPARAM>(payload)))
+                delete payload;
+        });
+    refreshSettingsDialog(true);
+}
+
+void App::onAiModelListReady(std::unique_ptr<AiModelListPayload> payload) {
+    if (!payload || payload->revision != aiModelListRevision_)
+        return;
+    aiModelsLoading_ = false;
+    if (!payload->result.ok) {
+        aiModelStatus_ = L"获取模型列表失败：" + payload->result.error;
+        refreshSettingsDialog(true);
+        return;
+    }
+    aiModelStatus_.clear();
+    refreshSettingsDialog(true);
+    if (!settingsDialog || !settingsDialog->isOpen())
+        return;
+
+    // 保留接口返回顺序。菜单没有滚动能力：总数超过 kMaxItems 时按服务商分组为子菜单，
+    // 单个服务商仍超过上限时再按顺序拆成若干段。
+    constexpr size_t kMaxItems = 20;
+    const auto models =
+        std::make_shared<const std::vector<AiModelInfo>>(std::move(payload->result.models));
+    auto modelItems = [&](const std::vector<size_t>& indices) {
+        std::vector<fluent::FluentMenuItem> items;
+        for (const size_t i : indices) {
+            const AiModelInfo& model = (*models)[i];
+            // 显示名在本级重复时（如多个服务商的同名模型）改用 id 区分。
+            const bool nameUnique =
+                !model.name.empty() &&
+                std::count_if(indices.begin(), indices.end(), [&](size_t other) {
+                    return (*models)[other].name == model.name;
+                }) == 1;
+            fluent::FluentMenuItem item;
+            item.id = static_cast<int>(i) + 1;
+            item.text = nameUnique ? model.name : model.id;
+            item.checked = model.id == settings_.aiModel_;
+            items.push_back(std::move(item));
+        }
+        return items;
+    };
+    auto anySelected = [&](const std::vector<size_t>& indices) {
+        return std::any_of(indices.begin(), indices.end(),
+                           [&](size_t i) { return (*models)[i].id == settings_.aiModel_; });
+    };
+    std::vector<std::pair<std::wstring, std::vector<size_t>>> groups;
+    for (size_t i = 0; i < models->size(); ++i) {
+        const std::wstring& key = (*models)[i].group;
+        auto it = std::find_if(groups.begin(), groups.end(),
+                               [&](const auto& group) { return group.first == key; });
+        if (it == groups.end()) {
+            groups.push_back({key, {}});
+            it = groups.end() - 1;
+        }
+        it->second.push_back(i);
+    }
+    std::vector<fluent::FluentMenuItem> menu;
+    if (models->size() <= kMaxItems || groups.size() <= 1) {
+        std::vector<size_t> all;
+        for (const auto& group : groups)
+            all.insert(all.end(), group.second.begin(), group.second.end());
+        if (all.size() <= kMaxItems) {
+            menu = modelItems(all);
+            groups.clear();
+        }
+    }
+    for (const auto& [key, indices] : groups) {
+        const std::wstring title = key.empty() ? std::wstring(L"其他") : key;
+        const size_t parts = (indices.size() + kMaxItems - 1) / kMaxItems;
+        for (size_t part = 0; part < parts; ++part) {
+            const std::vector<size_t> slice(
+                indices.begin() + static_cast<ptrdiff_t>(part * kMaxItems),
+                indices.begin() + static_cast<ptrdiff_t>(std::min(indices.size(), (part + 1) * kMaxItems)));
+            fluent::FluentMenuItem group;
+            group.text = parts > 1 ? title + L"（" + std::to_wstring(part + 1) + L"）" : title;
+            group.rightText = std::to_wstring(slice.size());
+            group.checked = anySelected(slice);
+            group.submenu = modelItems(slice);
+            menu.push_back(std::move(group));
+        }
+    }
+    fluent::FluentMenu::show(settingsDialog->hwnd(), aiModelMenuPoint_, std::move(menu),
+                             [this, models](int cmd) {
+                                 if (cmd <= 0 || static_cast<size_t>(cmd) > models->size())
+                                     return;
+                                 const std::wstring& model =
+                                     (*models)[static_cast<size_t>(cmd) - 1].id;
+                                 if (model == settings_.aiModel_)
+                                     return;
+                                 settings_.aiModel_ = model;
+                                 runtime_log::writef(L"[settings] ai-model=%s", model.c_str());
+                                 saveSettings();
+                                 ++aiConnectionTestRevision_;
+                                 aiConnectionTesting_ = false;
+                                 aiConnectionStatus_.clear();
+                                 playback_.clearAiSyllables();
+                                 playback_.clearAiEasterEggs();
+                                 syncAiSecondary(true);
+                                 syncAiSyllables();
+                                 syncAiEasterEggs();
+                                 refreshSettingsDialog(true);
+                             });
+}
+
+void App::testAiConnection() {
+    if (aiConnectionTesting_ || !aiServiceActive())
+        return;
+    AiServiceConfig service{settings_.aiBaseUrl_, settings_.aiModel_, {}};
+    if (!ai_secondary::loadApiKey(service.apiKey)) {
+        aiApiKeyConfigured_ = false;
+        refreshSettingsDialog(true);
+        return;
+    }
+    aiConnectionTesting_ = true;
+    aiConnectionStatus_ = L"正在测试连接…";
+    const uint64_t revision = ++aiConnectionTestRevision_;
+    playback_.testAiConnectionAsync(
+        std::move(service), [window = appMessageHwnd_, revision](AiConnectionResult result) {
+            auto* payload = new AiConnectionTestPayload{revision, std::move(result)};
+            if (!PostMessageW(window, kMsgAiConnectionTestReady, 0,
+                              reinterpret_cast<LPARAM>(payload)))
+                delete payload;
+        });
+    refreshSettingsDialog(true);
+}
+
+void App::onAiConnectionTestReady(std::unique_ptr<AiConnectionTestPayload> payload) {
+    if (!payload || payload->revision != aiConnectionTestRevision_)
+        return;
+    aiConnectionTesting_ = false;
+    aiConnectionStatus_ = payload->result.ok ? payload->result.message
+                                             : L"连接失败：" + payload->result.message;
+    refreshSettingsDialog(true);
 }
 
 void App::applyQqLocalLyricsEnabled(bool on) {
@@ -1166,6 +1962,10 @@ void App::loadSettings() {
         return;
     settingsPath_ = dir + L"\\settings.json";
     idle_.initializeCredentials();
+    {
+        std::wstring apiKey;
+        aiApiKeyConfigured_ = ai_secondary::loadApiKey(apiKey);
+    }
     settings_.logDirectory_ = runtime_log::RuntimeLogger::defaultDirectory();
     bool migrateLegacyLogDirectory = false;
     playback_.lyricProvider().setManualOverrideDir(dir + L"\\manual_lyrics");
@@ -1174,8 +1974,10 @@ void App::loadSettings() {
     fluent::setThemeModes(settings_.taskbarThemeMode_, settings_.windowThemeMode_);
     try {
         auto loaded = settings_store::load(std::filesystem::path(settingsPath_));
-        if (loaded.status == settings_store::LoadStatus::Missing)
+        if (loaded.status == settings_store::LoadStatus::Missing) {
+            onboardingPending_ = true;
             return;
+        }
         if (loaded.status == settings_store::LoadStatus::OpenError) {
             showSettingsError(L"load-open",
                               L"无法打开设置文件，可能是权限不足或文件正被其他程序占用。\n\n"
@@ -1309,12 +2111,21 @@ LRESULT CALLBACK App::updatePromptWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp
     auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(h, GWLP_USERDATA));
     if (!app)
         return DefWindowProcW(h, msg, wp, lp);
+    if (LRESULT result = 0;
+        h == app->updatePromptHwnd_ && app->updatePromptCaption_.handle(msg, wp, lp, result))
+        return result;
 
     switch (msg) {
     case WM_CREATE:
         app->updatePromptBackdrop_ = fluent::styleDialogWindow(h);
         app->updatePromptSurface_.initialize(h, app->updatePromptBackdrop_);
+        app->updatePromptCaption_.attach(h, app->updatePromptSurface_, WS_CAPTION | WS_SYSMENU,
+                                         WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE, {});
+        app->updatePromptCaption_.setTitle(settings_icon::Kind::Download,
+                                           app->updatePromptPreview_ ? L"发现新版本（预览）"
+                                                                     : L"发现新版本");
         app->layoutUpdatePrompt();
+        app->updatePromptCaption_.update(app->updatePromptBackdrop_);
         return 0;
     case WM_SIZE:
         app->layoutUpdatePrompt();
@@ -1331,6 +2142,8 @@ LRESULT CALLBACK App::updatePromptWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp
     case WM_THEMECHANGED:
         app->updatePromptBackdrop_ = fluent::restyleDialogWindow(h, app->updatePromptBackdrop_);
         app->updatePromptSurface_.setBackdrop(app->updatePromptBackdrop_);
+        app->updatePromptCaption_.update(app->updatePromptBackdrop_);
+        app->layoutUpdatePrompt();
         app->updatePromptSurface_.invalidate();
         return 0;
     case WM_PAINT: {
@@ -1426,6 +2239,7 @@ LRESULT CALLBACK App::updatePromptWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp
         app->updatePromptHwnd_ = nullptr;
         app->updatePromptHoverId_ = 0;
         app->updatePromptPressedId_ = 0;
+        app->updatePromptPreview_ = false;
         app->updatePromptLatestVersion_.clear();
         return 0;
     }
@@ -1433,16 +2247,23 @@ LRESULT CALLBACK App::updatePromptWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp
 }
 
 const LyricAppearance& App::currentLyricAppearance() const {
+    return lyricAppearanceForTheme(fluent::isDarkMode(fluent::ThemeTarget::Taskbar));
+}
+
+const LyricAppearance& App::lyricAppearanceForTheme(bool dark) const {
     if (settings_.lyricAppearanceGlobal_)
         return settings_.globalLyricAppearance_;
-    return fluent::isDarkMode(fluent::ThemeTarget::Taskbar) ? settings_.darkLyricAppearance_
-                                                            : settings_.lightLyricAppearance_;
+    return dark ? settings_.darkLyricAppearance_ : settings_.lightLyricAppearance_;
 }
 
 COLORREF App::effectivePlayedColor() const {
+    return effectivePlayedColor(currentLyricAppearance());
+}
+
+COLORREF App::effectivePlayedColor(const LyricAppearance& appearance) const {
     return (settings_.lyricFollowAlbum_ && playback_.state().hasAlbumColor_)
                ? playback_.state().albumColor_
-               : currentLyricAppearance().played;
+               : appearance.played;
 }
 
 COLORREF App::effectiveFloatingCardBackgroundColor() const {
@@ -1481,7 +2302,34 @@ void App::setAutoCheckOnStartup(bool enabled) {
     if (settings_.autoCheckOnStartup_ == enabled)
         return;
     settings_.autoCheckOnStartup_ = enabled;
-    runtime_log::writef(L"[action][update] auto-check-on-startup=%s", enabled ? L"on" : L"off");
+    runtime_log::writef(L"[action][update] auto-check=%s", enabled ? L"on" : L"off");
+    if (startupUpdateCheck_)
+        startupUpdateCheck_->setEnabled(enabled);
+    saveSettings();
+}
+
+void App::setUseSystemUpdateNotification(bool useSystem) {
+    if (settings_.useSystemUpdateNotification_ == useSystem)
+        return;
+    settings_.useSystemUpdateNotification_ = useSystem;
+    runtime_log::writef(L"[action][update] notify-style=%s", useSystem ? L"system" : L"dialog");
+    saveSettings();
+}
+
+void App::applyUpdateCheckPersistedState(const StartupUpdateCheck::PersistedState& state) {
+    if (settings_.updateLastCheckUnixSec_ == state.lastCheckUnixSec &&
+        settings_.updateGithubEtag_ == state.githubEtag &&
+        settings_.updateGithubEtagVersion_ == state.githubEtagVersion &&
+        settings_.updateGiteeEtag_ == state.giteeEtag &&
+        settings_.updateGiteeEtagVersion_ == state.giteeEtagVersion &&
+        settings_.skippedUpdateVersion_ == state.skippedVersion)
+        return;
+    settings_.updateLastCheckUnixSec_ = state.lastCheckUnixSec;
+    settings_.updateGithubEtag_ = state.githubEtag;
+    settings_.updateGithubEtagVersion_ = state.githubEtagVersion;
+    settings_.updateGiteeEtag_ = state.giteeEtag;
+    settings_.updateGiteeEtagVersion_ = state.giteeEtagVersion;
+    settings_.skippedUpdateVersion_ = state.skippedVersion;
     saveSettings();
 }
 
@@ -1525,7 +2373,7 @@ SettingsState App::currentSettingsState() const {
     const bool editingHasTaskbar =
         editingDisplayIt != displays.end() ? (editingDisplayIt->taskbarWindow != nullptr) : true;
     const bool editingVertical =
-        editingHost ? editingHost->isVerticalTaskbar()
+        editingHost ? editingHost->isVerticalSystemTaskbar()
                     : (editingDisplayIt != displays.end()
                            ? (editingDisplayIt->taskbarWindow && !editingDisplayIt->horizontalTaskbar)
                            : vertical);
@@ -1536,7 +2384,8 @@ SettingsState App::currentSettingsState() const {
                 continue;
             const auto profile = monitorSettingsForDisplay(display);
             if (profile.enabled &&
-                (profile.viewMode == TaskbarViewMode::AppBar || display.taskbarWindow != nullptr))
+                (!display_rules::viewModeNeedsTaskbar(profile.viewMode) ||
+                 display.taskbarWindow != nullptr))
                 ++otherEnabledCount;
         }
     }
@@ -1551,11 +2400,26 @@ SettingsState App::currentSettingsState() const {
     st.editingMonitorVertical = editingVertical;
     st.anyEmbeddedHostActive = anyEmbeddedHostConfigured();
     st.anyHorizontalEmbeddedHostActive = anyHorizontalEmbeddedHostConfigured();
+    st.anyAlignmentEditableHostActive = anyAlignmentEditableHostConfigured();
+    st.spectrumHostAvailable = editingProfile.viewMode != TaskbarViewMode::Floating;
     st.taskbarViewMode = static_cast<int>(editingProfile.viewMode);
     st.songTransitionEnabled = settings_.songTransitionEnabled_;
     st.taskbarMonitorLabel = taskbarMonitorLabel();
     st.mediaSessionAlive = monitor.snapshot().sessionAlive;
     st.appBarEdge = editingProfile.appBarEdge == AppBarEdge::Bottom ? 1 : 0;
+    st.floatingStyle = editingProfile.floating.style == FloatingStyle::Capsule ? 1 : 0;
+    st.floatingCapsuleAutoHide = editingProfile.floating.capsuleAutoHide;
+    st.floatingCapsuleVertical = editingProfile.floating.capsuleVertical;
+    st.floatingInvertBackground = editingProfile.floating.invertBackground;
+    st.floatingBarScale = editingProfile.floating.barScalePercent;
+    st.embeddedWidthPercent = editingProfile.embeddedWidthPercent;
+    st.embeddedVerticalLengthPercent = editingProfile.embeddedVerticalLengthPercent;
+    st.floatingBackgroundOpacity = editingProfile.floating.style == FloatingStyle::Capsule
+                                       ? editingProfile.floating.capsuleBackgroundOpacity
+                                       : editingProfile.floating.barBackgroundOpacity;
+    st.floatingTopmost = editingProfile.floating.topmost;
+    st.floatingIgnoreFullscreen = editingProfile.floating.ignoreFullscreenRenderMode;
+    st.floatingLocked = editingProfile.floating.locked;
     st.immersiveBackgroundBlur = editingProfile.immersiveBackgroundBlur;
     st.dockBackgroundBlur = editingProfile.dockBackgroundBlur;
     st.immersiveBackgroundAdjustment = editingProfile.immersiveBackgroundAdjustment;
@@ -1593,15 +2457,15 @@ SettingsState App::currentSettingsState() const {
     st.songInfoVisible = view.songInfoVisible;
     st.albumCoverVisible = settings_.albumCoverVisible_;
     st.platformIconVisible = settings_.platformIconVisible_;
-    st.coverEffectVinyl = settings_.albumCoverEffect_ == AlbumCoverEffect::Vinyl;
-    st.spectrumOn = vertical ? false : settings_.spectrumOn_;
-    st.spectrumStyle = spectrumStyleIndex(view.spectrumStyle);
+    st.coverEffect = settings_.albumCoverEffect_;
+    st.spectrumOn = settings_.spectrumOn_;
+    st.spectrumStyle = spectrumStyleIndex(settings_.spectrumStyle_);
     st.spectrumColor = settings_.spectrumColor_;
-    st.spectrumCustomColor = view.spectrumColor.customized;
-    st.spectrumFollowAlbum = view.spectrumColor.followAlbum;
-    st.spectrumGradient = view.spectrumGradient;
+    st.spectrumCustomColor = settings_.spectrumCustomColor_;
+    st.spectrumFollowAlbum = settings_.spectrumFollowAlbum_;
+    st.spectrumGradient = settings_.spectrumGradient_;
     st.spectrumEffects = settings_.spectrumEffects_;
-    st.spectrumBackground = vertical ? false : settings_.spectrumBackground_;
+    st.spectrumBackground = settings_.spectrumBackground_;
     st.spectrumOpacity = settings_.spectrumOpacity_;
     st.progressBackground = settings_.progressBackground_;
     st.progressBackgroundOpacity = settings_.progressBackgroundOpacity_;
@@ -1645,11 +2509,33 @@ SettingsState App::currentSettingsState() const {
     st.secondaryEnabled =
         view.secondaryLyricMode.translation || view.secondaryLyricMode.romanization;
     st.preferRomanization = settings_.preferRomanization_;
+    const bool aiSecondaryPossible = aiSecondaryOffered(AiSecondaryKind::Translation) ||
+                                     aiSecondaryOffered(AiSecondaryKind::Romanization);
     st.secondaryAvailability =
         playback_.state().lyricLoading_ ? SecondaryLyricAvailability::Loading
-        : (!playback_.state().currentHasTranslation_ && !playback_.state().currentHasRomanization_)
+        : (!playback_.state().currentHasTranslation_ &&
+           !playback_.state().currentHasRomanization_ && !aiSecondaryPossible)
             ? SecondaryLyricAvailability::Unavailable
             : SecondaryLyricAvailability::Available;
+    st.secondaryAiStatus = aiSecondaryStatusText();
+    st.aiServiceEnabled = settings_.aiServiceEnabled_;
+    st.aiSecondaryEnabled = settings_.aiSecondaryEnabled_;
+    st.aiTranslationStyle = static_cast<int>(settings_.aiTranslationStyle_);
+    st.aiAlwaysTranslate = settings_.aiAlwaysTranslate_;
+    st.aiTrackMatchEnabled = settings_.aiTrackMatchEnabled_;
+    st.aiSyllableTimingEnabled = settings_.aiSyllableTimingEnabled_;
+    st.aiEasterEggsEnabled = settings_.aiEasterEggsEnabled_;
+    st.aiTrackMatchFirstPlayers = settings_.aiTrackMatchFirstPlayers_;
+    prepareGenericSmtcRuleIcons(st.aiTrackMatchFirstPlayers);
+    st.aiBaseUrl = settings_.aiBaseUrl_;
+    st.aiModel = settings_.aiModel_;
+    st.aiModelsLoading = aiModelsLoading_;
+    st.aiModelStatus = aiModelStatus_;
+    st.aiApiKeyConfigured = aiApiKeyConfigured_;
+    st.aiConnectionTesting = aiConnectionTesting_;
+    st.aiConnectionStatus = aiConnectionStatus_;
+    st.cacheCleanupRunning = cacheCleanupRunning_;
+    st.cacheCleanupStatus = cacheCleanupStatus_;
     st.qqLocalLyricsEnabled = settings_.qqLocalLyricsEnabled_;
     st.qqLocalLyricsPersistOrder = settings_.qqLocalLyricsPersistOrder_;
     st.qqLocalLyricsPath = settings_.qqLocalLyricsPath_;
@@ -1685,10 +2571,8 @@ SettingsState App::currentSettingsState() const {
 
 SettingsActions App::buildSettingsActions() {
     SettingsActions act;
-    act.onOpenDocs = [] {
-        ShellExecuteW(nullptr, L"open", L"https://www.taskbar-lyrics.top/docs.html", nullptr,
-                      nullptr, SW_SHOWNORMAL);
-    };
+    act.onOpenDocs = [this] { openDocsPage(); };
+    act.onOpenOnboarding = [this] { showOnboarding(); };
     act.onOpenFeedback = [] {
         ShellExecuteW(nullptr, L"open", L"https://www.taskbar-lyrics.top/feedback.html", nullptr,
                       nullptr, SW_SHOWNORMAL);
@@ -1714,13 +2598,27 @@ SettingsActions App::buildSettingsActions() {
     act.onSongInfoVisible = [this](bool on) { applySongInfoVisible(on); };
     act.onAlbumCoverVisible = [this](bool on) { applyAlbumCoverVisible(on); };
     act.onPlatformIconVisible = [this](bool on) { applyPlatformIconVisible(on); };
-    act.onCoverEffectVinyl = [this](bool vinyl) { applyCoverEffect(vinyl); };
+    act.onCoverEffect = [this](AlbumCoverEffect effect) { applyCoverEffect(effect); };
     act.onTaskbarViewMode = [this](int mode) { applyTaskbarViewMode(mode); };
     act.onSongTransitionEnabled = [this](bool on) { applySongTransitionEnabled(on); };
     act.onChooseTaskbarMonitor = [this] { showTaskbarMonitorMenu(); };
     act.onMonitorEnabled = [this](bool on) { applyMonitorEnabled(on); };
     act.onApplyMonitorSettingsToAll = [this] { applyMonitorSettingsToAll(); };
     act.onAppBarEdge = [this](int edge) { applyAppBarEdge(edge); };
+    act.onFloatingStyle = [this](int style) { applyFloatingStyle({}, style); };
+    act.onFloatingCapsuleAutoHide = [this](bool on) { applyFloatingCapsuleAutoHide({}, on); };
+    act.onFloatingCapsuleVertical = [this](int orientation) {
+        applyFloatingCapsuleVertical({}, orientation == 1);
+    };
+    act.onFloatingInvertBackground = [this](bool on) { applyFloatingInvertBackground({}, on); };
+    act.onFloatingTopmost = [this](bool on) { applyFloatingTopmost({}, on); };
+    act.onFloatingIgnoreFullscreen = [this](bool on) { applyFloatingIgnoreFullscreen({}, on); };
+    act.onFloatingBarScale = [this](int percent) { applyFloatingBarScale(percent); };
+    act.onEmbeddedLength = [this](int percent) { applyEmbeddedLength(percent); };
+    act.onFloatingBackgroundOpacity = [this](int percent) {
+        applyFloatingBackgroundOpacity(percent);
+    };
+    act.onFloatingLocked = [this](bool on) { applyFloatingLocked({}, on); };
     act.onImmersiveBackgroundBlur = [this](int percent) { applyImmersiveBackgroundBlur(percent); };
     act.onDockBackgroundBlur = [this](int percent) { applyDockBackgroundBlur(percent); };
     act.onImmersiveBackgroundAdjustment = [this](int mode) {
@@ -1763,6 +2661,8 @@ SettingsActions App::buildSettingsActions() {
         settings_.simulateWordByWordLyrics_ = on;
         logSettingBool(L"simulate-word-by-word-lyrics", on);
         commitAppearanceSettings();
+        syncAiSyllables();
+        syncAiEasterEggs();
     };
     act.onSpectrumEffect = [this](int effect, bool on) { applySpectrumEffect(effect, on); };
     act.onSpectrumBackground = [this](bool on) { applySpectrumBackground(on); };
@@ -1822,6 +2722,18 @@ SettingsActions App::buildSettingsActions() {
     act.onIdleQuoteAlignment = [this](int a) { applyIdleQuoteAlignment(a); };
     act.onSecondaryEnabled = [this](bool on) { applySecondaryEnabled(on); };
     act.onPreferRomanization = [this](bool on) { applyPreferRomanization(on); };
+    act.onAiServiceEnabled = [this](bool on) { applyAiServiceEnabled(on); };
+    act.onAiSecondaryEnabled = [this](bool on) { applyAiSecondaryEnabled(on); };
+    act.onPickAiTranslationStyle = [this] { showAiTranslationStyleMenu(); };
+    act.onAiAlwaysTranslate = [this](bool on) { applyAiAlwaysTranslate(on); };
+    act.onAiTrackMatchEnabled = [this](bool on) { applyAiTrackMatchEnabled(on); };
+    act.onAiSyllableTimingEnabled = [this](bool on) { applyAiSyllableTimingEnabled(on); };
+    act.onAiEasterEggsEnabled = [this](bool on) { applyAiEasterEggsEnabled(on); };
+    act.onEditAiBaseUrl = [this] { editAiServiceField(0); };
+    act.onPickAiModel = [this] { fetchAiModels(); };
+    act.onEditAiApiKey = [this] { editAiServiceField(1); };
+    act.onTestAiConnection = [this] { testAiConnection(); };
+    act.onClearCache = [this] { showCacheCleanupMenu(); };
     act.onTickTickEnabled = [this](bool on) { applyTickTickEnabled(on); };
     act.onEditTickTickApiToken = [this] { editTickTickApiToken(); };
     act.onTickTickConnect = [this] { idle_.connectTickTick(); };
@@ -1833,8 +2745,18 @@ SettingsActions App::buildSettingsActions() {
     act.onCustomLocalLyricsEnabled = [this](bool on) { applyCustomLocalLyricsEnabled(on); };
     act.onPickCustomLocalLyricsPath = [this] { pickCustomLocalLyricsPath(); };
     act.onCustomLocalLyricsScope = [this](int scope) { applyCustomLocalLyricsScope(scope); };
-    act.onAddCustomLocalLyricsPlayer = [this] { showAddCustomLocalLyricsPlayerMenu(); };
-    act.onRemoveCustomLocalLyricsPlayer = [this](int index) { removeCustomLocalPlayer(index); };
+    act.onAddCustomLocalLyricsPlayer = [this] {
+        showAddPlayerRuleMenu(PlayerRuleList::CustomLocalLyrics);
+    };
+    act.onRemoveCustomLocalLyricsPlayer = [this](int index) {
+        removePlayerRule(PlayerRuleList::CustomLocalLyrics, index);
+    };
+    act.onAddAiTrackMatchFirstPlayer = [this] {
+        showAddPlayerRuleMenu(PlayerRuleList::AiTrackMatchFirst);
+    };
+    act.onRemoveAiTrackMatchFirstPlayer = [this](int index) {
+        removePlayerRule(PlayerRuleList::AiTrackMatchFirst, index);
+    };
     act.onGenericSmtcEnabled = [this](bool on) { applyGenericSmtcEnabled(on); };
     act.onGenericSmtcFilterMode = [this](int mode) { applyGenericSmtcFilterMode(mode); };
     act.onAddGenericSmtcApp = [this] { showAddGenericSmtcAppMenu(); };

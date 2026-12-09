@@ -725,6 +725,42 @@ struct LyricProvider::Impl {
         }
         return ok;
     }
+
+    // 汽水播放时先查原生歌词，再走通用多源在线检索。
+    bool fetchOnlineQuery(const std::wstring& title, const std::wstring& artist,
+                          const std::wstring& album, int64_t durationMs,
+                          std::vector<LyricLine>& out, SongInfo& info, SmtcPlayerType player,
+                          const lyric_detail::LyricRequest& request, bool sodaNativeFirst) {
+        if (sodaNativeFirst &&
+            lyric_detail::fetchSodaLyrics(title, artist, durationMs, out, request, info)) {
+            info.lyricOrigin = LyricOrigin::Soda;
+            return true;
+        }
+        if (request.cancelled())
+            return false;
+        return fetchOnline(title, artist, album, durationMs, out, info, player, request);
+    }
+
+    bool fetchOnlineWithHint(const LyricQueryHint& hint, const std::wstring& title,
+                             const std::wstring& artist, const std::wstring& album,
+                             int64_t durationMs, std::vector<LyricLine>& out, SongInfo& info,
+                             SmtcPlayerType player, const lyric_detail::LyricRequest& request,
+                             bool sodaNativeFirst = false) {
+        if (!hint.title.empty()) {
+            const bool ok = fetchOnlineQuery(hint.title, hint.artist, album, durationMs, out,
+                                             info, player, request, sodaNativeFirst);
+            runtime_log::writef(L"[lyric][source=online][ai-hint] result=%ls query-title=\"%ls\" "
+                                L"query-artist=\"%ls\" lines=%zu",
+                                ok ? L"success" : L"failed", hint.title.c_str(),
+                                hint.artist.c_str(), out.size());
+            if (ok || request.cancelled())
+                return ok;
+            out.clear();
+            info = SongInfo{};
+        }
+        return fetchOnlineQuery(title, artist, album, durationMs, out, info, player, request,
+                                sodaNativeFirst);
+    }
 };
 
 LyricProvider::LyricProvider() : impl_(std::make_unique<Impl>()) {
@@ -738,7 +774,8 @@ void LyricProvider::requestAsync(const std::wstring& title, const std::wstring& 
                                  int64_t durationMs, ReadyCallback cb, RequestSource source,
                                  bool persistOrder, const std::wstring& album,
                                  OrderPreference order,
-                                 const std::wstring& sourceAppUserModelId) {
+                                 const std::wstring& sourceAppUserModelId,
+                                 const LyricQueryHint& hint) {
     // Spotify、椒盐音乐与 Generic 使用带专辑的曲目键走通用多源路径；其它来源沿用 QQ 键。
     const bool sampled = source == RequestSource::Spotify ||
                          source == RequestSource::SaltPlayer ||
@@ -767,7 +804,7 @@ void LyricProvider::requestAsync(const std::wstring& title, const std::wstring& 
     auto done = worker.done;
     worker.thread = std::thread([impl, gen, key, title, artist, album, durationMs,
                                  cb = std::move(cb), sampled, effectiveOrder, persistOrder, done,
-                                 requestPlayer, sourceAppUserModelId]() mutable {
+                                 requestPlayer, sourceAppUserModelId, hint]() mutable {
         DoneFlag flag{done};
         const lyric_detail::LyricRequest request{impl->generation, gen};
         lyric_detail::RequestDiagnosticsScope diagnostics(cb);
@@ -869,8 +906,8 @@ void LyricProvider::requestAsync(const std::wstring& title, const std::wstring& 
             }
             runtime_log::writef(L"[lyric][source=online][%ls] fetching title=\"%ls\" artist=\"%ls\"",
                                 requestSource, title.c_str(), artist.c_str());
-            const bool ok = impl->fetchOnline(title, artist, album, durationMs, result, info,
-                                              player, request);
+            const bool ok = impl->fetchOnlineWithHint(hint, title, artist, album, durationMs,
+                                                      result, info, player, request);
             runtime_log::writef(L"[lyric][source=online][%ls] result=%ls title=\"%ls\" "
                                 L"artist=\"%ls\" lines=%zu",
                                 requestSource, ok ? L"success" : L"failed", title.c_str(),
@@ -926,7 +963,8 @@ void LyricProvider::requestNeteaseAsync(const std::wstring& songId,
                                         const std::wstring& album,
                                         int64_t durationMs, ReadyCallback cb,
                                         OrderPreference order, bool persistOrder,
-                                        const std::wstring& sourceAppUserModelId) {
+                                        const std::wstring& sourceAppUserModelId,
+                                        const LyricQueryHint& hint) {
     runtime_log::writef(L"[lyric][request][Netease] songid=\"%ls\" title=\"%ls\" "
                         L"artist=\"%ls\" duration=%lldms",
                         songId.c_str(), title.c_str(), artist.c_str(),
@@ -940,7 +978,7 @@ void LyricProvider::requestNeteaseAsync(const std::wstring& songId,
     auto done = worker.done;
     worker.thread = std::thread([impl, gen, key, songId, title, artist, album, durationMs,
                                  cb = std::move(cb), order, persistOrder, done,
-                                 sourceAppUserModelId]() mutable {
+                                 sourceAppUserModelId, hint]() mutable {
         DoneFlag flag{done};
         const lyric_detail::LyricRequest request{impl->generation, gen};
         lyric_detail::RequestDiagnosticsScope diagnostics(cb);
@@ -1024,8 +1062,8 @@ void LyricProvider::requestNeteaseAsync(const std::wstring& songId,
             runtime_log::writef(L"[lyric][source=netease] result=%s songid=\"%ls\" lines=%zu",
                                 ok ? L"success" : L"failed", songId.c_str(), result.size());
             if (!ok) {
-                ok = impl->fetchOnline(title, artist, album, durationMs, result, info,
-                                       SmtcPlayerType::NetEase, request);
+                ok = impl->fetchOnlineWithHint(hint, title, artist, album, durationMs, result,
+                                               info, SmtcPlayerType::NetEase, request);
             }
             return ok;
         };
@@ -1060,6 +1098,61 @@ void LyricProvider::requestNeteaseAsync(const std::wstring& songId,
         }
         if (cb)
             cb(LyricResult{ok, std::move(result), std::move(info), localHit, false, fromCache});
+    });
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->sweepFinished();
+    impl_->workers.push_back(std::move(worker));
+}
+
+void LyricProvider::requestOnlineQueryAsync(SmtcPlayerType player, const std::wstring& title,
+                                            const std::wstring& artist,
+                                            const std::wstring& album, int64_t durationMs,
+                                            const std::wstring& neteaseSongId,
+                                            const std::wstring& queryTitle,
+                                            const std::wstring& queryArtist, ReadyCallback cb) {
+    // 与各播放器首次请求使用的缓存键保持一致，重载歌词时可直接命中重试结果。
+    const std::wstring key =
+        player == SmtcPlayerType::SaltPlayer ? makeSaltPlayerKey(title, artist, album, durationMs)
+        : player == SmtcPlayerType::Spotify  ? makeSpotifyKey(title, artist, album, durationMs)
+        : player == SmtcPlayerType::Generic  ? makeGenericKey(title, artist, album, durationMs)
+        : player == SmtcPlayerType::NetEase
+            ? (neteaseSongId.empty()
+                   ? L"netease|" + makeKey(title, artist, durationMs) + L'|' + album
+                   : L"netease|" + neteaseSongId)
+        : player == SmtcPlayerType::Soda ? L"soda|" + makeKey(title, artist, durationMs)
+                                         : makeKey(title, artist, durationMs);
+    runtime_log::writef(L"[lyric][request][ai-match] title=\"%ls\" artist=\"%ls\" "
+                        L"query-title=\"%ls\" query-artist=\"%ls\" duration=%lldms",
+                        title.c_str(), artist.c_str(), queryTitle.c_str(), queryArtist.c_str(),
+                        static_cast<long long>(durationMs));
+    const uint64_t gen = ++impl_->generation;
+    Impl* impl = impl_.get();
+    Impl::Worker worker;
+    auto done = worker.done;
+    worker.thread = std::thread([impl, gen, key, player, album, durationMs, queryTitle,
+                                 queryArtist, cb = std::move(cb), done]() mutable {
+        DoneFlag flag{done};
+        const lyric_detail::LyricRequest request{impl->generation, gen};
+        lyric_detail::RequestDiagnosticsScope diagnostics(cb);
+        std::vector<LyricLine> result;
+        SongInfo info;
+        // 汽水首次请求优先原生歌词，重试保持同一顺序以沿用试听片段对齐。
+        const bool ok = impl->fetchOnlineQuery(queryTitle, queryArtist, album, durationMs, result,
+                                               info, player, request,
+                                               player == SmtcPlayerType::Soda);
+        runtime_log::writef(L"[lyric][source=online][ai-match] result=%ls query-title=\"%ls\" "
+                            L"query-artist=\"%ls\" lines=%zu",
+                            ok ? L"success" : L"failed", queryTitle.c_str(),
+                            queryArtist.c_str(), result.size());
+        {
+            std::lock_guard<std::mutex> lk(impl->mtx);
+            if (request.cancelled())
+                return;
+            if (ok)
+                impl->cachePut(key, CacheEntry{result, info});
+        }
+        if (cb)
+            cb(LyricResult{ok, std::move(result), std::move(info)});
     });
     std::lock_guard<std::mutex> lk(impl_->mtx);
     impl_->sweepFinished();
@@ -1386,7 +1479,8 @@ void LyricProvider::fetchLyricAsync(const SearchCandidate& cand, FetchCallback c
 void LyricProvider::requestSodaAsync(const std::wstring& title, const std::wstring& artist,
                                      const std::wstring& album, int64_t durationMs,
                                      ReadyCallback cb, OrderPreference order, bool persistOrder,
-                                     const std::wstring& sourceAppUserModelId) {
+                                     const std::wstring& sourceAppUserModelId,
+                                     const LyricQueryHint& hint) {
     const std::wstring key = L"soda|" + makeKey(title, artist, durationMs);
     const uint64_t gen = ++impl_->generation;
     Impl* impl = impl_.get();
@@ -1394,7 +1488,7 @@ void LyricProvider::requestSodaAsync(const std::wstring& title, const std::wstri
     auto done = worker.done;
     worker.thread = std::thread([impl, gen, key, title, artist, album, durationMs,
                                  cb = std::move(cb), order, persistOrder, done,
-                                 sourceAppUserModelId]() mutable {
+                                 sourceAppUserModelId, hint]() mutable {
         DoneFlag flag{done};
         const lyric_detail::LyricRequest request{impl->generation, gen};
         lyric_detail::RequestDiagnosticsScope diagnostics(cb);
@@ -1461,15 +1555,9 @@ void LyricProvider::requestSodaAsync(const std::wstring& title, const std::wstri
                     return false;
                 runtime_log::writef(L"[lyric][request][Soda Music] title=\"%ls\" artist=\"%ls\" duration=%lldms",
                                     title.c_str(), artist.c_str(), static_cast<long long>(durationMs));
-                bool ok = lyric_detail::fetchSodaLyrics(title, artist, durationMs, ready.lines,
-                                                        request, ready.info);
-                if (ok)
-                    ready.info.lyricOrigin = LyricOrigin::Soda;
-                if (!ok) {
-                    ok = impl->fetchOnline(title, artist, album, durationMs, ready.lines,
-                                           ready.info, SmtcPlayerType::Soda, request);
-                }
-                return ok;
+                return impl->fetchOnlineWithHint(hint, title, artist, album, durationMs,
+                                                 ready.lines, ready.info, SmtcPlayerType::Soda,
+                                                 request, true);
             };
 
             if (useLocalLyrics) {
@@ -1532,6 +1620,31 @@ void LyricProvider::setManualOverride(const std::wstring& title, const std::wstr
 void LyricProvider::setManualOverrideDir(const std::wstring& dir) {
     std::lock_guard<std::mutex> lk(impl_->mtx);
     impl_->overrideDir = dir;
+}
+
+size_t LyricProvider::onlineCacheCount() const {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    return impl_->cache.size();
+}
+
+size_t LyricProvider::clearOnlineCache() {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    const size_t count = impl_->cache.size();
+    impl_->cache.clear();
+    impl_->lru.clear();
+    impl_->lruIt.clear();
+    return count;
+}
+
+cache_cleanup::FileRule LyricProvider::manualOverrideFileRule() const {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    return {impl_->overrideDir, L"", L".json", L""};
+}
+
+cache_cleanup::FileRule LyricProvider::clearManualOverridesMemory() {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->manualOverrides.clear();
+    return {impl_->overrideDir, L"", L".json", L""};
 }
 
 void LyricProvider::setQqLocalLyricsConfig(bool enabled, const std::wstring& dir) {

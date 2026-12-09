@@ -46,6 +46,7 @@ public:
         };
     }
     std::function<void()> onceCallback(std::function<void()> function);
+    HWND hwnd() const { return window_; }
 
 private:
     struct State;
@@ -60,9 +61,10 @@ private:
 };
 
 // 专用 STA 消息线程；窗口、COM 和绘制资源都必须在该线程创建及释放。
+// role 必须是静态字符串，用于卡死看门狗的登记与日志。
 class UiThread {
 public:
-    UiThread();
+    explicit UiThread(const wchar_t* role);
     ~UiThread();
     UiThread(const UiThread&) = delete;
     UiThread& operator=(const UiThread&) = delete;

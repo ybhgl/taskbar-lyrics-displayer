@@ -1,12 +1,14 @@
 #include "app/application_internal.h"
 #include "lyric/custom_local_lyric_index.h"
 #include "media/player_source.h"
+#include "ui/fluent_chrome.h"
 #include "ui/font_sizes.h"
 namespace lyrics_app {
 void App::refreshSettingsDialog(bool onlyWhenOpen) {
     auto* dialog = settingsDialog.get();
     if (dialog && (!onlyWhenOpen || dialog->isOpen()))
         dialog->updateState(currentSettingsState());
+    refreshOnboarding();
 }
 
 void App::addIdleApp(const std::wstring& path) {
@@ -126,11 +128,11 @@ void App::pickIdleApp() {
 
     idleAppPickerOpen_ = true;
     runtime_log::writef(L"[action][idle-entry] choose-app start");
-    const DWORD mainThreadId = mainThread;
+    const HWND messageWindow = appMessageHwnd_;
 
     // 主线程由 C++/WinRT 初始化为 MTA；IFileDialog 的模态界面放到独立 STA，
     // 避免在设置窗口的消息处理过程中同步 Show 导致整个 UI 无响应。
-    std::thread([mainThreadId] {
+    std::thread([messageWindow] {
         std::wstring selectedPath;
         const HRESULT init =
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -165,8 +167,7 @@ void App::pickIdleApp() {
                             selectedPath.empty() ? L"cancelled" : L"selected",
                             selectedPath.c_str());
         auto* payload = new IdleAppPayload{std::move(selectedPath)};
-        if (!PostThreadMessageW(mainThreadId, kMsgIdleAppReady, 0,
-                                reinterpret_cast<LPARAM>(payload)))
+        if (!PostMessageW(messageWindow, kMsgIdleAppReady, 0, reinterpret_cast<LPARAM>(payload)))
             delete payload;
     }).detach();
 }
@@ -363,9 +364,9 @@ void App::pickGenericSmtcAppExe() {
 
     genericSmtcAppPickerOpen_ = true;
     runtime_log::writef(L"[action][generic-smtc] choose-exe start");
-    const DWORD mainThreadId = mainThread;
+    const HWND messageWindow = appMessageHwnd_;
 
-    std::thread([mainThreadId] {
+    std::thread([messageWindow] {
         std::wstring selectedPath;
         const HRESULT init =
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -400,8 +401,8 @@ void App::pickGenericSmtcAppExe() {
                             selectedPath.empty() ? L"cancelled" : L"selected",
                             selectedPath.c_str());
         auto* payload = new IdleAppPayload{std::move(selectedPath)};
-        if (!PostThreadMessageW(mainThreadId, kMsgGenericSmtcAppReady, 0,
-                                reinterpret_cast<LPARAM>(payload)))
+        if (!PostMessageW(messageWindow, kMsgGenericSmtcAppReady, 0,
+                          reinterpret_cast<LPARAM>(payload)))
             delete payload;
     }).detach();
 }
@@ -495,10 +496,43 @@ void App::removeGenericSmtcRule(int index) {
     refreshSettingsDialog();
 }
 
-void App::showAddCustomLocalLyricsPlayerMenu() {
+std::vector<GenericSmtcAppRule>* App::editablePlayerRuleList(PlayerRuleList list) {
+    if (list == PlayerRuleList::AiTrackMatchFirst)
+        return &settings_.aiTrackMatchFirstPlayers_;
     if (settings_.customLocalLyricsScope_ != CustomLocalLyricsScope::SelectedPlayers)
+        return nullptr;
+    return &settings_.customLocalLyricsPlayers_;
+}
+
+void App::onPlayerRuleListChanged(PlayerRuleList list) {
+    saveSettings();
+    if (list == PlayerRuleList::AiTrackMatchFirst) {
+        // 前置识别从下一次歌词请求起生效，不打断当前已显示的歌词。
+        refreshSettingsDialog(true);
         return;
-    const auto& currentList = settings_.customLocalLyricsPlayers_;
+    }
+    syncCustomLocalLyricsScopeToProvider();
+    playback_.reloadCurrentLyrics();
+}
+
+bool App::aiTrackMatchIdentifiesFirst(const SmtcSnapshot& snap) const {
+    const auto& rules = settings_.aiTrackMatchFirstPlayers_;
+    if (rules.empty())
+        return false;
+    const AudioSessionTarget target =
+        snap.sourceAppUserModelId.empty()
+            ? AudioSessionTarget{}
+            : platform_icon::resolveSourceAudioTarget(SmtcPlayerType::Generic,
+                                                      snap.sourceAppUserModelId);
+    return lyric_detail::matchesCustomLocalPlayerRules(snap.player, snap.sourceAppUserModelId,
+                                                       target, rules);
+}
+
+void App::showAddPlayerRuleMenu(PlayerRuleList list) {
+    const auto* editable = editablePlayerRuleList(list);
+    if (!editable)
+        return;
+    const auto& currentList = *editable;
     if (currentList.size() >= kMaxGenericSmtcRules)
         return;
 
@@ -539,29 +573,41 @@ void App::showAddCustomLocalLyricsPlayerMenu() {
 
     {
         fluent::FluentMenuItem header;
-        header.text = L"内置播放器";
+        header.text = L"已开启的内置播放器";
         header.enabled = false;
         items.push_back(std::move(header));
     }
+    size_t runningBuiltinCount = 0;
     for (size_t i = 0; i < _countof(kBuiltinPlayers); ++i) {
         const SmtcPlayerType player = kBuiltinPlayers[i];
         const auto* def = player_source::find(player);
         if (!def)
+            continue;
+        // 只列出正在运行的内置播放器：能从运行中的进程解析到程序路径才显示。
+        std::wstring exePath;
+        for (const wchar_t* proc : def->processNames) {
+            exePath = platform_icon::resolveSourceExePath(proc);
+            if (!exePath.empty())
+                break;
+        }
+        if (exePath.empty())
             continue;
         const bool alreadyAdded = builtinAlreadyAdded(player);
         fluent::FluentMenuItem item;
         item.id = kCmdBuiltinBase + static_cast<int>(i);
         item.text = def->displayName;
         item.icon = settings_icon::Kind::MusicNote;
-        if (!def->processNames.empty()) {
-            const std::wstring exePath =
-                platform_icon::resolveSourceExePath(def->processNames.front());
-            if (!exePath.empty())
-                item.nativeIcon = shellIconForPath(exePath);
-        }
+        item.nativeIcon = shellIconForPath(exePath);
         item.checked = alreadyAdded;
         item.enabled = !alreadyAdded;
         items.push_back(std::move(item));
+        ++runningBuiltinCount;
+    }
+    if (runningBuiltinCount == 0) {
+        fluent::FluentMenuItem empty;
+        empty.text = L"暂未检测到已开启的内置播放器";
+        empty.enabled = false;
+        items.push_back(std::move(empty));
     }
 
     {
@@ -615,9 +661,9 @@ void App::showAddCustomLocalLyricsPlayerMenu() {
     POINT pt{};
     GetCursorPos(&pt);
     HWND owner = (settingsDialog && settingsDialog->isOpen()) ? settingsDialog->hwnd() : trayHwnd;
-    fluent::FluentMenu::show(owner, pt, std::move(items), [this, detected](int cmd) {
+    fluent::FluentMenu::show(owner, pt, std::move(items), [this, list, detected](int cmd) {
         if (cmd == kCmdPickExe) {
-            pickCustomLocalLyricsPlayerExe();
+            pickPlayerRuleExe(list);
             return;
         }
         if (cmd >= kCmdBuiltinBase && cmd < kCmdBuiltinBase + 5) {
@@ -625,26 +671,28 @@ void App::showAddCustomLocalLyricsPlayerMenu() {
                 SmtcPlayerType::QQMusic, SmtcPlayerType::NetEase, SmtcPlayerType::Soda,
                 SmtcPlayerType::Spotify, SmtcPlayerType::SaltPlayer,
             };
-            addCustomLocalPlayerBuiltin(kBuiltins[cmd - kCmdBuiltinBase]);
+            addPlayerRuleBuiltin(list, kBuiltins[cmd - kCmdBuiltinBase]);
             return;
         }
         if (cmd >= kCmdDetectedBase) {
             const size_t idx = static_cast<size_t>(cmd - kCmdDetectedBase);
             if (idx < detected.size())
-                addCustomLocalPlayerFromSource(detected[idx]);
+                addPlayerRuleFromSource(list, detected[idx]);
         }
     });
 }
 
-void App::pickCustomLocalLyricsPlayerExe() {
-    if (customLocalPlayerExePickerOpen_)
+void App::pickPlayerRuleExe(PlayerRuleList list) {
+    if (playerRuleExePickerOpen_)
         return;
 
-    customLocalPlayerExePickerOpen_ = true;
-    runtime_log::writef(L"[action][custom-local-lyrics] choose-player-exe start");
-    const DWORD mainThreadId = mainThread;
+    playerRuleExePickerOpen_ = true;
+    playerRuleExePickerList_ = list;
+    runtime_log::writef(L"[action][player-rules] choose-player-exe start list=%d",
+                        static_cast<int>(list));
+    const HWND messageWindow = appMessageHwnd_;
 
-    std::thread([mainThreadId] {
+    std::thread([messageWindow] {
         std::wstring selectedPath;
         const HRESULT init =
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -675,41 +723,34 @@ void App::pickCustomLocalLyricsPlayerExe() {
             CoUninitialize();
         }
 
-        runtime_log::writef(L"[action][custom-local-lyrics] choose-player-exe result=%s path=%s",
+        runtime_log::writef(L"[action][player-rules] choose-player-exe result=%s path=%s",
                             selectedPath.empty() ? L"cancelled" : L"selected",
                             selectedPath.c_str());
         auto* payload = new IdleAppPayload{std::move(selectedPath)};
-        if (!PostThreadMessageW(mainThreadId, kMsgCustomLocalPlayerExeReady, 0,
-                                reinterpret_cast<LPARAM>(payload)))
+        if (!PostMessageW(messageWindow, kMsgPlayerRuleExeReady, 0,
+                          reinterpret_cast<LPARAM>(payload)))
             delete payload;
     }).detach();
 }
 
-void App::addCustomLocalPlayerBuiltin(SmtcPlayerType player) {
-    if (settings_.customLocalLyricsScope_ != CustomLocalLyricsScope::SelectedPlayers)
-        return;
-    auto& targetList = settings_.customLocalLyricsPlayers_;
-    if (targetList.size() >= kMaxGenericSmtcRules)
+void App::addPlayerRuleBuiltin(PlayerRuleList list, SmtcPlayerType player) {
+    auto* targetList = editablePlayerRuleList(list);
+    if (!targetList || targetList->size() >= kMaxGenericSmtcRules)
         return;
 
     GenericSmtcAppRule rule = lyric_detail::makeBuiltinPlayerRule(player);
-    if (rule.sourceId.empty() || ruleAlreadyExists(targetList, rule))
+    if (rule.sourceId.empty() || ruleAlreadyExists(*targetList, rule))
         return;
 
-    targetList.push_back(std::move(rule));
-    runtime_log::writef(L"[action][custom-local-lyrics] player-added builtin=%d",
-                        static_cast<int>(player));
-    syncCustomLocalLyricsScopeToProvider();
-    saveSettings();
-    playback_.reloadCurrentLyrics();
+    targetList->push_back(std::move(rule));
+    runtime_log::writef(L"[action][player-rules] player-added list=%d builtin=%d",
+                        static_cast<int>(list), static_cast<int>(player));
+    onPlayerRuleListChanged(list);
 }
 
-void App::addCustomLocalPlayerFromSource(const std::wstring& sourceId) {
-    if (sourceId.empty() ||
-        settings_.customLocalLyricsScope_ != CustomLocalLyricsScope::SelectedPlayers)
-        return;
-    auto& targetList = settings_.customLocalLyricsPlayers_;
-    if (targetList.size() >= kMaxGenericSmtcRules)
+void App::addPlayerRuleFromSource(PlayerRuleList list, const std::wstring& sourceId) {
+    auto* targetList = editablePlayerRuleList(list);
+    if (sourceId.empty() || !targetList || targetList->size() >= kMaxGenericSmtcRules)
         return;
 
     const AudioSessionTarget audioTarget =
@@ -720,22 +761,19 @@ void App::addCustomLocalPlayerFromSource(const std::wstring& sourceId) {
         rule.processName = audioTarget.processNames.front();
     rule.packageFamilyName = audioTarget.packageFamilyName;
     rule.displayName = platform_icon::resolveSourceDisplayName(sourceId);
-    if (ruleAlreadyExists(targetList, rule))
+    if (ruleAlreadyExists(*targetList, rule))
         return;
 
-    targetList.push_back(std::move(rule));
-    runtime_log::writef(L"[action][custom-local-lyrics] player-added source=%s", sourceId.c_str());
-    syncCustomLocalLyricsScopeToProvider();
-    saveSettings();
-    playback_.reloadCurrentLyrics();
+    targetList->push_back(std::move(rule));
+    runtime_log::writef(L"[action][player-rules] player-added list=%d source=%s",
+                        static_cast<int>(list), sourceId.c_str());
+    onPlayerRuleListChanged(list);
 }
 
-void App::addCustomLocalPlayerFromExe(const std::wstring& exePath) {
-    if (exePath.empty() || !validExePath(exePath) ||
-        settings_.customLocalLyricsScope_ != CustomLocalLyricsScope::SelectedPlayers)
-        return;
-    auto& targetList = settings_.customLocalLyricsPlayers_;
-    if (targetList.size() >= kMaxGenericSmtcRules)
+void App::addPlayerRuleFromExe(PlayerRuleList list, const std::wstring& exePath) {
+    auto* targetList = editablePlayerRuleList(list);
+    if (exePath.empty() || !validExePath(exePath) || !targetList ||
+        targetList->size() >= kMaxGenericSmtcRules)
         return;
 
     const size_t slash = exePath.find_last_of(L"\\/");
@@ -756,30 +794,25 @@ void App::addCustomLocalPlayerFromExe(const std::wstring& exePath) {
         rule.iconWidth = width;
         rule.iconHeight = height;
     }
-    if (ruleAlreadyExists(targetList, rule))
+    if (ruleAlreadyExists(*targetList, rule))
         return;
 
-    targetList.push_back(std::move(rule));
-    runtime_log::writef(L"[action][custom-local-lyrics] player-added exe=%s", fileName.c_str());
-    syncCustomLocalLyricsScopeToProvider();
-    saveSettings();
-    playback_.reloadCurrentLyrics();
+    targetList->push_back(std::move(rule));
+    runtime_log::writef(L"[action][player-rules] player-added list=%d exe=%s",
+                        static_cast<int>(list), fileName.c_str());
+    onPlayerRuleListChanged(list);
 }
 
-void App::removeCustomLocalPlayer(int index) {
-    if (settings_.customLocalLyricsScope_ != CustomLocalLyricsScope::SelectedPlayers)
-        return;
-    auto& targetList = settings_.customLocalLyricsPlayers_;
-    if (index < 0 || static_cast<size_t>(index) >= targetList.size())
+void App::removePlayerRule(PlayerRuleList list, int index) {
+    auto* targetList = editablePlayerRuleList(list);
+    if (!targetList || index < 0 || static_cast<size_t>(index) >= targetList->size())
         return;
 
-    const auto& removed = targetList[static_cast<size_t>(index)];
-    runtime_log::writef(L"[action][custom-local-lyrics] player-removed name=%s",
-                        removed.displayName.c_str());
-    targetList.erase(targetList.begin() + index);
-    syncCustomLocalLyricsScopeToProvider();
-    saveSettings();
-    playback_.reloadCurrentLyrics();
+    const auto& removed = (*targetList)[static_cast<size_t>(index)];
+    runtime_log::writef(L"[action][player-rules] player-removed list=%d name=%s",
+                        static_cast<int>(list), removed.displayName.c_str());
+    targetList->erase(targetList->begin() + index);
+    onPlayerRuleListChanged(list);
 }
 
 void App::showManualSearch(HINSTANCE inst) {
@@ -798,6 +831,22 @@ void App::showManualSearch(HINSTANCE inst) {
         manualTarget.player == SmtcPlayerType::NetEase ? manualTarget.neteaseSongId : L"";
     manualSearchTrackKey = playback_.state().currentKey;
     manualSearchDialog = std::make_unique<ManualSearchDialog>();
+    manualSearchDialog->setAiServices({
+        .requestSecondary =
+            [this](AiSecondaryRequest req, AiSecondaryLyricProvider::ResultCallback cb) {
+                return playback_.requestManualAiSecondary(std::move(req), std::move(cb));
+            },
+        .cancelSecondary =
+            [this](uint64_t token) { playback_.cancelManualAiSecondary(token); },
+        .requestTrackMatch =
+            [this](AiTrackMatchRequest req, AiTrackMatchProvider::ResultCallback cb) {
+                return playback_.requestManualAiTrackMatch(std::move(req), std::move(cb));
+            },
+        .cancelTrackMatch =
+            [this](uint64_t token) { playback_.cancelManualAiTrackMatch(token); },
+        .settings = [this] { return manualSearchAiSettings(); },
+        .loadService = [this] { return manualSearchAiService(); },
+    });
     if (!manualSearchDialog->create(
             inst, trayHwnd, &playback_.lyricProvider(), playback_.state().currentTitle,
             playback_.state().currentArtist, playback_.state().currentDurationMs,
@@ -816,7 +865,12 @@ void App::showManualSearch(HINSTANCE inst) {
         playback_.lyricProvider().setManualOverride(
             snap.title, snap.artist, snap.timelineStale ? 0 : snap.durationMs,
             result.lines, result.info, snap.player, snap.album);
+        // 手动搜索的歌词默认使用接口辅助歌词，不受「始终使用 AI 翻译」影响；
+        // AI 版本由右键菜单「辅助歌词」选择。
         playback_.applyManualLyrics(std::move(result), snap);
+        syncAiSecondary();
+        syncAiSyllables();
+        syncAiEasterEggs();
     });
     manualSearchDialog->show();
 }
@@ -885,11 +939,11 @@ void App::pickQqLocalLyricsPath() {
     runtime_log::writef(L"[action][qq-local-lyrics] choose-directory start current=%s",
                         settings_.qqLocalLyricsPath_.c_str());
     qqLocalLyricsPickerOpen_ = true;
-    const DWORD mainThreadId = mainThread;
+    const HWND messageWindow = appMessageHwnd_;
     const std::wstring initialPath = settings_.qqLocalLyricsPath_;
 
     // IFileDialog 要求 STA；主线程由 C++/WinRT 初始化为 MTA，单独在线程 STA 中打开。
-    std::thread([mainThreadId, initialPath] {
+    std::thread([messageWindow, initialPath] {
         std::wstring selectedPath;
         const HRESULT init =
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -931,8 +985,8 @@ void App::pickQqLocalLyricsPath() {
                             selectedPath.empty() ? L"cancelled" : L"selected",
                             selectedPath.c_str());
         auto* payload = new QqLocalFolderPayload{std::move(selectedPath)};
-        if (!PostThreadMessageW(mainThreadId, kMsgQqLocalFolderReady, 0,
-                                reinterpret_cast<LPARAM>(payload)))
+        if (!PostMessageW(messageWindow, kMsgQqLocalFolderReady, 0,
+                          reinterpret_cast<LPARAM>(payload)))
             delete payload;
     }).detach();
 }
@@ -944,11 +998,11 @@ void App::pickCustomLocalLyricsPath() {
     runtime_log::writef(L"[action][custom-local-lyrics] choose-directory start current=%s",
                         settings_.customLocalLyricsPath_.c_str());
     customLocalLyricsPickerOpen_ = true;
-    const DWORD mainThreadId = mainThread;
+    const HWND messageWindow = appMessageHwnd_;
     const std::wstring initialPath = settings_.customLocalLyricsPath_;
 
     // IFileDialog 要求 STA；主线程由 C++/WinRT 初始化为 MTA，单独在线程 STA 中打开。
-    std::thread([mainThreadId, initialPath] {
+    std::thread([messageWindow, initialPath] {
         std::wstring selectedPath;
         const HRESULT init =
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -990,22 +1044,68 @@ void App::pickCustomLocalLyricsPath() {
                             selectedPath.empty() ? L"cancelled" : L"selected",
                             selectedPath.c_str());
         auto* payload = new QqLocalFolderPayload{std::move(selectedPath)};
-        if (!PostThreadMessageW(mainThreadId, kMsgCustomLocalFolderReady, 0,
-                                reinterpret_cast<LPARAM>(payload)))
+        if (!PostMessageW(messageWindow, kMsgCustomLocalFolderReady, 0,
+                          reinterpret_cast<LPARAM>(payload)))
             delete payload;
     }).detach();
 }
 
-void App::showUpdatePrompt(const std::wstring& latestVersion) {
+void App::notifyUpdateAvailable(const std::wstring& latestVersion) {
     if (latestVersion.empty())
         return;
-    runtime_log::writef(L"[action][update] prompt version=%s", latestVersion.c_str());
-    if (updatePromptHwnd_) {
-        SetForegroundWindow(updatePromptHwnd_);
+    if (settings_.useSystemUpdateNotification_)
+        showUpdateSystemNotification(latestVersion, false);
+    else
+        showUpdatePrompt(latestVersion, false);
+}
+
+void App::previewUpdateNotification(bool useSystemNotification) {
+    std::wstring version = startupUpdateCheck_
+                               ? startupUpdateCheck_->availableVersion(
+                                     update_service::UpdateSource::GitHub)
+                               : std::wstring{};
+    if (version.empty()) {
+        if (auto parsed = update_service::parseVersion(app_info::kVersion);
+            parsed && !parsed->empty()) {
+            parsed->back() += 1;
+            for (size_t i = 0; i < parsed->size(); ++i) {
+                if (i > 0)
+                    version += L'.';
+                version += std::to_wstring((*parsed)[i]);
+            }
+        } else {
+            version = L"9.9.9";
+        }
+    }
+    if (useSystemNotification)
+        showUpdateSystemNotification(version, true);
+    else
+        showUpdatePrompt(version, true);
+}
+
+void App::openOrFocusAbout() {
+    if (aboutDialog && aboutDialog->isOpen()) {
+        aboutDialog->focusWindow();
         return;
+    }
+    showAbout(false);
+}
+
+void App::showUpdatePrompt(const std::wstring& latestVersion, bool preview) {
+    if (latestVersion.empty())
+        return;
+    runtime_log::writef(L"[action][update] prompt version=%s source=%s preview=%d",
+                        latestVersion.c_str(), L"github", preview ? 1 : 0);
+    if (updatePromptHwnd_) {
+        if (updatePromptPreview_ == preview && updatePromptLatestVersion_ == latestVersion) {
+            SetForegroundWindow(updatePromptHwnd_);
+            return;
+        }
+        closeUpdatePrompt();
     }
 
     updatePromptLatestVersion_ = latestVersion;
+    updatePromptPreview_ = preview;
     updatePromptHoverId_ = 0;
     updatePromptPressedId_ = 0;
     updatePromptFocusedId_ = kUpdatePromptAbout;
@@ -1026,7 +1126,7 @@ void App::showUpdatePrompt(const std::wstring& latestVersion) {
     const UINT dpi = GetDpiForSystem();
     const float s = fluent::dipScale(dpi);
     RECT rc{0, 0, static_cast<LONG>(std::lround(560.0f * s)),
-            static_cast<LONG>(std::lround(320.0f * s))};
+            static_cast<LONG>(std::lround(290.0f * s))};
     constexpr DWORD style = WS_CAPTION | WS_SYSMENU;
     constexpr DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
     AdjustWindowRectExForDpi(&rc, style, FALSE, exStyle, dpi);
@@ -1034,10 +1134,12 @@ void App::showUpdatePrompt(const std::wstring& latestVersion) {
     const int h = rc.bottom - rc.top;
     const int x = work.left + ((work.right - work.left) - w) / 2;
     const int y = work.top + ((work.bottom - work.top) - h) / 2;
-    HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName, L"发现新版本", style, x, y, w, h,
+    HWND hwnd = CreateWindowExW(exStyle, wc.lpszClassName,
+                                preview ? L"发现新版本（预览）" : L"发现新版本", style, x, y, w, h,
                                 nullptr, nullptr, wc.hInstance, this);
     if (!hwnd) {
         updatePromptLatestVersion_.clear();
+        updatePromptPreview_ = false;
         return;
     }
     fluent::ensureDialogMinimumSize(hwnd, style, exStyle, 500.0f, 280.0f);
@@ -1059,15 +1161,13 @@ void App::layoutUpdatePrompt() {
     const float w = std::max(0.0f, static_cast<float>(rc.right - rc.left) / s);
     const float h = std::max(0.0f, static_cast<float>(rc.bottom - rc.top) / s);
     const float pad = fluent::metrics::pagePadding;
-    const float gap = fluent::metrics::controlGap;
-    const float titleH = 30.0f;
+    // 窗口名称显示在标题栏；内容首行为说明文案。
+    const float top = updatePromptCaption_.contentTop(pad);
     const float subtitleH = 20.0f;
-    const float titleW = 112.0f;
-    updatePromptTitleRect_ = D2D1::RectF(pad, pad, pad + titleW, pad + titleH);
     updatePromptSubtitleRect_ =
-        D2D1::RectF(pad, pad + titleH, std::max(pad, w - pad), pad + titleH + subtitleH);
+        D2D1::RectF(pad, top, std::max(pad, w - pad), top + subtitleH);
 
-    const float cardY = pad + titleH + subtitleH + fluent::metrics::compactGap;
+    const float cardY = top + subtitleH + fluent::metrics::compactGap;
     const float cardH = 102.0f;
     updatePromptVersionCardRect_ = D2D1::RectF(pad, cardY, std::max(pad, w - pad), cardY + cardH);
     const float contentX = pad + 16.0f;
@@ -1079,43 +1179,31 @@ void App::layoutUpdatePrompt() {
 
     const float buttonH = fluent::metrics::controlHeight;
     const float buttonY = h - pad - buttonH;
-    const float releaseW = 128.0f;
-    const float downloadW = 112.0f;
-    const float aboutW = 128.0f;
-    const float totalW = releaseW + downloadW + aboutW + gap * 2.0f;
+    const float buttonGap = fluent::metrics::compactGap;
+    const float skipW = 96.0f;
+    const float releaseW = 112.0f;
+    const float downloadW = 96.0f;
+    const float aboutW = 112.0f;
+    const float totalW = skipW + releaseW + downloadW + aboutW + buttonGap * 3.0f;
     const float buttonX = std::max(pad, (w - totalW) * 0.5f);
+    updatePromptSkipRect_ = D2D1::RectF(buttonX, buttonY, buttonX + skipW, buttonY + buttonH);
     updatePromptReleasePageRect_ =
-        D2D1::RectF(buttonX, buttonY, buttonX + releaseW, buttonY + buttonH);
+        D2D1::RectF(updatePromptSkipRect_.right + buttonGap, buttonY,
+                    updatePromptSkipRect_.right + buttonGap + releaseW, buttonY + buttonH);
     updatePromptDownloadRect_ =
-        D2D1::RectF(updatePromptReleasePageRect_.right + gap, buttonY,
-                    updatePromptReleasePageRect_.right + gap + downloadW, buttonY + buttonH);
+        D2D1::RectF(updatePromptReleasePageRect_.right + buttonGap, buttonY,
+                    updatePromptReleasePageRect_.right + buttonGap + downloadW, buttonY + buttonH);
     updatePromptAboutRect_ =
-        D2D1::RectF(updatePromptDownloadRect_.right + gap, buttonY,
-                    updatePromptDownloadRect_.right + gap + aboutW, buttonY + buttonH);
+        D2D1::RectF(updatePromptDownloadRect_.right + buttonGap, buttonY,
+                    updatePromptDownloadRect_.right + buttonGap + aboutW, buttonY + buttonH);
 }
 
 void App::drawUpdatePromptButton(fluent::FluentDialogSurface::Painter& painter,
                                  const D2D1_RECT_F& rect, const wchar_t* text, bool accent,
                                  int id) {
-    const auto& p = fluent::palette();
-    const bool hovered = updatePromptHoverId_ == id;
-    const bool pressed = updatePromptPressedId_ == id;
-    const D2D1_COLOR_F fill = accent    ? pressed   ? p.accentPressed
-                                          : hovered ? p.accentHover
-                                                    : p.accent
-                              : pressed ? p.controlPressed
-                              : hovered ? p.controlHover
-                                        : p.controlFill;
-    const D2D1_COLOR_F textColor = accent ? p.textOnAccent : p.text;
-    painter.fillRoundRect(fill, rect);
-    if (!accent)
-        painter.strokeRoundRect(p.controlStroke, rect);
-    if (updatePromptFocusedId_ == id && updatePromptFocusVisible_) {
-        painter.strokeRoundRect(
-            accent ? p.textOnAccent : p.accent,
-            D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f, rect.right - 1.5f, rect.bottom - 1.5f),
-            1.5f, std::max(1.0f, fluent::metrics::controlRadius - 1.0f));
-    }
+    const D2D1_COLOR_F textColor = fluent::drawButtonFace(
+        painter, rect, accent, true, updatePromptHoverId_ == id ? 1.0f : 0.0f,
+        updatePromptPressedId_ == id, updatePromptFocusedId_ == id && updatePromptFocusVisible_);
     painter.drawText(std::wstring(text), painter.textFormat(14.0f, 400, true, true),
                      D2D1::RectF(rect.left + 4.0f, rect.top, rect.right - 4.0f, rect.bottom),
                      textColor);
@@ -1123,9 +1211,10 @@ void App::drawUpdatePromptButton(fluent::FluentDialogSurface::Painter& painter,
 
 void App::paintUpdatePrompt(fluent::FluentDialogSurface::Painter& painter, float, float) {
     const auto& p = fluent::palette();
-    painter.drawText(L"发现新版本", painter.textFormat(21.0f, 600), updatePromptTitleRect_, p.text);
-    painter.drawText(L"检测到新的正式版本，可选择查看详情或立即更新",
-                     painter.textFormat(13.0f, 400), updatePromptSubtitleRect_, p.textSecondary);
+    painter.drawTrimmedText(
+        updatePromptPreview_ ? L"当前为软件弹窗预览，跳过操作不会保存为真实的忽略版本"
+                             : L"检测到新的正式版本，可选择查看详情或立即更新",
+        painter.textFormat(13.0f, 400, false, true), updatePromptSubtitleRect_, p.textSecondary);
 
     painter.fillRoundRect(p.cardFill, updatePromptVersionCardRect_, fluent::metrics::cardRadius);
     painter.strokeRoundRect(p.cardStroke, updatePromptVersionCardRect_, 1.0f,
@@ -1135,18 +1224,23 @@ void App::paintUpdatePrompt(fluent::FluentDialogSurface::Painter& painter, float
     painter.drawText(std::wstring(L"最新版本：") + updatePromptLatestVersion_,
                      painter.textFormat(14.0f, 600), updatePromptLatestVersionRect_, p.text);
 
+    drawUpdatePromptButton(painter, updatePromptSkipRect_, L"跳过此版本", false,
+                           kUpdatePromptSkipVersion);
     drawUpdatePromptButton(painter, updatePromptReleasePageRect_, L"跳转到发布页", false,
                            kUpdatePromptReleasePage);
     drawUpdatePromptButton(painter, updatePromptDownloadRect_, L"下载更新", true,
                            kUpdatePromptDownload);
     drawUpdatePromptButton(painter, updatePromptAboutRect_, L"进入关于页面", false,
                            kUpdatePromptAbout);
+    updatePromptCaption_.paint(painter);
 }
 
 int App::hitTestUpdatePrompt(float x, float y) const {
     auto contains = [x, y](const D2D1_RECT_F& rect) {
         return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     };
+    if (contains(updatePromptSkipRect_))
+        return kUpdatePromptSkipVersion;
     if (contains(updatePromptReleasePageRect_))
         return kUpdatePromptReleasePage;
     if (contains(updatePromptDownloadRect_))
@@ -1157,7 +1251,8 @@ int App::hitTestUpdatePrompt(float x, float y) const {
 }
 
 void App::focusStepUpdatePrompt(int direction) {
-    constexpr int ids[] = {kUpdatePromptReleasePage, kUpdatePromptDownload, kUpdatePromptAbout};
+    constexpr int ids[] = {kUpdatePromptSkipVersion, kUpdatePromptReleasePage,
+                           kUpdatePromptDownload, kUpdatePromptAbout};
     int index = 0;
     for (int i = 0; i < static_cast<int>(std::size(ids)); ++i) {
         if (ids[i] == updatePromptFocusedId_) {
@@ -1178,22 +1273,41 @@ void App::closeUpdatePrompt() {
 }
 
 void App::onUpdatePromptCommand(int command) {
-    if (command != kUpdatePromptReleasePage && command != kUpdatePromptDownload &&
-        command != kUpdatePromptAbout)
+    if (command != kUpdatePromptSkipVersion && command != kUpdatePromptReleasePage &&
+        command != kUpdatePromptDownload && command != kUpdatePromptAbout)
         return;
 
-    const wchar_t* action = command == kUpdatePromptReleasePage ? L"open-release-page"
-                            : command == kUpdatePromptDownload  ? L"download"
-                                                                : L"open-about";
-    runtime_log::writef(L"[action][update-prompt] command=%s", action);
+    const wchar_t* action = command == kUpdatePromptSkipVersion  ? L"skip-version"
+                            : command == kUpdatePromptReleasePage ? L"open-release-page"
+                            : command == kUpdatePromptDownload    ? L"download"
+                                                                  : L"open-about";
+    const std::wstring latestVersion = updatePromptLatestVersion_;
+    const bool isPreview = updatePromptPreview_;
+    runtime_log::writef(L"[action][update-prompt] command=%s version=%s preview=%d", action,
+                        latestVersion.c_str(), isPreview ? 1 : 0);
     closeUpdatePrompt();
-    if (command == kUpdatePromptReleasePage) {
+    if (command == kUpdatePromptSkipVersion) {
+        if (isPreview)
+            return;
+        if (startupUpdateCheck_) {
+            startupUpdateCheck_->skipVersion(latestVersion);
+        } else {
+            settings_.skippedUpdateVersion_ = update_service::displayVersion(latestVersion);
+            saveSettings();
+        }
+    } else if (command == kUpdatePromptReleasePage) {
         ShellExecuteW(nullptr, L"open", app_info::kLatestReleasePage, nullptr, nullptr,
                       SW_SHOWNORMAL);
     } else if (command == kUpdatePromptDownload) {
-        showAbout(true);
+        if (isPreview)
+            openOrFocusAbout();
+        else
+            showAbout(true);
     } else {
-        showAbout();
+        if (isPreview)
+            openOrFocusAbout();
+        else
+            showAbout();
     }
 }
 
@@ -1363,26 +1477,100 @@ void App::onDialogClosed(DialogKind kind) {
     case DialogKind::RuntimeLog:
         resetIfClosed(runtimeLogDialog);
         break;
+    case DialogKind::Onboarding:
+        resetIfClosed(onboardingDialog);
+        // 首次安装时由此生成设置文件，下次启动不再自动弹出引导。
+        saveSettings();
+        break;
     }
+}
+
+void App::openDocsPage() const {
+    ShellExecuteW(nullptr, L"open", L"https://www.taskbar-lyrics.top/docs.html", nullptr, nullptr,
+                  SW_SHOWNORMAL);
+}
+
+OnboardingState App::onboardingState() const {
+    OnboardingState value;
+    const SmtcSnapshot snap = monitor.snapshot();
+    if (snap.sessionAlive) {
+        if (const auto* source = player_source::find(snap.player)) {
+            value.playerName = source->displayName;
+        } else {
+            value.playerName = platform_icon::resolveSourceDisplayName(snap.sourceAppUserModelId);
+            if (value.playerName == L"未知应用" && !snap.sourceAppUserModelId.empty())
+                value.playerName = snap.sourceAppUserModelId;
+        }
+        value.trackTitle = snap.title;
+    }
+    const SettingsState settings = currentSettingsState();
+    value.genericSmtcEnabled = settings_.genericSmtcEnabled_;
+    value.taskbarViewMode = settings.taskbarViewMode;
+    value.hasTaskbar = settings.editingMonitorHasTaskbar;
+    value.verticalTaskbar = settings.editingMonitorVertical;
+    if (settings.multiMonitorConnected)
+        value.monitorLabel = settings.taskbarMonitorLabel;
+    return value;
+}
+
+void App::refreshOnboarding() {
+    if (onboardingDialog && onboardingDialog->isOpen())
+        onboardingDialog->updateState(onboardingState());
+}
+
+void App::showOnboarding() {
+    runtime_log::writef(L"[action][dialog] open=onboarding");
+    if (onboardingDialog && onboardingDialog->isOpen()) {
+        if (IsIconic(onboardingDialog->hwnd()))
+            ShowWindow(onboardingDialog->hwnd(), SW_RESTORE);
+        SetForegroundWindow(onboardingDialog->hwnd());
+        return;
+    }
+    OnboardingActions actions;
+    actions.onGenericSmtcEnabled = [this](bool on) {
+        applyGenericSmtcEnabled(on);
+        refreshOnboarding();
+    };
+    actions.onTaskbarViewMode = [this](int mode) {
+        applyTaskbarViewMode(mode);
+        refreshOnboarding();
+    };
+    actions.onPreset = [this](int preset) { applyOnboardingPreset(preset); };
+    actions.onOpenDocs = [this] { openDocsPage(); };
+    actions.onOpenSettings = [this] { showSettings(); };
+    onboardingDialog = std::make_unique<OnboardingDialog>();
+    if (!onboardingDialog->create(GetModuleHandleW(nullptr), trayHwnd, onboardingState(),
+                                  std::move(actions))) {
+        onboardingDialog.reset();
+        return;
+    }
+    onboardingDialog->show();
 }
 
 void App::showAbout(bool downloadUpdate) {
     runtime_log::writef(L"[action][dialog] open=about download-update=%d", downloadUpdate ? 1 : 0);
     if (aboutDialog && aboutDialog->isOpen()) {
-        startupUpdateCheck_.reset();
         aboutDialog->show(downloadUpdate);
         return;
     }
     aboutDialog = std::make_unique<AboutDialog>();
     if (!aboutDialog->create(
             GetModuleHandleW(nullptr), trayHwnd, settings_.autoCheckOnStartup_,
+            false, settings_.useSystemUpdateNotification_,
             [this](bool enabled) { setAutoCheckOnStartup(enabled); },
+            [](bool) {}, // 本分支不提供更新源切换
+            [this](bool useSystem) { setUseSystemUpdateNotification(useSystem); },
+            [this](bool useSystem) { previewUpdateNotification(useSystem); },
             [this](const std::wstring& path) { return launchUpdateInstaller(path); },
-            startupUpdateCheck_.get())) {
+            startupUpdateCheck_.get(),
+            [this](update_service::UpdateSource source,
+                   const update_service::UpdateCheckResult& result) {
+                if (startupUpdateCheck_)
+                    startupUpdateCheck_->recordManualCheckResult(source, result);
+            })) {
         aboutDialog.reset();
         return;
     }
-    startupUpdateCheck_.reset();
     aboutDialog->show(downloadUpdate);
 }
 

@@ -3,6 +3,117 @@
 #include "settings/display_rules.h"
 #include "ui/taskbar/placement.h"
 namespace lyrics_app {
+
+// 辅助歌词菜单：翻译、罗马音各自分为「接口提供」与「AI 生成」两组，勾选项为正在生成或当前显示的版本；
+// 选择任一版本即显示该类辅助歌词。接口未提供且正文没有外文时不显示该类入口。
+// AI 辅助歌词未开启或服务未配置时，翻译、罗马音为直接切换的单项，只列出接口提供的类别。
+// 子菜单中的选项不带图标，选中状态只由勾选标记表示。
+std::optional<fluent::FluentMenuItem> App::secondaryLyricMenuItem() const {
+    const auto& state = playback_.state();
+    auto anyText = [](const std::vector<std::wstring>& texts) {
+        return std::any_of(texts.begin(), texts.end(),
+                           [](const std::wstring& text) { return !text.empty(); });
+    };
+    auto groupHeader = [](const wchar_t* text) {
+        fluent::FluentMenuItem item;
+        item.text = text;
+        item.enabled = false;
+        return item;
+    };
+    auto separator = [] {
+        fluent::FluentMenuItem item;
+        item.separator = true;
+        return item;
+    };
+
+    fluent::FluentMenuItem secondary;
+    secondary.text = L"辅助歌词";
+    secondary.icon = settings_icon::Kind::Translate;
+    const bool aiAvailable = aiSecondaryAvailable();
+
+    auto addKind = [&](AiSecondaryKind kind) {
+        const bool translation = kind == AiSecondaryKind::Translation;
+        const bool sourceAvailable =
+            anyText(translation ? state.sourceTranslations_ : state.sourceRomanizations_);
+        if (!aiAvailable) {
+            if (!sourceAvailable)
+                return;
+            fluent::FluentMenuItem entry;
+            entry.id = translation ? kCmdSecondaryTranslation : kCmdSecondaryRomanization;
+            entry.text = translation ? L"翻译" : L"罗马音";
+            entry.checked = settings_.secondaryLyricEnabled_ &&
+                            settings_.preferRomanization_ == !translation;
+            secondary.submenu.push_back(std::move(entry));
+            return;
+        }
+        const SecondaryVersion& shown = playback_.shownSecondary(kind);
+        const bool offered = aiSecondaryOffered(kind);
+        if (!sourceAvailable && !offered && !shown.ai)
+            return;
+        const auto& task = playback_.aiSecondaryTask(kind);
+        const SecondaryVersion& selected = task.pending ? task.version : shown;
+
+        fluent::FluentMenuItem entry;
+        entry.text = translation ? L"翻译" : L"罗马音";
+        entry.checked = settings_.secondaryLyricEnabled_ &&
+                        settings_.preferRomanization_ == !translation;
+        entry.rightText = task.pending ? L"生成中…"
+            : shown.ai      ? (translation ? aiTranslationStyleLabel(shown.style) : L"AI 生成")
+            : sourceAvailable ? (translation ? L"原翻译" : L"原罗马音")
+                              : L"";
+
+        entry.submenu.push_back(groupHeader(L"接口提供"));
+        fluent::FluentMenuItem source;
+        source.id = translation ? kCmdSecondaryTranslation : kCmdSecondaryRomanization;
+        source.text = translation ? L"原翻译" : L"原罗马音";
+        source.enabled = sourceAvailable;
+        source.checked = sourceAvailable && !selected.ai;
+        if (!sourceAvailable)
+            source.rightText = L"未提供";
+        entry.submenu.push_back(std::move(source));
+
+        if (offered || shown.ai) {
+            entry.submenu.push_back(separator());
+            entry.submenu.push_back(groupHeader(L"AI 生成"));
+            auto addAiItem = [&](int id, const wchar_t* text, const SecondaryVersion& version) {
+                const bool pendingVersion = task.pending && task.version == version;
+                fluent::FluentMenuItem item;
+                item.id = id;
+                item.text = text;
+                item.checked = selected == version;
+                // 勾选项保持可用以统一选中样式；再次选择生成中的版本不会重复请求。
+                item.enabled = offered;
+                if (pendingVersion)
+                    item.rightText = L"生成中…";
+                entry.submenu.push_back(std::move(item));
+            };
+            if (translation) {
+                for (int i = 0; i < kAiTranslationStyleCount; ++i) {
+                    const auto style = static_cast<AiTranslationStyle>(i);
+                    addAiItem(kCmdAiTranslationStyleBase + i, aiTranslationStyleLabel(style),
+                              aiSecondaryVersion(kind, style));
+                }
+            } else {
+                addAiItem(static_cast<int>(kCmdAiSecondaryRomanization), L"AI 罗马音",
+                          aiSecondaryVersion(kind));
+            }
+        }
+        secondary.submenu.push_back(std::move(entry));
+    };
+    addKind(AiSecondaryKind::Translation);
+    addKind(AiSecondaryKind::Romanization);
+
+    if (secondary.submenu.empty())
+        return std::nullopt;
+    if (aiAvailable)
+        secondary.submenu.push_back(separator());
+    fluent::FluentMenuItem secondaryOff;
+    secondaryOff.id = kCmdSecondaryOff;
+    secondaryOff.text = L"关闭显示辅助歌词";
+    secondaryOff.checked = !settings_.secondaryLyricEnabled_;
+    secondary.submenu.push_back(std::move(secondaryOff));
+    return secondary;
+}
 bool App::createTrayWindow(HINSTANCE inst) {
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -36,10 +147,13 @@ void App::destroyTray() {
         KillTimer(hwnd, kTimerTaskbarDisplayRebuildRetry);
         KillTimer(hwnd, kTimerTaskbarMissingMonitorCheck);
         KillTimer(hwnd, kTimerFullscreenCheck);
+        KillTimer(hwnd, kTimerAutoUpdateCheck);
         taskbarAutoRestorePending_ = false;
         idle_.resetTickTickStartupRetry();
         idle_.setTimerWindow(nullptr);
         playback_.setTimerWindow(nullptr);
+        if (startupUpdateCheck_)
+            startupUpdateCheck_->setTimerWindow(nullptr, 0);
         // 先关闭可能打开的 Fluent 菜单（其窗口由托盘窗口所有）
         fluent::FluentMenu::dismiss();
         NOTIFYICONDATAW nid{};
@@ -65,6 +179,38 @@ void App::updateTrayIcon() {
     Shell_NotifyIconW(NIM_MODIFY, &nid);
     // 首次创建时 MODIFY 不会生效，用 ADD
     Shell_NotifyIconW(NIM_ADD, &nid);
+}
+
+void App::showUpdateSystemNotification(const std::wstring& latestVersion, bool preview) {
+    if (!trayHwnd || latestVersion.empty())
+        return;
+
+    const std::wstring visibleVersion = update_service::displayVersion(latestVersion);
+    const std::wstring title = preview ? L"发现新版本（预览）" : L"发现新版本";
+    const std::wstring body = L"检测到新版本 " + visibleVersion + L"，点击打开检查更新页面";
+
+    // 先清除旧通知，避免短时间内重复预览同一内容被系统静默合并。
+    NOTIFYICONDATAW clearNid{};
+    clearNid.cbSize = sizeof(clearNid);
+    clearNid.hWnd = trayHwnd;
+    clearNid.uID = kTrayIconId;
+    clearNid.uFlags = NIF_INFO;
+    clearNid.szInfo[0] = L'\0';
+    clearNid.szInfoTitle[0] = L'\0';
+    Shell_NotifyIconW(NIM_MODIFY, &clearNid);
+
+    NOTIFYICONDATAW nid{};
+    nid.cbSize = sizeof(nid);
+    nid.hWnd = trayHwnd;
+    nid.uID = kTrayIconId;
+    nid.uFlags = NIF_INFO;
+    nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    nid.hBalloonIcon = app_icon::windowIcon();
+    wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
+    wcsncpy_s(nid.szInfo, body.c_str(), _TRUNCATE);
+    const BOOL ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
+    runtime_log::writef(L"[action][update] system-notification version=%s preview=%d ok=%d",
+                        visibleVersion.c_str(), preview ? 1 : 0, ok ? 1 : 0);
 }
 
 std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
@@ -100,7 +246,6 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
         fluent::FluentMenuItem it;
         it.id = id;
         it.text = text;
-        it.icon = settings_icon::Kind::RenderMode;
         it.checked = isRenderMode(mode);
         performance.submenu.push_back(std::move(it));
     };
@@ -120,7 +265,7 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
             targetHost ? targetHost->monitorDeviceName() : activeMenuMonitorId_;
         const MonitorTaskbarSettings targetProfile = monitorSettingsForDevice(targetMonitorId);
         const bool targetVertical =
-            targetHost ? targetHost->isVerticalTaskbar() : taskbarVertical_;
+            targetHost ? targetHost->isVerticalSystemTaskbar() : taskbarVertical_;
         if (targetProfile.viewMode == TaskbarViewMode::Embedded) {
             std::vector<TaskbarAnchorOption> anchorOptions;
             if (targetHost) {
@@ -150,7 +295,6 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
                 sub.id =
                     kCmdTaskbarAnchorBase + static_cast<int>(activeTaskbarAnchorMenuSpecs_.size());
                 sub.text = label;
-                sub.icon = settings_icon::Kind::Position;
                 sub.checked = anchorOptions[i].active;
                 pos.submenu.push_back(std::move(sub));
                 activeTaskbarAnchorMenuSpecs_.push_back(anchorOptions[i].spec);
@@ -160,7 +304,7 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
         }
         fluent::FluentMenuItem viewMode;
         viewMode.text = L"展示模式";
-        viewMode.icon = settings_icon::Kind::Display;
+        viewMode.icon = settings_icon::Kind::Layout;
         const auto displays = enumerateTaskbarDisplays();
         if (displays.size() > 1) {
             const auto compactDeviceName = [](std::wstring deviceName) {
@@ -187,7 +331,6 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
             fluent::FluentMenuItem sub;
             sub.id = id;
             sub.text = text;
-            sub.icon = settings_icon::Kind::Display;
             sub.checked = targetProfile.viewMode == mode;
             sub.enabled = enabled;
             viewMode.submenu.push_back(std::move(sub));
@@ -196,15 +339,15 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
         addViewMode(kCmdTaskbarModeImmersive, L"沉浸", TaskbarViewMode::Immersive,
                     !targetVertical);
         addViewMode(kCmdTaskbarModeAppBar, L"Dock 模式", TaskbarViewMode::AppBar);
+        addViewMode(kCmdTaskbarModeFloating, L"悬浮", TaskbarViewMode::Floating);
         items.push_back(std::move(viewMode));
         if (targetProfile.viewMode == TaskbarViewMode::AppBar) {
             fluent::FluentMenuItem edge;
             edge.text = L"Dock 位置";
-            edge.icon = settings_icon::Kind::Position;
+            edge.icon = settings_icon::Kind::DockEdge;
             fluent::FluentMenuItem sub;
             sub.id = kCmdAppBarTop;
             sub.text = L"顶部";
-            sub.icon = settings_icon::Kind::Position;
             sub.checked = targetProfile.appBarEdge == AppBarEdge::Top;
             edge.submenu.push_back(sub);
             sub.id = kCmdAppBarBottom;
@@ -213,13 +356,49 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
             edge.submenu.push_back(sub);
             items.push_back(std::move(edge));
         }
+        if (targetProfile.viewMode == TaskbarViewMode::Floating) {
+            const FloatingLayout& floating = targetProfile.floating;
+            fluent::FluentMenuItem style;
+            style.text = L"悬浮样式";
+            style.icon = settings_icon::Kind::FloatingBar;
+            fluent::FluentMenuItem sub;
+            sub.id = kCmdFloatingStyleBar;
+            sub.text = L"透明歌词条";
+            sub.checked = floating.style == FloatingStyle::LyricBar;
+            style.submenu.push_back(sub);
+            sub.id = kCmdFloatingStyleCapsule;
+            sub.text = L"胶囊";
+            sub.checked = floating.style == FloatingStyle::Capsule;
+            style.submenu.push_back(sub);
+            items.push_back(std::move(style));
+            if (floating.style == FloatingStyle::Capsule) {
+                fluent::FluentMenuItem orientation;
+                orientation.text = L"胶囊布局";
+                orientation.icon = settings_icon::Kind::Orientation;
+                sub.id = kCmdFloatingCapsuleHorizontal;
+                sub.text = L"横向";
+                sub.checked = !floating.capsuleVertical;
+                orientation.submenu.push_back(sub);
+                sub.id = kCmdFloatingCapsuleVertical;
+                sub.text = L"竖向";
+                sub.checked = floating.capsuleVertical;
+                orientation.submenu.push_back(sub);
+                items.push_back(std::move(orientation));
+                addItem(kCmdFloatingCapsuleAutoHide, L"贴边自动折叠", settings_icon::Kind::Collapse,
+                        floating.capsuleAutoHide);
+            }
+            addItem(kCmdFloatingTopmost, L"悬浮窗口置顶", settings_icon::Kind::Pin,
+                    floating.topmost);
+            addItem(kCmdFloatingLocked, L"锁定悬浮歌词（鼠标穿透）", settings_icon::Kind::Lock,
+                    floating.locked);
+        }
     }
     const auto sourceSelection =
         includePlaybackSources ? monitor.sourceSelection() : SmtcSourceSelection{};
     if (!sourceSelection.available.empty()) {
         fluent::FluentMenuItem sources;
         sources.text = L"播放来源";
-        sources.icon = settings_icon::Kind::Media;
+        sources.icon = settings_icon::Kind::PlayerDetect;
         fluent::FluentMenuItem automatic;
         automatic.id = kCmdPlaybackSourceAuto;
         automatic.text = L"自动选择";
@@ -264,48 +443,29 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
     addItem(kCmdManualSearch, L"手动搜索歌词", settings_icon::Kind::Search);
     // 歌词来源切换与当前播放内容直接相关，托盘菜单和任务栏歌词右键菜单都应提供。
     if (canSwitchLyricSource) {
-        addItem(kCmdSwitchLyricSource,
-                playback_.state().currentLyricsFromLocal_ ? L"切换到在线版歌词"
-                                                          : L"切换到本地版歌词",
-                settings_icon::Kind::LocalLyrics);
+        const bool fromLocal = playback_.state().currentLyricsFromLocal_;
+        addItem(kCmdSwitchLyricSource, fromLocal ? L"切换到在线版歌词" : L"切换到本地版歌词",
+                fromLocal ? settings_icon::Kind::Globe : settings_icon::Kind::LocalLyrics);
     }
-    if (playback_.state().currentHasTranslation_ || playback_.state().currentHasRomanization_) {
-        fluent::FluentMenuItem secondary;
-        secondary.text = L"辅助歌词";
-        secondary.icon = settings_icon::Kind::Lyrics;
-        fluent::FluentMenuItem translation;
-        translation.id = kCmdSecondaryTranslation;
-        translation.text = L"翻译";
-        translation.icon = settings_icon::Kind::Language;
-        translation.checked = settings_.secondaryLyricEnabled_ && !settings_.preferRomanization_;
-        secondary.submenu.push_back(std::move(translation));
-
-        fluent::FluentMenuItem romanization;
-        romanization.id = kCmdSecondaryRomanization;
-        romanization.text = L"罗马音";
-        romanization.icon = settings_icon::Kind::Language;
-        romanization.checked = settings_.secondaryLyricEnabled_ && settings_.preferRomanization_;
-        secondary.submenu.push_back(std::move(romanization));
-
-        fluent::FluentMenuItem secondaryOff;
-        secondaryOff.id = kCmdSecondaryOff;
-        secondaryOff.text = L"关闭显示辅助歌词";
-        secondaryOff.icon = settings_icon::Kind::Disconnect;
-        secondaryOff.checked = !settings_.secondaryLyricEnabled_;
-        secondary.submenu.push_back(std::move(secondaryOff));
-        items.push_back(std::move(secondary));
-    }
+    if (std::optional<fluent::FluentMenuItem> secondary = secondaryLyricMenuItem())
+        items.push_back(std::move(*secondary));
     addSeparator();
     if (fullTrayMenu)
         addItem(kCmdRuntimeLog, L"运行日志", settings_icon::Kind::Log);
     addItem(kCmdSettings, L"设置…", settings_icon::Kind::Settings);
     if (fullTrayMenu) {
-        addItem(kCmdGenericSmtc, L"通用 SMTC 识别", settings_icon::Kind::Platform,
+        addItem(kCmdOnboarding, L"新手引导", settings_icon::Kind::Guide);
+        addItem(kCmdGenericSmtc, L"通用 SMTC 识别", settings_icon::Kind::MediaSession,
                 settings_.genericSmtcEnabled_);
-        addItem(kCmdAutoStart, L"开机自启动", settings_icon::Kind::Trigger, autoStartEnabled());
+        addItem(kCmdAutoStart, L"开机自启动", settings_icon::Kind::Power, autoStartEnabled());
         addSeparator();
         addItem(kCmdAbout, L"检查更新…", settings_icon::Kind::Download);
-        items.back().rightText = app_info::kVersion;
+        const update_service::UpdateSource updateSource = update_service::UpdateSource::GitHub;
+        const std::wstring availableUpdate =
+            startupUpdateCheck_ ? startupUpdateCheck_->availableVersion(updateSource)
+                                : std::wstring{};
+        items.back().rightText = availableUpdate.empty() ? std::wstring(app_info::kVersion)
+                                                         : (L"新版本 " + availableUpdate);
         addItem(kCmdRestart, L"重启应用", settings_icon::Kind::Restart);
         addItem(kCmdExit, L"退出", settings_icon::Kind::Exit);
     }
@@ -322,9 +482,11 @@ void App::showTrayMenu() {
 void App::showTrayMenu(POINT screenPt, bool includePlaybackSources) {
     if (activeMenuMonitorId_.empty() && taskbarHost)
         activeMenuMonitorId_ = taskbarHost->monitorDeviceName();
-    fluent::FluentMenu::show(trayHwnd, screenPt,
-                             buildMenuItems(true, nullptr, includePlaybackSources),
-                             [this](int cmd) { onMenuCommand(cmd, L"tray"); });
+    mainMenuRebuild_ = [this, includePlaybackSources] {
+        return buildMenuItems(true, nullptr, includePlaybackSources);
+    };
+    mainMenuSerial_ = fluent::FluentMenu::show(trayHwnd, screenPt, mainMenuRebuild_(),
+                                               [this](int cmd) { onMenuCommand(cmd, L"tray"); });
 }
 
 void App::showTaskbarMenu(POINT screenPt, const TaskbarHost* menuHost) {
@@ -334,9 +496,21 @@ void App::showTaskbarMenu(POINT screenPt, const TaskbarHost* menuHost) {
     const bool vertical = configuredMode == TaskbarViewMode::Immersive &&
                           (menuHost ? menuHost->isVerticalTaskbar() : taskbarVertical_);
     const auto effectiveMode = display_rules::effectiveTaskbarViewMode(configuredMode, vertical);
-    auto items = buildMenuItems(false, menuHost, effectiveMode == TaskbarViewMode::Embedded);
-    fluent::FluentMenu::show(trayHwnd, screenPt, std::move(items),
-                             [this](int cmd) { onMenuCommand(cmd, L"taskbar-menu"); });
+    const bool embedded = display_rules::viewModeUsesInlineLayout(effectiveMode);
+    // 刷新时按显示器重新查找宿主，不保存可能随后销毁的宿主指针。
+    const std::wstring hostMonitor = menuHost ? menuHost->monitorDeviceName() : std::wstring{};
+    mainMenuRebuild_ = [this, hostMonitor, embedded] {
+        const TaskbarHost* host = hostMonitor.empty() ? nullptr : findHostForMonitor(hostMonitor);
+        return buildMenuItems(false, host, embedded);
+    };
+    mainMenuSerial_ = fluent::FluentMenu::show(
+        trayHwnd, screenPt, mainMenuRebuild_(),
+        [this](int cmd) { onMenuCommand(cmd, L"taskbar-menu"); });
+}
+
+void App::refreshMainMenu() {
+    if (mainMenuRebuild_ && fluent::FluentMenu::isOpen(mainMenuSerial_))
+        fluent::FluentMenu::refresh(mainMenuSerial_, mainMenuRebuild_());
 }
 
 std::vector<fluent::FluentMenuItem> App::buildDockQuickAppItems() {
@@ -432,6 +606,14 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
         }
         return;
     }
+    if (cmd >= kCmdAiTranslationStyleBase &&
+        cmd < kCmdAiTranslationStyleBase + kAiTranslationStyleCount) {
+        chooseSecondaryVersion(
+            AiSecondaryKind::Translation,
+            aiSecondaryVersion(AiSecondaryKind::Translation,
+                               static_cast<AiTranslationStyle>(cmd - kCmdAiTranslationStyleBase)));
+        return;
+    }
     switch (cmd) {
     case kCmdToggleTaskbar:
         toggleTaskbar();
@@ -454,7 +636,7 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
         break;
     case kCmdTaskbarModeImmersive: {
         const TaskbarHost* host = findHostForMonitor(menuMonitorId);
-        const bool vertical = host ? host->isVerticalTaskbar() : taskbarVertical_;
+        const bool vertical = host ? host->isVerticalSystemTaskbar() : taskbarVertical_;
         if (!vertical)
             applyTaskbarViewModeForMonitor(menuMonitorId, 1);
         break;
@@ -467,6 +649,31 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
         break;
     case kCmdAppBarBottom:
         applyAppBarEdgeForMonitor(menuMonitorId, 1);
+        break;
+    case kCmdTaskbarModeFloating:
+        applyTaskbarViewModeForMonitor(menuMonitorId, 3);
+        break;
+    case kCmdFloatingStyleBar:
+        applyFloatingStyle(menuMonitorId, 0);
+        break;
+    case kCmdFloatingStyleCapsule:
+        applyFloatingStyle(menuMonitorId, 1);
+        break;
+    case kCmdFloatingCapsuleAutoHide:
+        applyFloatingCapsuleAutoHide(
+            menuMonitorId, !monitorSettingsForDevice(menuMonitorId).floating.capsuleAutoHide);
+        break;
+    case kCmdFloatingCapsuleHorizontal:
+        applyFloatingCapsuleVertical(menuMonitorId, false);
+        break;
+    case kCmdFloatingCapsuleVertical:
+        applyFloatingCapsuleVertical(menuMonitorId, true);
+        break;
+    case kCmdFloatingTopmost:
+        applyFloatingTopmost(menuMonitorId, !monitorSettingsForDevice(menuMonitorId).floating.topmost);
+        break;
+    case kCmdFloatingLocked:
+        applyFloatingLocked(menuMonitorId, !monitorSettingsForDevice(menuMonitorId).floating.locked);
         break;
     case kCmdSpectrum:
         applySpectrumOn(!settings_.spectrumOn_);
@@ -496,7 +703,7 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
         showRuntimeLog();
         break;
     case kCmdSecondaryTranslation:
-        applySecondaryChoice(false);
+        chooseSecondaryVersion(AiSecondaryKind::Translation, {});
         break;
     case kCmdSecondaryOff:
         applySecondaryEnabled(false);
@@ -520,10 +727,15 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
         break;
     case kCmdAlbumCoverEffectDefault:
     case kCmdAlbumCoverEffectVinyl:
-        applyCoverEffect(cmd == kCmdAlbumCoverEffectVinyl);
+        applyCoverEffect(cmd == kCmdAlbumCoverEffectVinyl ? AlbumCoverEffect::Vinyl
+                                                          : AlbumCoverEffect::Default);
         break;
     case kCmdSecondaryRomanization:
-        applySecondaryChoice(true);
+        chooseSecondaryVersion(AiSecondaryKind::Romanization, {});
+        break;
+    case kCmdAiSecondaryRomanization:
+        chooseSecondaryVersion(AiSecondaryKind::Romanization,
+                               aiSecondaryVersion(AiSecondaryKind::Romanization));
         break;
     case kCmdSettings:
         showSettings();
@@ -541,6 +753,9 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
     }
     case kCmdAbout:
         showAbout();
+        break;
+    case kCmdOnboarding:
+        showOnboarding();
         break;
     case kCmdExit:
         requestQuit();
@@ -601,6 +816,7 @@ LRESULT CALLBACK App::trayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     }
     if (msg == WM_TIMER && wp == kTimerIdleQuote) {
         app->idle_.refreshHolidayCalendar(false);
+        app->syncLyricEggFestival();
         app->idle_.refreshIdleQuote(false);
         app->refreshIdleWelcome();
         return 0;
@@ -628,12 +844,27 @@ LRESULT CALLBACK App::trayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         app->onMissingMonitorCheckTimer();
         return 0;
     }
+    if (msg == WM_TIMER && wp == kTimerAutoUpdateCheck) {
+        if (app->startupUpdateCheck_)
+            app->startupUpdateCheck_->onTimer();
+        return 0;
+    }
+    if (msg == WM_POWERBROADCAST && wp == PBT_APMRESUMEAUTOMATIC) {
+        if (app->startupUpdateCheck_)
+            app->startupUpdateCheck_->onSystemResume();
+        return TRUE;
+    }
     if (msg == kMsgDialogClosed) {
         app->onDialogClosed(static_cast<DialogKind>(wp));
         return 0;
     }
     if (msg == kTrayMsg && LOWORD(lp) == WM_RBUTTONUP) {
         app->showTrayMenu();
+        return 0;
+    }
+    if (msg == kTrayMsg && LOWORD(lp) == NIN_BALLOONUSERCLICK) {
+        runtime_log::writef(L"[action][update] system-notification-click");
+        app->openOrFocusAbout();
         return 0;
     }
     if (msg == WM_DISPLAYCHANGE) {

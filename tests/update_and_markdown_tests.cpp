@@ -35,7 +35,8 @@ TEST_CASE("update_service.proxy_selection_and_release_json_parsing") {
     EXPECT_EQ(update_service::proxyUrlForCurl(L"socks5h://127.0.0.1:1080"),
               std::string("socks5h://127.0.0.1:1080"));
 
-    const auto noRelease = update_service::parseLatestReleaseResponse(1, 404, "", L"2.15.0");
+    const auto noRelease = update_service::parseLatestReleaseResponse(
+        1, update_service::UpdateSource::GitHub, 404, "", L"2.15.0");
     EXPECT_EQ(noRelease.state, update_service::UpdateState::NoRelease);
 
     const std::string body = R"({
@@ -55,19 +56,66 @@ TEST_CASE("update_service.proxy_selection_and_release_json_parsing") {
             }
         ]
     })";
-    const auto available =
-        update_service::parseLatestReleaseResponse(42, 200, body, L"2.15.0");
+    const auto available = update_service::parseLatestReleaseResponse(
+        42, update_service::UpdateSource::GitHub, 200, body, L"2.15.0");
     EXPECT_EQ(available.requestId, 42ull);
     EXPECT_EQ(available.state, update_service::UpdateState::Available);
     EXPECT_EQ(available.version, std::wstring(L"v2.16.0"));
-    EXPECT_EQ(available.releaseUrl, std::wstring(app_info::kLatestReleasePage));
+    EXPECT_EQ(available.releaseUrl,
+              std::wstring(update_service::updateSourceReleasePage(
+                  update_service::UpdateSource::GitHub)));
     EXPECT_TRUE(available.release.has_value());
     EXPECT_EQ(available.release->installerName,
               std::wstring(L"WindowsTaskbarLyrics-2.16.0-Setup.exe"));
     EXPECT_EQ(available.release->installerSize, 1234567);
 
-    const auto current = update_service::parseLatestReleaseResponse(43, 200, body, L"2.16.0");
+    const auto current = update_service::parseLatestReleaseResponse(
+        43, update_service::UpdateSource::GitHub, 200, body, L"2.16.0", "\"etag-2160\"");
     EXPECT_EQ(current.state, update_service::UpdateState::Current);
+    EXPECT_EQ(current.etag, std::string("\"etag-2160\""));
+
+    const auto notModified = update_service::parseLatestReleaseResponse(
+        44, update_service::UpdateSource::GitHub, 304, "", L"2.16.0", "W/\"etag-2160\"");
+    EXPECT_EQ(notModified.state, update_service::UpdateState::NotModified);
+    EXPECT_EQ(notModified.etag, std::string("W/\"etag-2160\""));
+}
+
+TEST_CASE("update_service.etag_cooldown_and_skip_rules") {
+    EXPECT_EQ(update_service::parseEtagHeaderValue("ETag: W/\"abc123\"\r\n"),
+              std::string("W/\"abc123\""));
+    EXPECT_EQ(update_service::parseEtagHeaderValue("etag:   \"xyz\"  \n"),
+              std::string("\"xyz\""));
+    EXPECT_EQ(update_service::parseEtagHeaderValue("Content-Type: application/json\r\n"),
+              std::string());
+    EXPECT_EQ(update_service::parseEtagHeaderValue("ETag: bad\rvalue\r\n"), std::string());
+
+    EXPECT_TRUE(update_service::isVersionSkipped(L"v2.25.0", L"2.25.0"));
+    EXPECT_TRUE(update_service::isVersionSkipped(L"2.24.9", L"2.25.0"));
+    EXPECT_FALSE(update_service::isVersionSkipped(L"2.25.1", L"2.25.0"));
+    EXPECT_FALSE(update_service::isVersionSkipped(L"2.25.0", L""));
+
+    EXPECT_FALSE(update_service::hasUnskippedKnownUpdate(L"", L"2.24.0", L""));
+    EXPECT_FALSE(update_service::hasUnskippedKnownUpdate(L"2.24.1", L"2.24.1", L""));
+    EXPECT_TRUE(update_service::hasUnskippedKnownUpdate(L"2.24.1", L"2.24.0", L""));
+    EXPECT_FALSE(update_service::hasUnskippedKnownUpdate(L"2.24.1", L"2.24.0", L"2.24.1"));
+    EXPECT_TRUE(update_service::hasUnskippedKnownUpdate(L"2.24.2", L"2.24.0", L"2.24.1"));
+
+    EXPECT_TRUE(update_service::isCooldownElapsed(0, 10000, 21600));
+    EXPECT_FALSE(update_service::isCooldownElapsed(10000, 20000, 21600));
+    EXPECT_TRUE(update_service::isCooldownElapsed(10000, 31600, 21600));
+    EXPECT_TRUE(update_service::isCooldownElapsed(20000, 10000, 21600));
+
+    EXPECT_FALSE(update_service::shouldSendIfNoneMatch("", L"2.24.1", L"2.24.1", L"", false));
+    EXPECT_TRUE(
+        update_service::shouldSendIfNoneMatch("\"e1\"", L"2.24.1", L"2.24.1", L"", false));
+    EXPECT_TRUE(
+        update_service::shouldSendIfNoneMatch("\"e2\"", L"2.25.0", L"2.24.1", L"2.25.0", false));
+    EXPECT_TRUE(
+        update_service::shouldSendIfNoneMatch("\"e2\"", L"2.25.0", L"2.24.1", L"", true));
+    EXPECT_FALSE(
+        update_service::shouldSendIfNoneMatch("\"e2\"", L"2.25.0", L"2.24.1", L"", false));
+    EXPECT_FALSE(
+        update_service::shouldSendIfNoneMatch("\"e2\"", L"invalid", L"2.24.1", L"", true));
 }
 
 TEST_CASE("markdown_document.blocks_and_inline_styles") {

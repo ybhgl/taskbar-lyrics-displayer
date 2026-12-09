@@ -44,7 +44,23 @@ find_package(TagLib CONFIG REQUIRED)
 find_package(yaml-cpp CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
 
-# 生成资源脚本（嵌入深浅主题 ICO 图标）
+# 从 app_info.h 同步版本号给资源脚本（VS_VERSION_INFO），避免多处维护漂移。
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/app_info.h")
+file(READ "${CMAKE_CURRENT_SOURCE_DIR}/src/app_info.h" _app_info_content)
+if(_app_info_content MATCHES "kVersion\\[\\][ \t]*=[ \t]*L\"([0-9]+)\\.([0-9]+)\\.([0-9]+)\"")
+    set(APP_VERSION_MAJOR "${CMAKE_MATCH_1}")
+    set(APP_VERSION_MINOR "${CMAKE_MATCH_2}")
+    set(APP_VERSION_PATCH "${CMAKE_MATCH_3}")
+    set(APP_VERSION_STRING "${APP_VERSION_MAJOR}.${APP_VERSION_MINOR}.${APP_VERSION_PATCH}")
+else()
+    set(APP_VERSION_MAJOR "0")
+    set(APP_VERSION_MINOR "0")
+    set(APP_VERSION_PATCH "0")
+    set(APP_VERSION_STRING "0.0.0")
+endif()
+
+# 生成资源脚本（嵌入深浅主题 ICO 图标与版本信息）
 configure_file(${CMAKE_CURRENT_SOURCE_DIR}/resource.rc.in
                ${CMAKE_CURRENT_BINARY_DIR}/resource.rc @ONLY)
 
@@ -58,7 +74,13 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/app/presentation_model.cpp
     src/graphics/gdiplus_runtime.cpp
     src/graphics/pixel_luminance.cpp
+    src/idle/holiday_festival.cpp
     src/logging/runtime_logger.cpp
+    src/lyric/ai_chat_client.cpp
+    src/lyric/ai_easter_eggs.cpp
+    src/lyric/ai_secondary_lyric.cpp
+    src/lyric/ai_syllable_timing.cpp
+    src/lyric/ai_track_match.cpp
     src/lyric/cover_provider.cpp
     src/lyric/custom_local_lyric_index.cpp
     src/lyric/local_lyric_index.cpp
@@ -77,6 +99,7 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/lyric/sources/soda_lyric_source.cpp
     src/media/playback_controller.cpp
     src/media/player_source.cpp
+    src/media/smtc_ipc.cpp
     src/media/track_identity.cpp
     src/settings/app_settings.cpp
     src/settings/display_rules.cpp
@@ -86,13 +109,17 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/ui/markdown_document.cpp
     src/ui/media_popup/page_layout.cpp
     src/ui/text_edit_buffer.cpp
+    src/ui/settings/ai_section.cpp
     src/ui/settings/lyric_section.cpp
     src/ui/settings/search_model.cpp
     src/ui/settings/sections_commands.cpp
     src/ui/settings/sections_create.cpp
+    src/ui/settings/sections_disabled.cpp
     src/ui/settings/sections_state.cpp
     src/ui/settings/spectrum_section.cpp
+    src/ui/taskbar/floating_controller.cpp
     src/ui/taskbar/interaction.cpp
+    src/ui/taskbar/karaoke_timeline.cpp
     src/ui/taskbar/karaoke_tracker.cpp
     src/ui/taskbar/layout.cpp
     src/ui/taskbar/placement.cpp
@@ -102,6 +129,8 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/ui/taskbar/word_wave_renderer.cpp
     src/update/update_service.cpp
     src/util/base64.cpp
+    src/util/cache_cleanup.cpp
+    src/util/credential_store.cpp
     src/util/dominant_color.cpp
 )
 
@@ -135,11 +164,13 @@ add_executable(WindowsTaskbarLyrics
     src/main.cpp
     src/ui/taskbar/resource_panel.cpp
     src/ui/taskbar/cover_image.cpp
+    src/ui/taskbar/floating_renderer.cpp
     src/ui/taskbar/lyric_text_renderer.cpp
     src/ui/ui_dispatcher.cpp
     src/ui/settings/search_palette.cpp
     src/ui/settings/slider_editor.cpp
     src/ui/settings/row_painters.cpp
+    src/ui/settings/page_visuals.cpp
     src/ui/media_popup/backdrop_controller.cpp
     src/ui/media_popup/page_painter_common.cpp
     src/ui/media_popup/media_page_painter.cpp
@@ -147,14 +178,18 @@ add_executable(WindowsTaskbarLyrics
     src/ui/taskbar/idle_background_renderer.cpp
     src/ui/taskbar/spectrum_renderer.cpp
     src/ui/taskbar/vinyl_renderer.cpp
+    src/ui/taskbar/cover_effects.cpp
     src/ui/taskbar/placement_probe.cpp
     src/ui/taskbar/appbar_registration.cpp
     src/ui/taskbar/lyric_effects_renderer.cpp
     src/ui/taskbar/lyric_easter_eggs.cpp
     src/ui/taskbar/lyric_easter_egg_scenes.cpp
+    src/ui/taskbar/lyric_easter_egg_nature.cpp
     src/ui/taskbar/lyric_city_landmarks.cpp
     src/ui/taskbar/lyric_typesetter.cpp
+    src/ui/taskbar/ai_marker_inline.cpp
     src/app/application_dialogs.cpp
+    src/app/application_cache_cleanup.cpp
     src/app/application_lifecycle.cpp
     src/app/application_presentation.cpp
     src/app/application_settings.cpp
@@ -167,6 +202,8 @@ add_executable(WindowsTaskbarLyrics
     src/ui/taskbar/text_effects_cache.cpp
     src/ui/taskbar/window_attachment.cpp
     src/media/smtc_monitor.cpp
+    src/media/smtc_host.cpp
+    src/media/smtc_host_process.cpp
     src/media/smtc/smtc_common.cpp
     src/media/smtc/qq_music_smtc_adapter.cpp
     src/media/smtc/netease_smtc_adapter.cpp
@@ -174,6 +211,7 @@ add_executable(WindowsTaskbarLyrics
     src/media/audio_spectrum.cpp
     src/media/app_volume.cpp
     src/monitor/resource_monitor.cpp
+    src/monitor/ui_hang_watchdog.cpp
     src/idle/idle_quote_provider.cpp
     src/idle/ticktick_provider.cpp
     src/graphics/bitmap_renderer.cpp
@@ -190,12 +228,14 @@ add_executable(WindowsTaskbarLyrics
     src/ui/platform_icon.cpp
     src/ui/fluent_dialog_surface.cpp
     src/ui/message_dialog.cpp
+    src/ui/onboarding_dialog.cpp
     src/ui/taskbar_host.cpp
     src/ui/about_dialog.cpp
     src/ui/release_notes_view.cpp
     src/ui/manual_search_dialog.cpp
     src/ui/manual_search_preview.cpp
     src/ui/fluent_controls.cpp
+    src/ui/fluent_chrome.cpp
     src/ui/fluent_menu.cpp
     src/ui/font_picker_dialog.cpp
     src/ui/color_picker_dialog.cpp
@@ -237,9 +277,11 @@ target_link_libraries(WindowsTaskbarLyrics PRIVATE
 if(BUILD_TESTING)
     add_executable(WindowsTaskbarLyricsParserTests
         tests/test_main.cpp
+        tests/cache_cleanup_tests.cpp
         tests/lrc_parser_tests.cpp
         tests/lyric_sources_and_local_tests.cpp
         tests/settings_logic_tests.cpp
+        tests/smtc_ipc_tests.cpp
         tests/transition_and_state_tests.cpp
         tests/layout_and_sections_tests.cpp
         tests/playback_and_presentation_tests.cpp

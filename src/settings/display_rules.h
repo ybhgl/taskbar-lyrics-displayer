@@ -9,9 +9,19 @@ constexpr TaskbarViewMode effectiveTaskbarViewMode(TaskbarViewMode configured, b
     return configured;
 }
 
+// 内嵌与沉浸挂在系统任务栏上；Dock 和悬浮模式脱离任务栏，显示器没有任务栏时仍可承载。
+constexpr bool viewModeNeedsTaskbar(TaskbarViewMode mode) {
+    return mode == TaskbarViewMode::Embedded || mode == TaskbarViewMode::Immersive;
+}
+
+// 内嵌与悬浮模式共用横向的封面、歌曲信息、歌词和悬浮控件排版。
+constexpr bool viewModeUsesInlineLayout(TaskbarViewMode mode) {
+    return mode == TaskbarViewMode::Embedded || mode == TaskbarViewMode::Floating;
+}
+
 constexpr bool canEditInlineControlDisplayMode(TaskbarViewMode effectiveMode, bool vertical,
                                                bool controlsEnabled, HoverControlStyle style) {
-    return effectiveMode == TaskbarViewMode::Embedded && !vertical && controlsEnabled &&
+    return viewModeUsesInlineLayout(effectiveMode) && !vertical && controlsEnabled &&
            style == HoverControlStyle::Inline;
 }
 
@@ -21,8 +31,11 @@ struct DisplayConstraints {
     bool minimal;
     bool spectrumAllowed;
 };
-DisplayConstraints resolveConstraints(const AppSettings& settings, RenderMode mode, bool vertical);
-bool spectrumRequested(const AppSettings& settings, RenderMode mode, bool vertical);
+DisplayConstraints resolveConstraints(const AppSettings& settings, RenderMode mode, bool vertical,
+                                      TaskbarViewMode viewMode);
+// 悬浮窗口只承载歌词与歌曲信息，不显示频谱；频谱偏好保留，切回其他模式后恢复。
+bool spectrumRequested(const AppSettings& settings, RenderMode mode, bool vertical,
+                       TaskbarViewMode viewMode);
 
 // 后一次用户操作决定冲突双方的优先级；这里只修改配置，不发布界面或保存。
 enum class LyricPriority { Secondary, Effects };

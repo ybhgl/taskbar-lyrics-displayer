@@ -211,6 +211,17 @@
 }
 .doc-callout p { margin: 4px 0 0; }
 .doc-callout-warning { border-left-color: #d99a32; background: rgba(217, 154, 50, 0.1); }
+.doc-figure { margin: 14px 0 6px; }
+.doc-figure-zoom { display: block; width: 100%; padding: 0; border: 0; background: none; cursor: zoom-in; }
+.doc-figure img { display: block; width: 100%; height: auto; border: 1px solid var(--border); border-radius: 10px; transition: border-color 0.2s ease; }
+.doc-figure-zoom:hover img { border-color: var(--accent); }
+.doc-figure figcaption { margin-top: 8px; color: var(--text-dim); font-size: 0.88rem; }
+.doc-image-dialog { margin: auto; width: min(1600px, 96vw); max-height: 96dvh; padding: 14px; border: 1px solid var(--border-strong); border-radius: 12px; background: var(--bg-card); color: var(--text); }
+.doc-image-dialog::backdrop { background: rgba(0, 0, 0, 0.78); }
+.doc-image-dialog form { display: flex; justify-content: flex-end; margin-bottom: 10px; }
+.doc-image-dialog button { border: 1px solid var(--border-strong); border-radius: 6px; padding: 6px 14px; background: var(--bg-soft); color: var(--text); font: inherit; cursor: pointer; }
+.doc-image-dialog button:hover { border-color: var(--accent); }
+.doc-image-dialog img { display: block; width: 100%; max-height: 84dvh; object-fit: contain; cursor: zoom-out; }
 .doc-table-wrap { margin: 20px 0; overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; }
 .doc-section table { width: 100%; border-collapse: collapse; font-size: 0.94rem; }
 .doc-section th,

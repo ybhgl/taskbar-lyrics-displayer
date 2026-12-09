@@ -3,8 +3,26 @@
 #include "ui/settings/ids.h"
 #include "ui/settings_dialog.h"
 #include <array>
+#include <utility>
+#include <vector>
 
 namespace settings_ui {
+// 提示文案片段：rowId 非 0 时由窗口替换为该设置的名称（必要时带页面名）。
+struct NoticePart {
+    std::wstring text;
+    int rowId = 0;
+};
+using NoticeParts = std::vector<NoticePart>;
+
+// 一次开关操作的连带结果：被连带改变的其他开关，以及开启后仍未满足的前提开关。
+struct SettingsNotice {
+    int sourceId = 0;
+    bool sourceChecked = false;
+    std::vector<std::pair<int, bool>> linked;
+    int requiredId = 0;
+    bool empty() const { return linked.empty() && requiredId == 0; }
+};
+
 // 设置页的行数据和绑定逻辑。窗口仅处理布局、焦点、编辑器及系统弹窗。
 class SettingsSections {
 public:
@@ -12,8 +30,13 @@ public:
     SettingsState state;
     SettingsActions actions;
     std::array<std::vector<Row>, kSettingsPageCount> rows;
+    // 显示器作用域行不属于任何页面，由窗口显示在受当前配置显示器影响的页面标题右侧。
+    std::vector<Row> scopeRows;
     Row* findRow(int id);
     const Row* findRow(int id) const;
+    bool isScopeRow(int id) const;
+    bool monitorScopeVisible(int page) const;
+    bool scopeRowOnPage(int page, int id) const;
     bool minimalModeActive() const;
     bool backgroundWaveActive() const;
     bool spectrumBackgroundAvailable() const;
@@ -23,6 +46,10 @@ public:
     void onCommand(int id, int option = -1);
     // 监控项顺序不挂在任何设置行上，用独立入口接收拖拽落位，避免被行查找拦截。
     void reorderDockResourceMetric(int metric, int targetIndex);
+    // 取出最近一次开关操作产生的提示并清空。
+    SettingsNotice takeNotice() { return std::exchange(notice_, {}); }
+    // 设置项（option >= 0 时为其中的选项）当前不可用的原因；无已知原因时返回空。
+    NoticeParts disabledReason(int id, int option = -1) const;
     void updateFloatingCardRowsEnabled();
     void updateProgressBackgroundRowsEnabled();
     void updateBackgroundAdjustmentPresentation();
@@ -33,8 +60,13 @@ public:
     void updateIdleQuoteSourceRow();
     void updateIdleRowsEnabled();
     void updateCompactLyricRows();
+    void updateCacheCleanupRow();
+    void updateEmbeddedLengthRow();
 
 private:
+    bool rowOnPage(int page, int id) const;
+    void handleCommand(int id, int option);
+    SettingsNotice notice_;
     Row& addRow(int page, int id, ControlKind kind, const wchar_t* text, const wchar_t* hint,
                 float controlW, float height);
     Row& addToggle(int page, int id, const wchar_t* text, bool checked);
@@ -49,6 +81,7 @@ private:
                    const wchar_t* controlText, float height = kRowH);
     Row& addHeader(int page, const wchar_t* text);
     void createDisplayRows();
+    void createMonitorScopeRows();
     void createTaskbarModeRows();
     void createIdleRows();
     void createBackgroundRows();

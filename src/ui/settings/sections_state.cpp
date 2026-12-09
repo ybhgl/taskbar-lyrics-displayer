@@ -2,6 +2,7 @@
 #include "settings/display_rules.h"
 #include "ui/settings/section_labels.h"
 #include "ui/settings/section_metrics.h"
+#include "ui/settings/ai_section.h"
 #include "ui/settings/lyric_section.h"
 #include "ui/settings/spectrum_section.h"
 #include <algorithm>
@@ -14,7 +15,30 @@ Row* SettingsSections::findRow(int id) {
                 return &row;
         }
     }
+    for (auto& row : scopeRows) {
+        if (row.id == id)
+            return &row;
+    }
     return nullptr;
+}
+
+bool SettingsSections::isScopeRow(int id) const {
+    return std::any_of(scopeRows.begin(), scopeRows.end(),
+                       [id](const Row& row) { return row.id == id; });
+}
+
+// 只在受当前配置显示器影响的页面显示；单显示器时没有可切换的对象，整条隐藏。
+bool SettingsSections::monitorScopeVisible(int page) const {
+    return state.multiMonitorConnected &&
+           (page == kTaskbarModePage || page == kSpectrumPage || page == kLyricsPage ||
+            page == kAiPage);
+}
+
+// 「在此显示器显示」和同步只属于展示模式；频谱、歌词与 AI 页仅切换要按哪台显示器的模式配置。
+bool SettingsSections::scopeRowOnPage(int page, int id) const {
+    if (!monitorScopeVisible(page) || !isScopeRow(id))
+        return false;
+    return id == kIdTaskbarMonitor || page == kTaskbarModePage;
 }
 
 bool SettingsSections::minimalModeActive() const {
@@ -83,28 +107,20 @@ void SettingsSections::updateBackgroundAdjustmentPresentation() {
 
 void SettingsSections::updateImmersiveRowsEnabled() {
     auto* mode = findRow(kIdTaskbarViewMode);
-    const int selectedMode = mode ? std::clamp(mode->selected, 0, 2) : 0;
+    const int selectedMode = mode ? std::clamp(mode->selected, 0, 3) : 0;
     const bool monitorActive = !state.multiMonitorConnected || state.monitorEnabled;
     const bool hasTaskbar = state.editingMonitorHasTaskbar;
     const bool vertical = state.editingMonitorVertical;
     const bool immersiveEnabled = hasTaskbar && !vertical;
     const bool appBarEnabled = monitorActive && selectedMode == 2;
+    const bool floatingEnabled = monitorActive && selectedMode == 3;
     if (auto* row = findRow(kIdTaskbarMonitor)) {
         row->enabled = state.multiMonitorConnected;
-        row->hint = state.multiMonitorConnected
-                        ? L"以下展示模式、背景与资源监视配置均仅对当前选中的显示器生效。"
-                        : L"当前仅连接一台显示器；连接多台显示器后可分别为每台显示器设置不同模式与效果。";
-        row->showHint = true;
+        row->controlText = monitorScopeText(state, monitorActive);
     }
     if (auto* row = findRow(kIdMonitorEnabled)) {
         row->checked = monitorActive;
         row->enabled = state.multiMonitorConnected && (!monitorActive || state.monitorDisableAllowed);
-        row->hint = state.multiMonitorConnected
-                        ? (state.monitorDisableAllowed
-                               ? L"关闭后仅隐藏该显示器，并保留它当前的模式与效果设置。"
-                               : L"至少保留一台显示器显示；如需全部关闭，请使用右键菜单中的「关闭任务栏歌词」。")
-                        : L"单显示器下如需关闭，请使用右键菜单中的「关闭任务栏歌词」。";
-        row->showHint = true;
     }
     if (auto* row = findRow(kIdApplyMonitorToAll))
         row->enabled = state.multiMonitorConnected;
@@ -117,11 +133,34 @@ void SettingsSections::updateImmersiveRowsEnabled() {
             mode->optionEnabled[1] = monitorActive && immersiveEnabled;
         if (mode->optionEnabled.size() > 2)
             mode->optionEnabled[2] = monitorActive;
-        mode->hint = hasTaskbar ? L"" : L"当前显示器未开启系统任务栏，仅可使用 Dock 模式。";
+        if (mode->optionEnabled.size() > 3)
+            mode->optionEnabled[3] = monitorActive;
+        mode->hint =
+            hasTaskbar ? L"" : L"当前显示器未开启系统任务栏，仅可使用 Dock 模式或悬浮模式。";
         mode->showHint = !mode->hint.empty();
     }
     if (auto* row = findRow(kIdAppBarEdge))
         row->enabled = appBarEnabled;
+    if (auto* row = findRow(kIdEmbeddedLength))
+        row->enabled = monitorActive && hasTaskbar && selectedMode == 0;
+    updateEmbeddedLengthRow();
+    if (auto* row = findRow(kIdFloatingStyle))
+        row->enabled = floatingEnabled;
+    {
+        const auto* style = findRow(kIdFloatingStyle);
+        const bool capsule = style && style->selected == 1;
+        if (auto* row = findRow(kIdFloatingBarScale))
+            row->enabled = floatingEnabled && !capsule;
+        if (auto* row = findRow(kIdFloatingCapsuleAutoHide))
+            row->enabled = floatingEnabled && capsule;
+        if (auto* row = findRow(kIdFloatingCapsuleOrientation))
+            row->enabled = floatingEnabled && capsule;
+    }
+    for (const int id : {kIdFloatingBackgroundOpacity, kIdFloatingInvertBackground,
+                         kIdFloatingTopmost, kIdFloatingIgnoreFullscreen, kIdFloatingLocked}) {
+        if (auto* row = findRow(id))
+            row->enabled = floatingEnabled;
+    }
     if (auto* row = findRow(kIdImmersiveBackgroundAdjustment)) {
         row->selected = std::clamp(state.immersiveBackgroundAdjustment, 0, 1);
         row->enabled =
@@ -158,9 +197,9 @@ void SettingsSections::updateImmersiveRowsEnabled() {
         row->hint =
             (resourceExtrasEnabled && !anyResourceMetric)
                 ? (appBarEnabled
-                       ? L"Dock 模式下当前未勾选任何监控项，右侧暂不显示资源监视且不进行采样；请在下方“显示监控项”中至少勾选一项。"
-                       : L"当前未勾选任何监控项，任务栏暂不显示资源监视且不进行采样；请在下方“显示监控项”中至少勾选一项。")
-                : L"仅内嵌模式生效。按下方已勾选的监控项顺序显示，多页可用滚轮切换。";
+                       ? L"Dock 模式下未勾选任何监控项，暂不显示也不采样；请在下方「显示监控项」中勾选。"
+                       : L"未勾选任何监控项，暂不显示也不采样；请在下方「显示监控项」中勾选。")
+                : L"按勾选顺序显示，多页时可用滚轮切换。";
         row->showHint = true;
     }
     if (auto* row = findRow(kIdEmbeddedAutoWidth)) {
@@ -179,8 +218,6 @@ void SettingsSections::updateImmersiveRowsEnabled() {
     if (auto* row = findRow(kIdDockResourceHideLabels))
         row->enabled = resourceExtrasEnabled && anyResourceMetric;
     updateMediaControlRowsEnabled();
-    if (auto* row = findRow(kIdAlignment))
-        row->enabled = state.anyHorizontalEmbeddedHostActive;
 }
 
 void SettingsSections::syncResourceMetricsRow(bool enabled, bool appBarEnabled) {
@@ -218,10 +255,7 @@ void SettingsSections::syncResourceMetricsRow(bool enabled, bool appBarEnabled) 
         row->hint = L"已选 " + std::to_wstring(selectedCount) + L" 项：" + summary +
                     L"；点击按钮可勾选并调整顺序";
     } else if (enabled) {
-        row->hint =
-            appBarEnabled
-                ? L"未选择任何监控项，Dock 右侧暂不显示资源监视且不进行采样；请点击右侧按钮至少勾选一项。"
-                : L"未选择任何监控项，任务栏暂不显示资源监视且不进行采样；请点击右侧按钮至少勾选一项。";
+        row->hint = L"未选择任何监控项，暂不显示也不采样。";
     } else {
         row->hint = L"未选择任何监控项";
     }
@@ -262,16 +296,16 @@ void SettingsSections::updateTickTickRows() {
     if (auto* row = findRow(kIdTickTickEnabled)) {
         row->checked = enabled;
         row->enabled = true;
-        row->hint = hasToken ? (enabled ? L"已开启自动同步，并在空闲卡片中显示今日任务。"
-                                        : L"已关闭自动同步和今日任务入口；API 口令仍保留在本机。")
-                             : L"未配置 API 口令，当前处于隐式关闭状态；开启时会先要求填写口令。";
+        row->hint = hasToken ? (enabled ? L"自动同步，并在空闲卡片中显示今日任务。"
+                                        : L"已关闭，API 口令仍保留在本机。")
+                             : L"未配置 API 口令，开启时会先要求填写。";
         row->showHint = true;
         row->minHeight = kRowTallH;
         row->height = row->minHeight;
     }
     if (auto* row = findRow(kIdTickTickApiToken)) {
-        row->hint = L"在滴答清单网页版的「设置 → 账号与安全 → API 口令」中创建并复制；"
-                    L"程序只将口令保存到 Windows 凭据管理器。";
+        row->hint = L"在滴答清单网页版「设置 → 账号与安全 → API 口令」中创建，"
+                    L"只保存在 Windows 凭据管理器。";
         row->controlText = state.tickTickApiTokenConfigured ? L"已配置" : L"未配置";
         row->showHint = true;
         row->minHeight = kRowTallH;
@@ -303,10 +337,42 @@ void SettingsSections::updateTickTickRows() {
 void SettingsSections::updateIdleQuoteSourceRow() {
     if (auto* row = findRow(kIdIdleQuoteSource)) {
         row->hint = idleQuoteSourceHint(state.idleQuoteSource);
+        row->showHint = !row->hint.empty();
+        row->minHeight = row->showHint ? kRowTallH : kRowH;
+        row->height = row->minHeight;
+    }
+}
+
+void SettingsSections::updateCacheCleanupRow() {
+    if (auto* row = findRow(kIdCacheCleanup)) {
+        row->hint = state.cacheCleanupStatus.empty()
+                        ? L"清除歌词缓存、AI 结果和历史日志，不影响当前歌词。"
+                        : state.cacheCleanupStatus;
         row->showHint = true;
         row->minHeight = kRowTallH;
-        row->height = kRowTallH;
+        row->height = row->minHeight;
+        row->controlText = state.cacheCleanupRunning ? L"清除中…" : L"选择内容…";
+        row->enabled = !state.cacheCleanupRunning;
     }
+}
+
+// 同一行按当前配置显示器的任务栏方向显示宽度或高度；另一方向的值保持不变。
+void SettingsSections::updateEmbeddedLengthRow() {
+    auto* row = findRow(kIdEmbeddedLength);
+    if (!row)
+        return;
+    const bool vertical = state.editingMonitorVertical;
+    row->text = vertical ? L"竖向歌词高度" : L"歌词宽度";
+    row->minValue = vertical ? kEmbeddedVerticalLengthPercentMin : kEmbeddedWidthPercentMin;
+    row->maxValue = vertical ? kEmbeddedVerticalLengthPercentMax : kEmbeddedWidthPercentMax;
+    row->value = std::clamp(vertical ? state.embeddedVerticalLengthPercent
+                                     : state.embeddedWidthPercent,
+                            row->minValue, row->maxValue);
+    row->hint = vertical ? L"空间不足时仍会自动压缩、换位或隐藏，不会遮挡应用图标。"
+                         : L"不含频谱与常驻控件；空间不足时仍会自动压缩、换位或隐藏。";
+    row->showHint = true;
+    row->minHeight = kRowTallH;
+    row->height = row->minHeight;
 }
 
 int SettingsSections::idleTextMode() const {
@@ -387,7 +453,7 @@ void SettingsSections::syncDisplayRows(const SettingsState& s) {
         row->enabled = s.albumCoverVisible;
     }
     if (auto* row = findRow(kIdCoverEffect)) {
-        row->selected = minimal ? 0 : (s.coverEffectVinyl ? 1 : 0);
+        row->selected = minimal ? 0 : static_cast<int>(s.coverEffect);
         row->enabled = s.albumCoverVisible && !minimal;
     }
     if (auto* row = findRow(kIdTaskbarContextMenu))
@@ -400,15 +466,33 @@ void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {
     const bool vertical = s.editingMonitorVertical;
     const bool monitorActive = !s.multiMonitorConnected || s.monitorEnabled;
     if (auto* row = findRow(kIdTaskbarViewMode))
-        row->selected = std::clamp(s.taskbarViewMode, 0, 2);
+        row->selected = std::clamp(s.taskbarViewMode, 0, 3);
     if (auto* row = findRow(kIdTaskbarMonitor)) {
-        row->controlText = s.taskbarMonitorLabel;
+        row->controlText = monitorScopeText(s, monitorActive);
         row->enabled = s.multiMonitorConnected;
     }
     if (auto* row = findRow(kIdMonitorEnabled))
         row->checked = monitorActive;
     if (auto* row = findRow(kIdAppBarEdge))
         row->selected = std::clamp(s.appBarEdge, 0, 1);
+    if (auto* row = findRow(kIdFloatingStyle))
+        row->selected = std::clamp(s.floatingStyle, 0, 1);
+    if (auto* row = findRow(kIdFloatingBarScale))
+        row->value = std::clamp(s.floatingBarScale, kFloatingBarScaleMin, kFloatingBarScaleMax);
+    if (auto* row = findRow(kIdFloatingBackgroundOpacity))
+        row->value = std::clamp(s.floatingBackgroundOpacity, 0, 100);
+    if (auto* row = findRow(kIdFloatingCapsuleAutoHide))
+        row->checked = s.floatingCapsuleAutoHide;
+    if (auto* row = findRow(kIdFloatingCapsuleOrientation))
+        row->selected = s.floatingCapsuleVertical ? 1 : 0;
+    if (auto* row = findRow(kIdFloatingTopmost))
+        row->checked = s.floatingTopmost;
+    if (auto* row = findRow(kIdFloatingInvertBackground))
+        row->checked = s.floatingInvertBackground;
+    if (auto* row = findRow(kIdFloatingIgnoreFullscreen))
+        row->checked = s.floatingIgnoreFullscreen;
+    if (auto* row = findRow(kIdFloatingLocked))
+        row->checked = s.floatingLocked;
     if (auto* row = findRow(kIdImmersiveBackgroundAdjustment))
         row->selected = std::clamp(s.immersiveBackgroundAdjustment, 0, 1);
     if (auto* row = findRow(kIdEmbeddedAutoWidth))
@@ -560,8 +644,8 @@ void SettingsSections::syncPlayerRows(const SettingsState& s) {
             mode == 1
                 ? L"仅识别列表中的通用 SMTC 应用。"
             : mode == 2
-                ? L"忽略列表中的通用 SMTC 应用，其余支持的软件正常识别。"
-                : L"切换为“仅白名单”或“排除黑名单”后可管理需要指定识别或排除的软件。";
+                ? L"忽略列表中的应用，其余应用正常识别。"
+                : L"选择「仅白名单」或「排除黑名单」后可编辑。";
         row->showHint = true;
         const size_t visibleCount = mode == 0 ? 0 : s.genericSmtcRules.size();
         const size_t slots = std::max<size_t>(1, visibleCount);
@@ -577,14 +661,14 @@ void SettingsSections::update(const SettingsState& s) {
     syncIdleRows(s);
     syncDisplayRows(s);
     syncTaskbarModeRows(s);
-    settings_ui::updateSpectrumRows(rows[kSpectrumPage], s);
     syncBackgroundRows(s);
     syncMediaControlRows(s);
     syncPlayerRows(s);
     syncFloatingCardRows(s);
     syncSongToastRows(s);
     settings_ui::updateLyricRows(rows[kLyricsPage], s);
-    updateImmersiveRowsEnabled();
+    settings_ui::updateAiRows(rows[kAiPage], s);
+    updateCacheCleanupRow();
 }
 
 const Row* SettingsSections::findRow(int id) const {
@@ -593,6 +677,10 @@ const Row* SettingsSections::findRow(int id) const {
             if (row.id == id)
                 return &row;
         }
+    }
+    for (const auto& row : scopeRows) {
+        if (row.id == id)
+            return &row;
     }
     return nullptr;
 }

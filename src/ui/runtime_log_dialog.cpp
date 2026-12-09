@@ -3,6 +3,7 @@
 
 #include "ui/app_icon.h"
 #include "ui/dialog_notify.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_theme.h"
 
@@ -33,7 +34,6 @@ constexpr float kWindowW = 780.0f;
 constexpr float kWindowH = 780.0f;
 constexpr float kMinClientWidthDip = 620.0f;
 constexpr float kMinClientHeightDip = 520.0f;
-constexpr float kMinClientAspectRatio = kMinClientWidthDip / kMinClientHeightDip;
 constexpr float kPagePadding = 24.0f;
 constexpr float kCardGap = 12.0f;
 constexpr float kCardRadius = 8.0f;
@@ -180,6 +180,11 @@ struct RuntimeLogDialog::Impl {
     DirectoryCallback onDirectoryChanged;
     RetentionCallback onRetentionChanged;
     fluent::FluentDialogSurface surface;
+    fluent::CaptionBar caption;
+    // 启用自定义标题栏时滚动视口从标题栏下方开始。
+    float viewportTop = 0.0f;
+    // 首张状态卡片在滚动内容中的顶边，其余卡片与按钮按它依次排布。
+    float statusTop = kPagePadding;
     bool backdrop = false;
     int hoverId = 0;
     int pressedId = 0;
@@ -210,7 +215,8 @@ struct RuntimeLogDialog::Impl {
     float frameDetailsHeight = 0;
 
     float contentHeight(float height) const {
-        return std::max(height, (showDiagnostics ? 970.0f : 800.0f) + frameDetailsHeight);
+        return std::max(height,
+                        statusTop + (showDiagnostics ? 888.0f : 718.0f) + frameDetailsHeight);
     }
 
     float scrollBarDirtyLeft() const {
@@ -221,8 +227,9 @@ struct RuntimeLogDialog::Impl {
         const float height = contentHeight(viewHeight);
         maxScroll = std::max(0.0f, height - viewHeight);
         scrollY = std::clamp(scrollY, 0.0f, maxScroll);
-        scrollTrack = D2D1::RectF(clientWidthDip - 14.0f, 8.0f, clientWidthDip - 4.0f,
-                                  std::max(8.0f, viewHeight - 8.0f));
+        scrollTrack = D2D1::RectF(clientWidthDip - 14.0f, viewportTop + 8.0f,
+                                  clientWidthDip - 4.0f,
+                                  viewportTop + std::max(8.0f, viewHeight - 8.0f));
         const float trackHeight = scrollTrack.bottom - scrollTrack.top;
         const float thumbHeight =
             std::min(trackHeight, std::max(28.0f, trackHeight * viewHeight / std::max(1.0f, height)));
@@ -262,7 +269,10 @@ struct RuntimeLogDialog::Impl {
     }
 
     int hitTest(float x, float y) const {
-        y += scrollY;
+        // 自定义标题栏占据视口上方的固定条带，内容坐标从视口顶边开始。
+        if (y < viewportTop)
+            return 0;
+        y += scrollY - viewportTop;
         if (contains(diagnosticsRect, x, y))
             return kHitDiagnostics;
         if (contains(coverToggleRect, x, y))
@@ -278,21 +288,24 @@ struct RuntimeLogDialog::Impl {
 
     void updateLayout(size_t frameRateCount, float clientWidth, float clientHeight) {
         clientWidthDip = std::max(1.0f, clientWidth);
-        viewHeight = std::max(0.0f, clientHeight);
+        viewportTop = caption.active() ? fluent::CaptionBar::kHeight : 0.0f;
+        statusTop = caption.active() ? fluent::CaptionBar::kContentGap : kPagePadding;
+        viewHeight = std::max(0.0f, clientHeight - viewportTop);
         // 为右侧滚动条预留独立重绘带，使其在滚动期间与合成层互不覆盖。
         scrollViewportRight = std::max(1.0f, clientWidthDip - 12.0f);
         const auto content = fluent::centeredDialogLayout(clientWidthDip);
         const float width = content.width;
         frameDetailsHeight = static_cast<float>(frameRateCount) * 26.0f;
         const float height = contentHeight(viewHeight);
-        scrollView.layout(D2D1::RectF(0.0f, 0.0f, scrollViewportRight, viewHeight),
+        scrollView.layout(D2D1::RectF(0.0f, viewportTop, scrollViewportRight,
+                                      viewportTop + viewHeight),
                           height, surface.dpi());
         scrollY = scrollView.offset();
         updateScrollBarGeometry();
-        diagnosticsRect = D2D1::RectF(kPagePadding, 562.0f + frameDetailsHeight,
-                                      width - kPagePadding, 594.0f + frameDetailsHeight);
+        diagnosticsRect = D2D1::RectF(kPagePadding, statusTop + 480.0f + frameDetailsHeight,
+                                      width - kPagePadding,
+                                      statusTop + 512.0f + frameDetailsHeight);
 
-        const float statusTop = 82.0f;
         const float songH = 68.0f;
         const float gridTop = statusTop + songH + kCardGap;
         const float contentWidth = std::max(1.0f, width - kPagePadding * 2.0f);
@@ -338,18 +351,11 @@ struct RuntimeLogDialog::Impl {
                     const D2D1_RECT_F& rect, const std::wstring& text, int id,
                     bool accent = false) {
         const auto& p = painter.colors();
-        const bool hovered = hoverId == id;
-        const bool pressed = pressedId == id;
-        D2D1_COLOR_F fill = accent ? p.accent : p.controlFill;
-        if (pressed)
-            fill = accent ? p.accentPressed : p.controlPressed;
-        else if (hovered)
-            fill = accent ? p.accentHover : p.controlHover;
-        painter.fillRoundRect(fill, rect, fluent::metrics::controlRadius);
-        if (!accent)
-            painter.strokeRoundRect(p.controlStroke, rect, 1.0f, fluent::metrics::controlRadius);
+        // 按钮画在滚动合成层内，悬停直接切换，不为淡入淡出逐帧重绘整层内容。
+        const D2D1_COLOR_F textColor = fluent::drawButtonFace(
+            painter, rect, accent, true, hoverId == id ? 1.0f : 0.0f, pressedId == id, false);
         painter.drawText(text, painter.textFormat(fluent::font_sizes::label, 600, true, true), rect,
-                         accent ? p.textOnAccent : p.text);
+                         textColor);
         if (focusVisible && focusedId == id)
             painter.strokeRoundRect(p.accent,
                                     D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f,
@@ -377,42 +383,9 @@ struct RuntimeLogDialog::Impl {
     }
 
     void drawCoverToggle(fluent::FluentDialogSurface::Painter& painter, bool checked) {
-        const auto& p = painter.colors();
-        const bool hovered = hoverId == kHitCoverToggle;
-        const bool pressed = pressedId == kHitCoverToggle;
-        const bool focused = focusedId == kHitCoverToggle && focusVisible;
-        const float trackH = std::min(kCoverToggleHeightDip,
-                                      coverToggleRect.bottom - coverToggleRect.top);
-        const float centerY = (coverToggleRect.top + coverToggleRect.bottom) * 0.5f;
-        const D2D1_RECT_F track = D2D1::RectF(
-            coverToggleRect.left + 0.5f, centerY - trackH * 0.5f,
-            coverToggleRect.right - 0.5f, centerY + trackH * 0.5f);
-        const float radius = trackH * 0.5f;
-        const float knobR = std::max(1.0f, trackH * 0.5f - 3.5f);
-        const float knobX = checked ? track.right - trackH * 0.5f
-                                    : track.left + trackH * 0.5f;
-        if (checked) {
-            painter.fillRoundRect(pressed ? p.accentPressed
-                                          : hovered ? p.accentHover : p.accent,
-                                  track, radius);
-            if (auto* br = painter.brush(p.textOnAccent))
-                painter.target()->FillEllipse(
-                    D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR, knobR), br);
-        } else {
-            painter.fillRoundRect(pressed ? p.controlPressed
-                                          : hovered ? p.controlHover : p.controlFill,
-                                  track, radius);
-            painter.strokeRoundRect(p.textSecondary, track, 1.0f, radius);
-            if (auto* br = painter.brush(p.textSecondary))
-                painter.target()->FillEllipse(
-                    D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR, knobR), br);
-        }
-        if (focused)
-            painter.strokeRoundRect(
-                p.accent,
-                D2D1::RectF(track.left + 1.5f, track.top + 1.5f,
-                            track.right - 1.5f, track.bottom - 1.5f),
-                1.5f, std::max(1.0f, radius - 1.5f));
+        fluent::drawToggleSwitch(painter, coverToggleRect, checked ? 1.0f : 0.0f, true,
+                                 hoverId == kHitCoverToggle ? 1.0f : 0.0f,
+                                 focusedId == kHitCoverToggle && focusVisible);
     }
 
     void drawCoverCard(fluent::FluentDialogSurface::Painter& painter,
@@ -495,26 +468,17 @@ struct RuntimeLogDialog::Impl {
                       const runtime_log::RuntimeLogSnapshot& snapshot, float scrollOffset) {
         D2D1_MATRIX_3X2_F previousTransform{};
         painter.target()->GetTransform(&previousTransform);
-        // 叠加 CompositedScrollView 的缓存纹理变换，避免覆盖其采样原点。
+        // 叠加 CompositedScrollView 的缓存纹理变换，避免覆盖其采样原点；
+        // 该变换按客户区坐标绘制，内容坐标需加上视口顶边。
         painter.target()->SetTransform(
-            D2D1::Matrix3x2F::Translation(0.0f, -scrollOffset) * previousTransform);
+            D2D1::Matrix3x2F::Translation(0.0f, viewportTop - scrollOffset) * previousTransform);
         const auto& p = painter.colors();
         const auto content = fluent::centeredDialogLayout(width);
         width = content.width;
         const float contentLeft = content.offsetX + kPagePadding;
         const float contentRight = content.offsetX + width - kPagePadding;
         const float contentWidth = std::max(1.0f, width - kPagePadding * 2.0f);
-        const float titleY = 20.0f;
-        painter.drawText(L"运行日志", painter.textFormat(fluent::font_sizes::largeTitle, 600, false, true),
-                         D2D1::RectF(contentLeft, titleY, contentRight, titleY + 30.0f),
-                         p.text);
-        painter.drawText(L"当前会话状态与资源占用；详细事件写入下方日志文件",
-                         painter.textFormat(fluent::font_sizes::caption, 400, false, true),
-                         D2D1::RectF(contentLeft, titleY + 32.0f, contentRight,
-                                     titleY + 54.0f),
-                         p.textSecondary);
 
-        const float statusTop = 82.0f;
         const float songH = 68.0f;
         std::wstring songValue = L"暂无播放";
         if (snapshot.playbackActive && !snapshot.currentTitle.empty()) {
@@ -543,17 +507,21 @@ struct RuntimeLogDialog::Impl {
         drawCard(painter, card(1, 1), L"GPU", percentText(snapshot.gpuPercent));
         drawCard(painter, card(2, 1), L"专用内存", memoryText(snapshot.memoryBytes));
 
-        const D2D1_RECT_F detailsRect = D2D1::RectF(contentLeft, 338.0f, contentRight,
-                                                   550.0f + frameDetailsHeight);
+        const float detailsTop = statusTop + 256.0f;
+        const D2D1_RECT_F detailsRect = D2D1::RectF(contentLeft, detailsTop, contentRight,
+                                                   detailsTop + 212.0f + frameDetailsHeight);
         painter.fillRoundRect(p.cardFill, detailsRect, kCardRadius);
         painter.strokeRoundRect(p.cardStroke, detailsRect, 1.0f, kCardRadius);
         const std::wstring rendering = snapshot.renderMode;
         painter.drawText(L"播放与匹配", painter.textFormat(fluent::font_sizes::body, 600, false, true),
-                         D2D1::RectF(contentLeft + 14.0f, 348.0f, contentLeft + 150.0f, 374.0f), p.text);
+                         D2D1::RectF(contentLeft + 14.0f, detailsTop + 10.0f, contentLeft + 150.0f,
+                                     detailsTop + 36.0f),
+                         p.text);
         painter.drawTrimmedText(rendering, painter.textFormat(fluent::font_sizes::caption, 400, false, true),
-                                D2D1::RectF(contentLeft + 150.0f, 348.0f, contentRight - 14.0f, 374.0f),
+                                D2D1::RectF(contentLeft + 150.0f, detailsTop + 10.0f,
+                                            contentRight - 14.0f, detailsTop + 36.0f),
                                 p.textSecondary);
-        float detailY = 378.0f;
+        float detailY = detailsTop + 40.0f;
         for (const auto& [label, value] : snapshot.playbackDetails) {
             painter.drawText(label, painter.textFormat(fluent::font_sizes::caption, 500, false, true),
                              D2D1::RectF(contentLeft + 14.0f, detailY, contentLeft + 116.0f, detailY + 26.0f),
@@ -581,8 +549,9 @@ struct RuntimeLogDialog::Impl {
         drawButton(painter, diagnosticsRect, showDiagnostics ? L"收起诊断详情" : L"展开诊断详情",
                    kHitDiagnostics);
         if (showDiagnostics) {
-            const auto rect = D2D1::RectF(contentLeft + 14.0f, 602.0f + frameDetailsHeight,
-                                          contentRight - 14.0f, 770.0f + frameDetailsHeight);
+            const auto rect =
+                D2D1::RectF(contentLeft + 14.0f, statusTop + 520.0f + frameDetailsHeight,
+                            contentRight - 14.0f, statusTop + 688.0f + frameDetailsHeight);
             auto* format = painter.textFormat(fluent::font_sizes::caption, 400);
             if (auto* text = painter.textLayout(snapshot.diagnosticText, format,
                                                rect.right - rect.left, rect.bottom - rect.top)) {
@@ -648,6 +617,7 @@ struct RuntimeLogDialog::Impl {
             true, contentDirty);
         if (maxScroll > 0.0f)
             painter.fillRoundRect(painter.colors().textSecondary, scrollThumb, 1.5f);
+        caption.paint(painter);
     }
 
     void pickDirectory() {
@@ -739,9 +709,7 @@ struct RuntimeLogDialog::Impl {
             : focusedId == kHitChooseDirectory ? chooseRect
             : focusedId == kHitOpenDirectory ? openRect : retentionRect;
         scrollY = scrollView.offset();
-        RECT client{};
-        GetClientRect(hwnd, &client);
-        const float height = static_cast<float>(client.bottom) / surface.dipScale();
+        const float height = viewHeight;
         if (rect.top < scrollY)
             scrollTo(std::floor(rect.top));
         else if (rect.bottom > scrollY + height)
@@ -750,6 +718,8 @@ struct RuntimeLogDialog::Impl {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (LRESULT result = 0; caption.handle(msg, wp, lp, result))
+            return result;
         switch (msg) {
         case WM_CREATE:
             backdrop = fluent::styleDialogWindow(hwnd, false);
@@ -763,14 +733,17 @@ struct RuntimeLogDialog::Impl {
                         fullRedraw ? 0
                                    : static_cast<LONG>(std::floor(scrollBarDirtyLeft() * s));
                     const RECT dirty{
-                        dirtyLeft, 0,
+                        dirtyLeft, static_cast<LONG>(std::floor(viewportTop * s)),
                         static_cast<LONG>(std::ceil(clientWidthDip * s)),
-                        static_cast<LONG>(std::ceil(viewHeight * s))};
+                        static_cast<LONG>(std::ceil((viewportTop + viewHeight) * s))};
                     surface.invalidate(&dirty);
                 }))
                 return -1;
+            caption.attach(hwnd, surface, kDialogStyle, kDialogExStyle, {});
+            caption.setTitle(settings_icon::Kind::Log, L"运行日志");
             SetTimer(hwnd, kRefreshTimer, 1000, nullptr);
             layout();
+            caption.update(backdrop);
             return 0;
         case WM_TIMER:
             if (scrollView.tick(wp))
@@ -799,7 +772,8 @@ struct RuntimeLogDialog::Impl {
             return 0;
         case WM_SIZING:
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
-                                                     kMinClientAspectRatio);
+                                                     caption.minClientAspectRatio(
+                                                         kMinClientWidthDip, kMinClientHeightDip));
             return TRUE;
         case WM_DPICHANGED: {
             scrollView.stop();
@@ -818,6 +792,7 @@ struct RuntimeLogDialog::Impl {
             scrollLayerPainted = false;
             backdrop = fluent::restyleDialogWindow(hwnd, backdrop, false);
             surface.setBackdrop(backdrop);
+            caption.update(backdrop);
             invalidateContent(true);
             return 0;
         case WM_PAINT: {

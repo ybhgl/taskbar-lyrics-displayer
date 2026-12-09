@@ -1,6 +1,7 @@
 #include "ui/settings/sections.h"
 #include "ui/settings/section_labels.h"
 #include "ui/settings/section_metrics.h"
+#include "ui/settings/ai_section.h"
 #include "ui/settings/lyric_section.h"
 #include "ui/settings/spectrum_section.h"
 #include <algorithm>
@@ -288,11 +289,45 @@ void SettingsSections::reorderDockResourceMetric(int metric, int targetIndex) {
         actions.onDockResourceReorder(metric, targetIndex);
 }
 
+// 操作前后比较全部开关，连带改变既包括本地互斥规则，也包括应用层同步回来的约束结果。
 void SettingsSections::onCommand(int id, int option) {
-    if (id >= kIdOpenDocs && id <= kIdOpenAbout) {
+    const Row* source = findRow(id);
+    if (!source || source->kind != ControlKind::Toggle || !source->enabled) {
+        handleCommand(id, option);
+        return;
+    }
+    std::vector<std::pair<int, bool>> before;
+    for (const auto& page : rows) {
+        for (const auto& row : page) {
+            if (row.kind == ControlKind::Toggle && row.id != id)
+                before.emplace_back(row.id, row.checked);
+        }
+    }
+    handleCommand(id, option);
+    const Row* after = findRow(id);
+    if (!after)
+        return;
+    SettingsNotice notice;
+    notice.sourceId = id;
+    notice.sourceChecked = after->checked;
+    for (const auto& [rowId, checked] : before) {
+        if (const Row* row = findRow(rowId); row && row->checked != checked)
+            notice.linked.emplace_back(rowId, row->checked);
+    }
+    if (after->checked && after->requiresId != 0) {
+        if (const Row* required = findRow(after->requiresId); required && !required->checked)
+            notice.requiredId = after->requiresId;
+    }
+    if (!notice.empty())
+        notice_ = std::move(notice);
+}
+
+void SettingsSections::handleCommand(int id, int option) {
+    if (id >= kIdOpenDocs && id <= kIdOpenOnboarding) {
         const auto& action = id == kIdOpenDocs       ? actions.onOpenDocs
                              : id == kIdOpenFeedback ? actions.onOpenFeedback
-                                                     : actions.onOpenAbout;
+                             : id == kIdOpenAbout    ? actions.onOpenAbout
+                                                     : actions.onOpenOnboarding;
         if (action)
             action();
         return;
@@ -315,6 +350,8 @@ void SettingsSections::onCommand(int id, int option) {
     if (settings_ui::handleLyricCommand(id, *row, rows[kLyricsPage], state, actions, option)) {
         return;
     }
+    if (settings_ui::handleAiCommand(id, *row, rows[kAiPage], state, actions, option))
+        return;
     if (onIdleCommand(id, row, option) || onSpectrumCommand(id, row) ||
         onFloatingCardCommand(id, row) || onSongToastCommand(id, row)) {
         return;
@@ -364,8 +401,9 @@ void SettingsSections::onCommand(int id, int option) {
         }
         break;
     case kIdCoverEffect:
-        if (actions.onCoverEffectVinyl)
-            actions.onCoverEffectVinyl(row->selected == 1);
+        if (actions.onCoverEffect)
+            actions.onCoverEffect(static_cast<AlbumCoverEffect>(
+                std::clamp(row->selected, 0, static_cast<int>(AlbumCoverEffect::Stack))));
         break;
     case kIdDockPetVisible:
         row->checked = !row->checked;
@@ -380,12 +418,14 @@ void SettingsSections::onCommand(int id, int option) {
     case kIdTaskbarViewMode:
         if ((row->selected == 0 && !state.editingMonitorHasTaskbar) ||
             (row->selected == 1 && (!state.editingMonitorHasTaskbar || state.editingMonitorVertical))) {
-            row->selected = std::clamp(state.taskbarViewMode, 0, 2);
+            row->selected = std::clamp(state.taskbarViewMode, 0, 3);
             break;
         }
-        state.taskbarViewMode = std::clamp(row->selected, 0, 2);
+        state.taskbarViewMode = std::clamp(row->selected, 0, 3);
         updateImmersiveRowsEnabled();
         updateIdleRowsEnabled();
+        settings_ui::updateLyricRows(rows[kLyricsPage], state);
+        settings_ui::updateAiRows(rows[kAiPage], state);
         if (actions.onTaskbarViewMode)
             actions.onTaskbarViewMode(state.taskbarViewMode);
         break;
@@ -420,6 +460,65 @@ void SettingsSections::onCommand(int id, int option) {
         state.appBarEdge = std::clamp(row->selected, 0, 1);
         if (actions.onAppBarEdge)
             actions.onAppBarEdge(state.appBarEdge);
+        break;
+    case kIdFloatingStyle:
+        state.floatingStyle = std::clamp(row->selected, 0, 1);
+        updateImmersiveRowsEnabled();
+        settings_ui::updateLyricRows(rows[kLyricsPage], state);
+        settings_ui::updateAiRows(rows[kAiPage], state);
+        if (actions.onFloatingStyle)
+            actions.onFloatingStyle(state.floatingStyle);
+        break;
+    case kIdFloatingBarScale:
+        state.floatingBarScale = row->value;
+        if (actions.onFloatingBarScale)
+            actions.onFloatingBarScale(row->value);
+        break;
+    case kIdEmbeddedLength:
+        (state.editingMonitorVertical ? state.embeddedVerticalLengthPercent
+                                      : state.embeddedWidthPercent) = row->value;
+        if (actions.onEmbeddedLength)
+            actions.onEmbeddedLength(row->value);
+        break;
+    case kIdFloatingBackgroundOpacity:
+        state.floatingBackgroundOpacity = row->value;
+        if (actions.onFloatingBackgroundOpacity)
+            actions.onFloatingBackgroundOpacity(row->value);
+        break;
+    case kIdFloatingCapsuleAutoHide:
+        row->checked = !row->checked;
+        state.floatingCapsuleAutoHide = row->checked;
+        if (actions.onFloatingCapsuleAutoHide)
+            actions.onFloatingCapsuleAutoHide(row->checked);
+        break;
+    case kIdFloatingCapsuleOrientation:
+        state.floatingCapsuleVertical = row->selected == 1;
+        if (actions.onFloatingCapsuleVertical)
+            actions.onFloatingCapsuleVertical(row->selected == 1 ? 1 : 0);
+        break;
+    case kIdFloatingTopmost:
+        row->checked = !row->checked;
+        state.floatingTopmost = row->checked;
+        if (actions.onFloatingTopmost)
+            actions.onFloatingTopmost(row->checked);
+        break;
+    case kIdFloatingInvertBackground:
+        row->checked = !row->checked;
+        state.floatingInvertBackground = row->checked;
+        if (actions.onFloatingInvertBackground)
+            actions.onFloatingInvertBackground(row->checked);
+        break;
+    case kIdFloatingIgnoreFullscreen:
+        row->checked = !row->checked;
+        state.floatingIgnoreFullscreen = row->checked;
+        if (actions.onFloatingIgnoreFullscreen)
+            actions.onFloatingIgnoreFullscreen(row->checked);
+        break;
+    case kIdFloatingLocked:
+        row->checked = !row->checked;
+        state.floatingLocked = row->checked;
+        if (actions.onFloatingLocked)
+            actions.onFloatingLocked(row->checked);
         break;
     case kIdImmersiveBackgroundAdjustment:
         state.immersiveBackgroundAdjustment = std::clamp(row->selected, 0, 1);
@@ -582,6 +681,10 @@ void SettingsSections::onCommand(int id, int option) {
     case kIdFullscreenRenderModeMonitor:
         if (actions.onChooseFullscreenRenderModeMonitor)
             actions.onChooseFullscreenRenderModeMonitor();
+        break;
+    case kIdCacheCleanup:
+        if (actions.onClearCache)
+            actions.onClearCache();
         break;
     case kIdFullscreenRenderMode:
         state.fullscreenRenderMode = std::clamp(row->selected, 0, 2);

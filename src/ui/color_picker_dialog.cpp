@@ -2,6 +2,7 @@
 #include "ui/font_sizes.h"
 
 #include "ui/app_icon.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_controls.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_theme.h"
@@ -19,8 +20,6 @@ constexpr int kIdHexLabel = 302;
 constexpr int kIdHexEdit = 303;
 constexpr int kIdOk = 304;
 constexpr int kIdCancel = 305;
-constexpr int kIdTitleLabel = 306;
-constexpr int kIdSubtitleLabel = 307;
 constexpr DWORD kDialogStyle = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
 constexpr DWORD kDialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
 
@@ -102,7 +101,8 @@ public:
 
     bool create(HWND parent, int id) {
         clearAlpha_ = 1.0f / 255.0f; // 整个画布可拖拽（防 alpha=0 穿透）
-        return createLayered(parent, L"QQMusicLyricColorCanvas", wndProc, id, true, true);
+        // 画布只支持鼠标取色，不参与 Tab 焦点切换，也不绘制焦点框。
+        return createLayered(parent, L"QQMusicLyricColorCanvas", wndProc, id, true, false);
     }
 
     void setColor(COLORREF c) {
@@ -134,7 +134,7 @@ private:
         return D2D1::RectF(svSize_ + kGap, 0, svSize_ + kGap + kHueW, svSize_);
     }
 
-    void render(ID2D1DCRenderTarget* rt, float wDip, float hDip) override {
+    void render(ID2D1DCRenderTarget* rt, float wDip, float) override {
         auto* br = brush(rt);
         if (!br)
             return;
@@ -233,13 +233,6 @@ private:
             br->SetColor(lumText(color()));
             rt->DrawTextW(L"新颜色", 3, fmt, newText, br);
         }
-        if (focused_) {
-            br->SetColor(fluent::palette().accent);
-            rt->DrawRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(1.5f, 1.5f, wDip - 1.5f, hDip - 1.5f),
-                                  fluent::metrics::cardRadius, fluent::metrics::cardRadius),
-                br, 1.5f);
-        }
     }
 
     void onMouse(UINT msg, WPARAM wp, LPARAM lp) {
@@ -247,7 +240,6 @@ private:
         float x = GET_X_LPARAM(lp) / s;
         float y = GET_Y_LPARAM(lp) / s;
         if (msg == WM_LBUTTONDOWN) {
-            SetFocus(hwnd_);
             SetCapture(hwnd_);
             if (x >= hueRect().left - 4 && x <= hueRect().right + 4 && y >= 0 && y <= svSize_)
                 dragTarget_ = 2;
@@ -298,14 +290,6 @@ private:
         }
         case WM_ERASEBKGND:
             return 1;
-        case WM_SETFOCUS:
-            self->focused_ = true;
-            self->renderNow();
-            return 0;
-        case WM_KILLFOCUS:
-            self->focused_ = false;
-            self->renderNow();
-            return 0;
         case WM_LBUTTONDOWN:
         case WM_LBUTTONUP:
         case WM_MOUSEMOVE:
@@ -323,21 +307,16 @@ private:
     float svSize_ = kSvSize;
     COLORREF old_ = 0;
     int dragTarget_ = 0; // 1=SV, 2=Hue
-    bool focused_ = false;
 };
 
 constexpr float kMinClientWidthDip = fluent::metrics::pagePadding + ColorCanvas::kSvSize +
                                      ColorCanvas::kGap + ColorCanvas::kHueW +
                                      fluent::metrics::pagePadding;
-constexpr float kMinClientHeightDip = fluent::metrics::pagePadding + fluent::metrics::titleHeight +
-                                      fluent::metrics::subtitleHeight +
-                                      fluent::metrics::sectionGap + ColorCanvas::kSvSize +
+constexpr float kMinClientHeightDip = fluent::metrics::pagePadding + ColorCanvas::kSvSize +
                                       ColorCanvas::kGap + ColorCanvas::kSwatchH +
                                       fluent::metrics::controlGap + fluent::metrics::controlHeight +
                                       fluent::metrics::controlGap + fluent::metrics::controlHeight +
                                       fluent::metrics::pagePadding;
-constexpr float kMinClientAspectRatio = kMinClientWidthDip / kMinClientHeightDip;
-
 } // namespace
 
 struct ColorPickerDialog::Impl {
@@ -346,8 +325,8 @@ struct ColorPickerDialog::Impl {
     HWND notifyHwnd = nullptr;
     bool backdrop = false;
 
-    fluent::FluentLabel titleLabel;
-    fluent::FluentLabel subtitleLabel;
+    fluent::FluentDialogSurface surface;
+    fluent::CaptionBar caption;
     ColorCanvas canvas;
     fluent::FluentLabel hexLabel;
     fluent::FluentEdit hexEdit;
@@ -360,8 +339,6 @@ struct ColorPickerDialog::Impl {
     ApplyCallback onApply;
 
     void refreshTheme() {
-        titleLabel.refreshTheme();
-        subtitleLabel.refreshTheme();
         canvas.refreshTheme();
         hexLabel.refreshTheme();
         hexEdit.refreshTheme();
@@ -384,11 +361,17 @@ struct ColorPickerDialog::Impl {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (LRESULT result = 0; caption.handle(msg, wp, lp, result))
+            return result;
         switch (msg) {
         case WM_CREATE:
             backdrop = fluent::styleDialogWindow(hwnd);
+            surface.initialize(hwnd, backdrop);
+            caption.attach(hwnd, surface, kDialogStyle, kDialogExStyle, {});
+            caption.setTitle(settings_icon::Kind::Color, titleText);
             createControls();
             layout();
+            caption.update(backdrop);
             return 0;
         case WM_SIZE:
             layout();
@@ -409,11 +392,15 @@ struct ColorPickerDialog::Impl {
             return 0;
         case WM_SIZING:
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
-                                                     kMinClientAspectRatio);
+                                                     caption.minClientAspectRatio(
+                                                         kMinClientWidthDip, kMinClientHeightDip));
             return TRUE;
         case WM_SETTINGCHANGE:
         case WM_THEMECHANGED:
             backdrop = fluent::restyleDialogWindow(hwnd, backdrop);
+            surface.setBackdrop(backdrop);
+            caption.update(backdrop);
+            layout();
             refreshTheme();
             RedrawWindow(hwnd, nullptr, nullptr,
                          RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW);
@@ -421,12 +408,15 @@ struct ColorPickerDialog::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            fluent::paintDialogBackground(hwnd, hdc, backdrop);
+            surface.paint(hdc, backdrop,
+                          [this](fluent::FluentDialogSurface::Painter& painter, float, float) {
+                              caption.paint(painter);
+                          });
             EndPaint(hwnd, &ps);
             return 0;
         }
         case WM_ERASEBKGND:
-            fluent::paintDialogBackground(hwnd, reinterpret_cast<HDC>(wp), backdrop);
+            surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_COMMAND:
             onCommand(LOWORD(wp), HIWORD(wp));
@@ -435,6 +425,7 @@ struct ColorPickerDialog::Impl {
             destroy();
             return 0;
         case WM_DESTROY: {
+            surface.discard();
             HWND notify = notifyHwnd;
             hwnd = nullptr;
             notifyHwnd = nullptr;
@@ -447,8 +438,6 @@ struct ColorPickerDialog::Impl {
     }
 
     void createControls() {
-        titleLabel.create(hwnd, kIdTitleLabel, titleText.c_str(), false, fluent::font_sizes::title, 600);
-        subtitleLabel.create(hwnd, kIdSubtitleLabel, L"调整颜色后点击确定应用", true, fluent::font_sizes::label, 400);
         canvas.create(hwnd, kIdCanvas);
         canvas.setOldColor(initial);
         canvas.setColor(initial);
@@ -489,13 +478,8 @@ struct ColorPickerDialog::Impl {
         int pad = px(padDip);
         int gap = px(gapDip);
 
-        int titleH = px(fluent::metrics::titleHeight);
-        int subtitleH = px(fluent::metrics::subtitleHeight);
-        titleLabel.move(originX + pad, pad, w - pad * 2, titleH);
-        subtitleLabel.move(originX + pad, pad + titleH, w - pad * 2, subtitleH);
-
-        const float canvasYDip = padDip + fluent::metrics::titleHeight +
-                                 fluent::metrics::subtitleHeight + fluent::metrics::sectionGap;
+        // 取色板从标题栏下方（未启用自定义标题栏时为页边距）开始。
+        const float canvasYDip = caption.contentTop(padDip);
         const float buttonHDip = fluent::metrics::controlHeight;
         const float buttonYDip = heightDip - padDip - buttonHDip;
         // 取色板、HEX 输入和底部按钮按垂直流式布局排列。取色板在窗口变大时

@@ -478,6 +478,7 @@ void FluentDialogSurface::invalidate(const RECT* rect) const {
 }
 
 void FluentDialogSurface::discard() {
+    hwnd_ = nullptr;
     textCache_.clear();
     renderer_.releaseAll();
 }

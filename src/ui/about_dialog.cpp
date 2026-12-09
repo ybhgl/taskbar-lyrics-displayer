@@ -4,6 +4,7 @@
 #include "logging/runtime_logger.h"
 #include "ui/app_icon.h"
 #include "ui/dialog_notify.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_theme.h"
 #include "ui/font_sizes.h"
@@ -33,8 +34,14 @@ constexpr int kIdReleaseButton = 308;
 constexpr int kIdCloseButton = 309;
 constexpr int kIdReleaseNotes = 312;
 constexpr int kIdAutoCheckSwitch = 314;
+constexpr int kIdGiteeProjectButton = 315;
+constexpr int kIdGithubSourceButton = 316;
+constexpr int kIdGiteeSourceButton = 317;
 constexpr int kIdReleaseNotesTab = 318;
 constexpr int kIdDisclaimerTab = 319;
+constexpr int kIdDialogNotifyButton = 320;
+constexpr int kIdSystemNotifyButton = 321;
+constexpr int kIdPreviewNotifyButton = 322;
 
 constexpr UINT kMsgUpdateReady = WM_APP + 30;
 constexpr UINT kMsgDownloadProgress = WM_APP + 31;
@@ -42,9 +49,11 @@ constexpr UINT kMsgDownloadFinished = WM_APP + 32;
 constexpr float kMinClientWidthDip = 440.0f;
 constexpr float kMinClientHeightDip = 460.0f;
 // 关于页为竖向布局，比例下限保留原设计比例，不按最小宽高直接相除。
-constexpr float kMinClientAspectRatio = 520.0f / 620.0f;
+constexpr float kAspectWidthDip = 520.0f;
+constexpr float kAspectHeightDip = 620.0f;
 constexpr DWORD kDialogStyle = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
 constexpr DWORD kDialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
+constexpr UINT_PTR kMotionTimer = 0x4C02;
 
 struct DownloadProgressPayload {
     uint64_t requestId = 0;
@@ -86,7 +95,7 @@ void openUrl(const wchar_t* url) {
     ShellExecuteW(nullptr, L"open", url, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
-enum class AboutButtonIcon { None, GitHub };
+enum class AboutButtonIcon { None, GitHub, Gitee };
 
 // 在 16x16 坐标系中构造 GitHub Octocat 圆形镂空剪影（外圆与猫头轮廓组成单条闭合环路）。
 Microsoft::WRL::ComPtr<ID2D1PathGeometry> createGitHubIconGeometry(ID2D1Factory* factory) {
@@ -131,6 +140,46 @@ Microsoft::WRL::ComPtr<ID2D1PathGeometry> createGitHubIconGeometry(ID2D1Factory*
     return geometry;
 }
 
+// 在 16x16 坐标系中构造 Gitee 标志性圆角几何 G 轮廓。
+Microsoft::WRL::ComPtr<ID2D1PathGeometry> createGiteeIconGeometry(ID2D1Factory* factory) {
+    if (!factory)
+        return {};
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> geometry;
+    if (FAILED(factory->CreatePathGeometry(&geometry)) || !geometry)
+        return {};
+
+    Microsoft::WRL::ComPtr<ID2D1GeometrySink> sink;
+    if (FAILED(geometry->Open(&sink)) || !sink)
+        return {};
+
+    sink->BeginFigure({12.2f, 3.8f}, D2D1_FIGURE_BEGIN_FILLED);
+    sink->AddLine({7.5f, 3.8f});
+    sink->AddArc(D2D1::ArcSegment({3.8f, 7.5f}, D2D1::SizeF(3.7f, 3.7f), 0.0f,
+                                  D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    sink->AddLine({3.8f, 11.45f});
+    sink->AddArc(D2D1::ArcSegment({4.55f, 12.2f}, D2D1::SizeF(0.75f, 0.75f), 0.0f,
+                                  D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    sink->AddLine({11.45f, 12.2f});
+    sink->AddArc(D2D1::ArcSegment({12.2f, 11.45f}, D2D1::SizeF(0.75f, 0.75f), 0.0f,
+                                  D2D1_SWEEP_DIRECTION_COUNTER_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    sink->AddLine({12.2f, 7.25f});
+    sink->AddLine({7.5f, 7.25f});
+    sink->AddLine({7.5f, 8.8f});
+    sink->AddLine({10.55f, 8.8f});
+    sink->AddLine({10.55f, 10.55f});
+    sink->AddLine({5.45f, 10.55f});
+    sink->AddLine({5.45f, 7.5f});
+    sink->AddArc(D2D1::ArcSegment({7.5f, 5.45f}, D2D1::SizeF(2.05f, 2.05f), 0.0f,
+                                  D2D1_SWEEP_DIRECTION_CLOCKWISE, D2D1_ARC_SIZE_SMALL));
+    sink->AddLine({12.2f, 5.45f});
+    sink->AddLine({12.2f, 3.8f});
+    sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+
+    if (FAILED(sink->Close()))
+        return {};
+    return geometry;
+}
+
 } // namespace
 
 struct AboutDialog::Impl {
@@ -142,16 +191,25 @@ struct AboutDialog::Impl {
     bool downloading = false;
     bool installingUpdate = false;
     bool autoCheckOnStartup = true;
+    bool useSystemUpdateNotification = false;
     bool downloadAfterCheck = false;
+    update_service::UpdateSource updateSource = update_service::UpdateSource::GitHub;
     uint64_t activeRequest = 0;
     std::wstring releaseUrl = app_info::kLatestReleasePage;
     std::function<void(bool)> onAutoCheckChanged;
+    std::function<void(bool)> onUpdateSourceChanged;
+    std::function<void(bool)> onNotifyStyleChanged;
+    std::function<void(bool)> onPreviewNotification;
     std::function<bool(const std::wstring&)> onInstallUpdate;
+    std::function<void(update_service::UpdateSource, const update_service::UpdateCheckResult&)>
+        onCheckResult;
     std::optional<update_service::ReleaseInfo> latestRelease;
     std::shared_ptr<std::atomic_bool> downloadCancel;
     std::wstring downloadedInstallerPath;
 
     fluent::FluentDialogSurface surface;
+    fluent::CaptionBar caption;
+    fluent::ControlMotion motion{kMotionTimer};
     ReleaseNotesView releaseNotes;
     std::wstring versionText;
     std::wstring statusText;
@@ -161,16 +219,24 @@ struct AboutDialog::Impl {
     std::wstring releaseButtonText = L"打开发布页";
 
     D2D1_RECT_F autoSwitchRect{};
-    D2D1_RECT_F titleRect{};
-    D2D1_RECT_F subtitleRect{};
     D2D1_RECT_F infoCardRect{};
+    D2D1_RECT_F appNameRect{};
     D2D1_RECT_F versionRect{};
     D2D1_RECT_F autoCheckLabelRect{};
+    D2D1_RECT_F notifyModeLabelRect{};
+    D2D1_RECT_F dialogNotifyRect{};
+    D2D1_RECT_F systemNotifyRect{};
+    D2D1_RECT_F previewNotifyRect{};
+    D2D1_RECT_F systemNotifyHintRect{};
     D2D1_RECT_F releaseNotesTabRect{};
     D2D1_RECT_F disclaimerTabRect{};
     D2D1_RECT_F statusRect{};
     D2D1_RECT_F latestRect{};
     D2D1_RECT_F projectRect{};
+    D2D1_RECT_F giteeProjectRect{};
+    D2D1_RECT_F updateSourceLabelRect{};
+    D2D1_RECT_F githubSourceRect{};
+    D2D1_RECT_F giteeSourceRect{};
     D2D1_RECT_F checkRect{};
     D2D1_RECT_F releaseRect{};
     D2D1_RECT_F closeRect{};
@@ -182,6 +248,7 @@ struct AboutDialog::Impl {
     int focusedId = kIdAutoCheckSwitch;
     bool focusVisible = false;
     Microsoft::WRL::ComPtr<ID2D1PathGeometry> githubIconGeometry;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> giteeIconGeometry;
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Impl* self = nullptr;
@@ -201,11 +268,17 @@ struct AboutDialog::Impl {
         return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
     }
 
+    bool canChangeUpdateSource() const {
+        return hwnd && !downloading && !installingUpdate && downloadedInstallerPath.empty();
+    }
+
     bool isEnabled(int id) const {
         if (id == kIdCheckButton)
             return !checking && !downloading && !installingUpdate && downloadedInstallerPath.empty();
         if (id == kIdReleaseButton)
             return releaseButtonEnabled && !checking && !downloading && !installingUpdate;
+        if (id == kIdGithubSourceButton || id == kIdGiteeSourceButton)
+            return canChangeUpdateSource();
         return true;
     }
 
@@ -222,6 +295,8 @@ struct AboutDialog::Impl {
 
         if (icon == AboutButtonIcon::GitHub && !githubIconGeometry)
             githubIconGeometry = createGitHubIconGeometry(factory.Get());
+        if (icon == AboutButtonIcon::Gitee && !giteeIconGeometry)
+            giteeIconGeometry = createGiteeIconGeometry(factory.Get());
 
         D2D1_MATRIX_3X2_F savedTransform{};
         rt->GetTransform(&savedTransform);
@@ -233,6 +308,11 @@ struct AboutDialog::Impl {
         if (icon == AboutButtonIcon::GitHub && githubIconGeometry) {
             if (auto* brush = painter.brush(textColor))
                 rt->FillGeometry(githubIconGeometry.Get(), brush);
+        } else if (icon == AboutButtonIcon::Gitee && giteeIconGeometry) {
+            if (auto* redBrush = painter.brush(fluent::toD2D(RGB(0xC7, 0x1D, 0x23))))
+                rt->FillEllipse(D2D1::Ellipse({8.0f, 8.0f}, 7.6f, 7.6f), redBrush);
+            if (auto* whiteBrush = painter.brush(D2D1::ColorF(D2D1::ColorF::White)))
+                rt->FillGeometry(giteeIconGeometry.Get(), whiteBrush);
         }
 
         rt->SetTransform(savedTransform);
@@ -241,31 +321,11 @@ struct AboutDialog::Impl {
     void drawButton(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect,
                     const std::wstring& text, bool accent, int id,
                     AboutButtonIcon icon = AboutButtonIcon::None) {
-        const auto& p = fluent::palette();
         const bool enabled = isEnabled(id);
-        const bool hovered = enabled && hoverId == id;
         const bool pressed = enabled && pressedId == id;
-        D2D1_COLOR_F fill{};
-        D2D1_COLOR_F textColor{};
-        if (!enabled) {
-            fill = p.listHover;
-            textColor = p.disabled;
-        } else if (accent) {
-            fill = pressed ? p.accentPressed : hovered ? p.accentHover : p.accent;
-            textColor = p.textOnAccent;
-        } else {
-            fill = pressed ? p.controlPressed : hovered ? p.controlHover : p.controlFill;
-            textColor = p.text;
-        }
-        painter.fillRoundRect(fill, rect);
-        if (!accent || !enabled)
-            painter.strokeRoundRect(p.controlStroke, rect);
-        if (focusedId == id && focusVisible && enabled) {
-            painter.strokeRoundRect(accent ? p.textOnAccent : p.accent,
-                                    D2D1::RectF(rect.left + 1.5f, rect.top + 1.5f,
-                                                rect.right - 1.5f, rect.bottom - 1.5f),
-                                    1.5f, std::max(1.0f, fluent::metrics::controlRadius - 1.0f));
-        }
+        const D2D1_COLOR_F textColor =
+            fluent::drawButtonFace(painter, rect, accent, enabled, motion.hover(id), pressed,
+                                   focusedId == id && focusVisible);
         if (icon != AboutButtonIcon::None) {
             auto* leftFormat = painter.textFormat(fluent::font_sizes::button, 400, false, true);
             constexpr float kIconSize = 14.0f;
@@ -294,41 +354,22 @@ struct AboutDialog::Impl {
                          textColor);
     }
 
-    void drawToggle(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect,
-                    bool checked) {
-        const auto& p = fluent::palette();
-        const bool enabled = true;
-        const bool hovered = hoverId == kIdAutoCheckSwitch;
-        const bool focused = focusedId == kIdAutoCheckSwitch && focusVisible;
-        const float trackH = std::min(20.0f, rect.bottom - rect.top);
-        const float centerY = (rect.top + rect.bottom) * 0.5f;
-        const D2D1_RECT_F track = D2D1::RectF(
-            rect.left + 0.5f, centerY - trackH * 0.5f, rect.right - 0.5f,
-            centerY + trackH * 0.5f);
-        const float radius = trackH * 0.5f;
-        const float knobR = trackH * 0.5f - 3.5f;
-        const float knobX = checked ? track.right - trackH * 0.5f : track.left + trackH * 0.5f;
-        if (checked) {
-            painter.fillRoundRect(hovered ? p.accentHover : p.accent, track, radius);
-            if (auto* br = painter.brush(p.textOnAccent))
-                painter.target()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR,
-                                                            knobR),
-                                             br);
-        } else {
-            painter.fillRoundRect(hovered ? p.controlHover : p.controlFill, track, radius);
-            painter.strokeRoundRect(p.textSecondary, track, 1.0f, radius);
-            if (auto* br = painter.brush(p.textSecondary))
-                painter.target()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR,
-                                                            knobR),
-                                             br);
-        }
-        if (focused && enabled) {
-            painter.strokeRoundRect(
-                p.accent,
-                D2D1::RectF(track.left + 1.5f, track.top + 1.5f,
-                            track.right - 1.5f, track.bottom - 1.5f),
-                1.5f, std::max(1.0f, radius - 1.5f));
-        }
+    // 两个选项各自保留独立的命中 ID，绘制时合成一个分段选择器；firstId 同时作为动效 ID。
+    void drawChoicePair(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& first,
+                        const D2D1_RECT_F& second, const std::wstring& firstText,
+                        const std::wstring& secondText, int selected, int firstId,
+                        int secondId) {
+        const std::wstring options[] = {firstText, secondText};
+        fluent::SegmentedState state;
+        state.selected = selected;
+        state.position = motion.segmentPosition(firstId, selected);
+        state.pressed = pressedId == firstId ? 0 : pressedId == secondId ? 1 : -1;
+        state.enabled = isEnabled(firstId);
+        state.focused = focusVisible && (focusedId == firstId || focusedId == secondId);
+        fluent::drawSegmented(painter, D2D1::RectF(first.left, first.top, second.right, first.bottom),
+                              options, state, [&](int option) {
+                                  return motion.hover(option == 0 ? firstId : secondId);
+                              });
     }
 
     void drawPanelTab(fluent::FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect,
@@ -336,9 +377,11 @@ struct AboutDialog::Impl {
         const auto& p = fluent::palette();
         const bool hovered = hoverId == id;
         const bool pressed = pressedId == id;
+        const float hover = motion.hover(id);
         if (selected) {
-            painter.fillRoundRect(pressed ? p.controlPressed : hovered ? p.controlHover : p.controlFill,
-                                  rect);
+            painter.fillRoundRect(
+                pressed ? p.controlPressed : fluent::mixColor(p.controlFill, p.controlHover, hover),
+                rect);
             painter.strokeRoundRect(p.controlStroke, rect);
             const float indicatorW = std::min(16.0f, std::max(0.0f, rect.right - rect.left - 16.0f));
             const float centerX = (rect.left + rect.right) * 0.5f;
@@ -347,8 +390,12 @@ struct AboutDialog::Impl {
                 D2D1::RectF(centerX - indicatorW * 0.5f, rect.bottom - 2.5f,
                             centerX + indicatorW * 0.5f, rect.bottom - 0.5f),
                 1.0f);
-        } else if (pressed || hovered) {
-            painter.fillRoundRect(pressed ? p.controlPressed : p.listHover, rect);
+        } else if (pressed) {
+            painter.fillRoundRect(p.controlPressed, rect);
+        } else if (hover > 0.0f) {
+            D2D1_COLOR_F fill = p.listHover;
+            fill.a *= hover;
+            painter.fillRoundRect(fill, rect);
         }
         if (focusedId == id && focusVisible) {
             painter.strokeRoundRect(
@@ -362,20 +409,38 @@ struct AboutDialog::Impl {
 
     void paint(fluent::FluentDialogSurface::Painter& painter, float, float) {
         const auto& p = fluent::palette();
-        painter.drawText(app_info::kName, painter.textFormat(fluent::font_sizes::brandTitle, 600), titleRect,
-                         p.text);
-        painter.drawText(L"把歌词带到 Windows 任务栏 · Apache-2.0 开源项目",
-                         painter.textFormat(fluent::font_sizes::label, 400), subtitleRect,
-                         p.textSecondary);
-
         painter.fillRoundRect(p.cardFill, infoCardRect, fluent::metrics::cardRadius);
         painter.strokeRoundRect(p.cardStroke, infoCardRect, 1.0f, fluent::metrics::cardRadius);
-        painter.drawText(versionText, painter.textFormat(fluent::font_sizes::label, 400), versionRect, p.text);
-        painter.drawText(L"启动时自动检查更新", painter.textFormat(fluent::font_sizes::label, 400), autoCheckLabelRect,
-                         p.textSecondary);
-        drawToggle(painter, autoSwitchRect, autoCheckOnStartup);
+        painter.drawTrimmedText(app_info::kName,
+                                painter.textFormat(fluent::font_sizes::body, 600, false, true),
+                                appNameRect, p.text);
+        if (auto* version = painter.textLayout(
+                versionText, painter.textFormat(fluent::font_sizes::label, 400, false, true),
+                versionRect.right - versionRect.left, versionRect.bottom - versionRect.top)) {
+            version->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING);
+            painter.drawTextLayout(version, D2D1::Point2F(versionRect.left, versionRect.top),
+                                   p.textSecondary);
+        }
+        painter.drawText(L"自动检查更新", painter.textFormat(fluent::font_sizes::label, 400),
+                         autoCheckLabelRect, p.textSecondary);
+        fluent::drawToggleSwitch(painter, autoSwitchRect,
+                                 motion.togglePosition(kIdAutoCheckSwitch, autoCheckOnStartup), true,
+                                 motion.hover(kIdAutoCheckSwitch),
+                                 focusedId == kIdAutoCheckSwitch && focusVisible);
         drawButton(painter, projectRect, L"GitHub", false, kIdProjectButton,
                    AboutButtonIcon::GitHub);
+        painter.drawText(L"通知方式", painter.textFormat(fluent::font_sizes::label, 400),
+                         notifyModeLabelRect, p.textSecondary);
+        drawChoicePair(painter, dialogNotifyRect, systemNotifyRect, L"软件弹窗", L"系统通知",
+                       useSystemUpdateNotification ? 1 : 0, kIdDialogNotifyButton,
+                       kIdSystemNotifyButton);
+        drawButton(painter, previewNotifyRect, L"预览效果", false, kIdPreviewNotifyButton);
+        if (useSystemUpdateNotification) {
+            painter.drawText(
+                L"若未收到通知，请检查 Windows 设置中是否关闭了本软件通知或开启了勿扰模式",
+                painter.textFormat(fluent::font_sizes::smallText, 400), systemNotifyHintRect,
+                p.textSecondary);
+        }
 
         const AboutPanelTab activeTab = releaseNotes.activeTab();
         drawPanelTab(painter, releaseNotesTabRect, L"更新日志",
@@ -389,11 +454,18 @@ struct AboutDialog::Impl {
         drawButton(painter, checkRect, L"检查更新", true, kIdCheckButton);
         drawButton(painter, releaseRect, releaseButtonText, releaseButtonAccent, kIdReleaseButton);
         drawButton(painter, closeRect, L"关闭", false, kIdCloseButton);
+        caption.paint(painter);
     }
 
     int hitTest(float x, float y) const {
         if (contains(autoSwitchRect, x, y))
             return kIdAutoCheckSwitch;
+        if (contains(dialogNotifyRect, x, y))
+            return kIdDialogNotifyButton;
+        if (contains(systemNotifyRect, x, y))
+            return kIdSystemNotifyButton;
+        if (contains(previewNotifyRect, x, y))
+            return kIdPreviewNotifyButton;
         if (contains(projectRect, x, y))
             return kIdProjectButton;
         if (contains(releaseNotesTabRect, x, y))
@@ -412,9 +484,11 @@ struct AboutDialog::Impl {
     }
 
     std::vector<int> focusOrder() const {
-        std::vector<int> order{kIdAutoCheckSwitch, kIdProjectButton,
-                               kIdReleaseNotesTab, kIdDisclaimerTab, kIdCheckButton,
-                               kIdReleaseButton, kIdCloseButton};
+        std::vector<int> order{kIdProjectButton,      kIdAutoCheckSwitch,
+                               kIdDialogNotifyButton, kIdSystemNotifyButton,
+                               kIdPreviewNotifyButton, kIdReleaseNotesTab,
+                               kIdDisclaimerTab,      kIdCheckButton,
+                               kIdReleaseButton,      kIdCloseButton};
         order.erase(std::remove_if(order.begin(), order.end(),
                                    [this](int id) { return !isEnabled(id); }),
                     order.end());
@@ -434,6 +508,38 @@ struct AboutDialog::Impl {
         surface.invalidate();
     }
 
+    void selectUpdateSource(update_service::UpdateSource source) {
+        if (source == updateSource || !canChangeUpdateSource())
+            return;
+        const int previous = update_service::updateSourceIndex(updateSource);
+        motion.beginSegment(kIdGithubSourceButton,
+                            motion.segmentPosition(kIdGithubSourceButton, previous),
+                            update_service::updateSourceIndex(source));
+        updateSource = source;
+        releaseNotes.setActiveTab(AboutPanelTab::ReleaseNotes);
+        runtime_log::writef(L"[action][update] source=%s",
+                            update_service::updateSourceName(updateSource));
+        if (onUpdateSourceChanged)
+            onUpdateSourceChanged(updateSource == update_service::UpdateSource::Gitee);
+        checking = false;
+        startCheck();
+    }
+
+    void selectNotifyStyle(bool useSystem) {
+        if (useSystemUpdateNotification == useSystem)
+            return;
+        motion.beginSegment(
+            kIdDialogNotifyButton,
+            motion.segmentPosition(kIdDialogNotifyButton, useSystemUpdateNotification ? 1 : 0),
+            useSystem ? 1 : 0);
+        useSystemUpdateNotification = useSystem;
+        runtime_log::writef(L"[action][update] notify-style=%s",
+                            useSystem ? L"system" : L"dialog");
+        layout();
+        if (onNotifyStyleChanged)
+            onNotifyStyleChanged(useSystem);
+    }
+
     void onCommand(int id) {
         runtime_log::writef(L"[action][about] command=%d", id);
         switch (id) {
@@ -446,16 +552,32 @@ struct AboutDialog::Impl {
         case kIdDisclaimerTab:
             releaseNotes.setActiveTab(AboutPanelTab::Disclaimer);
             break;
-        case kIdAutoCheckSwitch:
+        case kIdAutoCheckSwitch: {
+            const float from = motion.togglePosition(kIdAutoCheckSwitch, autoCheckOnStartup);
             autoCheckOnStartup = !autoCheckOnStartup;
-            runtime_log::writef(L"[action][update] auto-check-on-startup=%s",
+            motion.beginToggle(kIdAutoCheckSwitch, from);
+            runtime_log::writef(L"[action][update] auto-check=%s",
                                 autoCheckOnStartup ? L"on" : L"off");
             if (onAutoCheckChanged)
                 onAutoCheckChanged(autoCheckOnStartup);
             break;
+        }
+        case kIdDialogNotifyButton:
+            selectNotifyStyle(false);
+            break;
+        case kIdSystemNotifyButton:
+            selectNotifyStyle(true);
+            break;
+        case kIdPreviewNotifyButton:
+            runtime_log::writef(L"[action][update] notify-preview style=%s",
+                                useSystemUpdateNotification ? L"system" : L"dialog");
+            if (onPreviewNotification)
+                onPreviewNotification(useSystemUpdateNotification);
+            break;
         case kIdCheckButton:
             releaseNotes.setActiveTab(AboutPanelTab::ReleaseNotes);
-            runtime_log::writef(L"[action][update] check-request");
+            runtime_log::writef(L"[action][update] check-request source=%s",
+                                update_service::updateSourceName(updateSource));
             startCheck();
             break;
         case kIdReleaseButton:
@@ -475,8 +597,12 @@ struct AboutDialog::Impl {
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
+        if (LRESULT result = 0; caption.handle(msg, wp, lp, result))
+            return result;
         switch (msg) {
         case WM_TIMER:
+            if (motion.onTimer(wp))
+                return 0;
             if (releaseNotes.tick(wp))
                 return 0;
             break;
@@ -485,8 +611,13 @@ struct AboutDialog::Impl {
             surface.initialize(hwnd, backdrop);
             if (!releaseNotes.create(hwnd))
                 return -1;
+            motion.attach(hwnd, [this] { surface.invalidate(); });
+            caption.attach(hwnd, surface, kDialogStyle, kDialogExStyle,
+                           [this](float x, float y) { return hitTest(x, y) != 0; });
+            caption.setTitle(settings_icon::Kind::Info, L"关于");
             createControls();
             layout();
+            caption.update(backdrop);
             return 0;
         case WM_SIZE:
             releaseNotes.stop();
@@ -500,7 +631,8 @@ struct AboutDialog::Impl {
             return 0;
         case WM_SIZING:
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
-                                                     kMinClientAspectRatio);
+                                                     caption.minClientAspectRatio(
+                                                         kAspectWidthDip, kAspectHeightDip));
             return TRUE;
         case WM_DPICHANGED: {
             fluent::applyDialogDpiChange(hwnd, wp, reinterpret_cast<RECT*>(lp), kDialogStyle,
@@ -515,6 +647,8 @@ struct AboutDialog::Impl {
             releaseNotes.stop();
             backdrop = fluent::restyleDialogWindow(hwnd, backdrop);
             surface.setBackdrop(backdrop);
+            caption.update(backdrop);
+            layout();
             surface.invalidate();
             return 0;
         case WM_PAINT: {
@@ -542,6 +676,8 @@ struct AboutDialog::Impl {
             }
             const float s = surface.dipScale();
             const int id = hitTest(GET_X_LPARAM(lp) / s, GET_Y_LPARAM(lp) / s);
+            // 更新日志区域没有悬停效果，不为它启动淡入淡出重绘。
+            motion.setHover(id == kIdReleaseNotes ? 0 : id);
             if (id != hoverId) {
                 hoverId = id;
                 surface.invalidate();
@@ -549,6 +685,7 @@ struct AboutDialog::Impl {
             return 0;
         }
         case WM_MOUSELEAVE:
+            motion.setHover(0);
             if (hoverId != 0) {
                 hoverId = 0;
                 surface.invalidate();
@@ -630,6 +767,14 @@ struct AboutDialog::Impl {
                     onCommand(next);
                     return 0;
                 }
+                if (focusedId == kIdDialogNotifyButton || focusedId == kIdSystemNotifyButton) {
+                    const bool nextUseSystem = focusedId == kIdDialogNotifyButton;
+                    focusedId =
+                        nextUseSystem ? kIdSystemNotifyButton : kIdDialogNotifyButton;
+                    selectNotifyStyle(nextUseSystem);
+                    surface.invalidate();
+                    return 0;
+                }
             }
             if (wp == VK_SPACE || wp == VK_RETURN) {
                 if (focusedId != 0 && isEnabled(focusedId))
@@ -653,9 +798,12 @@ struct AboutDialog::Impl {
                 reinterpret_cast<update_service::UpdateCheckResult*>(lp));
             if (!result || result->requestId != activeRequest)
                 return 0;
-            runtime_log::writef(L"[action][update] check-result state=%s version=%s",
+            runtime_log::writef(L"[action][update] check-result state=%s version=%s source=%s",
                                 update_service::updateStateName(result->state),
-                                result->version.c_str());
+                                result->version.c_str(),
+                                update_service::updateSourceName(updateSource));
+            if (wp == 0 && onCheckResult)
+                onCheckResult(updateSource, *result);
             const bool shouldDownloadAfterCheck = downloadAfterCheck;
             downloadAfterCheck = false;
             checking = false;
@@ -672,7 +820,7 @@ struct AboutDialog::Impl {
             const std::wstring visibleVersion = update_service::displayVersion(result->version);
             if (result->state == update_service::UpdateState::Available) {
                 releaseUrl = result->releaseUrl.empty()
-                                 ? app_info::kLatestReleasePage
+                                 ? update_service::updateSourceReleasePage(updateSource)
                                  : result->releaseUrl;
                 if (latestRelease && !latestRelease->installerUrl.empty()) {
                     statusText = L"发现新版本：" + visibleVersion + L"，点击“下载更新”";
@@ -685,12 +833,12 @@ struct AboutDialog::Impl {
                 latestText = L"最新版本：" + visibleVersion;
             } else if (result->state == update_service::UpdateState::Current) {
                 releaseUrl = result->releaseUrl.empty()
-                                 ? app_info::kLatestReleasePage
+                                 ? update_service::updateSourceReleasePage(updateSource)
                                  : result->releaseUrl;
                 statusText = L"当前已是最新版本";
                 latestText = L"当前正式版本：" + visibleVersion;
             } else {
-                releaseUrl = app_info::kLatestReleasePage;
+                releaseUrl = update_service::updateSourceReleasePage(updateSource);
                 statusText = result->detail;
                 latestText.clear();
             }
@@ -742,10 +890,12 @@ struct AboutDialog::Impl {
             destroy();
             return 0;
         case WM_DESTROY:
+            motion.stop();
             releaseNotes.reset();
             discardPendingUpdateResults(hwnd);
             discardPendingDownloadMessages(hwnd);
             githubIconGeometry.Reset();
+            giteeIconGeometry.Reset();
             surface.discard();
             hwnd = nullptr;
             if (notifyHwnd)
@@ -776,33 +926,62 @@ struct AboutDialog::Impl {
         const float pad = fluent::metrics::pagePadding;
         const float gap = fluent::metrics::controlGap;
 
-        const float titleH = fluent::font_sizes::brandTitle + 9.0f;
-        const float subtitleH = fluent::metrics::subtitleHeight;
-        titleRect = D2D1::RectF(pad, pad, std::max(pad, w - pad), pad + titleH);
-        subtitleRect = D2D1::RectF(pad, pad + titleH, std::max(pad, w - pad),
-                                    pad + titleH + subtitleH);
-
-        const float cardY = pad + titleH + subtitleH + fluent::metrics::sectionGap;
-        const float cardH = 100.0f;
-        infoCardRect = D2D1::RectF(pad, cardY, std::max(pad, w - pad), cardY + cardH);
+        const float cardY = caption.contentTop(pad);
         const float contentX = pad + 16.0f;
         const float contentW = std::max(20.0f, w - contentX - pad - 16.0f);
-        versionRect = D2D1::RectF(contentX, cardY + 14.0f, contentX + contentW,
-                                   cardY + 36.0f);
+        // 首行左侧为应用名称，右侧为当前版本。
+        const float versionW = std::min(150.0f, contentW * 0.5f);
+        const float versionLeft = contentX + contentW - versionW;
+        appNameRect = D2D1::RectF(contentX, cardY + 14.0f,
+                                  std::max(contentX, versionLeft - gap), cardY + 36.0f);
+        versionRect = D2D1::RectF(versionLeft, cardY + 14.0f, contentX + contentW,
+                                  cardY + 36.0f);
         const float projectW = 84.0f;
-        projectRect = D2D1::RectF(contentX, cardY + 54.0f, contentX + projectW,
-                                  cardY + 86.0f);
+        projectRect = D2D1::RectF(contentX, cardY + 50.0f, contentX + projectW,
+                                  cardY + 82.0f);
 
         const float switchW = 40.0f;
         const float switchH = 20.0f;
         const float switchX = w - pad - 16.0f - switchW;
         const float autoCheckLabelLeft = projectRect.right + 12.0f;
         autoCheckLabelRect = D2D1::RectF(
-            autoCheckLabelLeft, cardY + 60.0f,
-            std::max(autoCheckLabelLeft + 20.0f, switchX - 8.0f), cardY + 80.0f);
-        autoSwitchRect = D2D1::RectF(switchX, cardY + 60.0f + (32.0f - switchH) / 2.0f,
+            autoCheckLabelLeft, cardY + 56.0f,
+            std::max(autoCheckLabelLeft + 20.0f, switchX - 8.0f), cardY + 76.0f);
+        autoSwitchRect = D2D1::RectF(switchX, cardY + 50.0f + (32.0f - switchH) / 2.0f,
                                      switchX + switchW,
-                                     cardY + 60.0f + (32.0f - switchH) / 2.0f + switchH);
+                                     cardY + 50.0f + (32.0f - switchH) / 2.0f + switchH);
+
+        const float notifyY = cardY + 90.0f;
+        const float notifyH = 28.0f;
+        const float notifyLabelW = 60.0f;
+        const float notifyOptionW = 88.0f;
+        const float notifyGap = 8.0f;
+        const float previewW = 84.0f;
+        notifyModeLabelRect =
+            D2D1::RectF(contentX, notifyY, contentX + notifyLabelW, notifyY + notifyH);
+        const float dialogOptX = notifyModeLabelRect.right + notifyGap;
+        dialogNotifyRect =
+            D2D1::RectF(dialogOptX, notifyY, dialogOptX + notifyOptionW, notifyY + notifyH);
+        // 两个选项紧邻排列，绘制为同一个分段选择器。
+        const float systemOptX = dialogNotifyRect.right;
+        systemNotifyRect =
+            D2D1::RectF(systemOptX, notifyY, systemOptX + notifyOptionW, notifyY + notifyH);
+        const float previewX =
+            std::max(systemNotifyRect.right + notifyGap, contentX + contentW - previewW);
+        previewNotifyRect =
+            D2D1::RectF(previewX, notifyY, std::min(contentX + contentW, previewX + previewW),
+                        notifyY + notifyH);
+
+        const float hintY = notifyY + notifyH + 6.0f;
+        const float hintH =
+            useSystemUpdateNotification ? (contentW < 420.0f ? 34.0f : 18.0f) : 0.0f;
+        systemNotifyHintRect = useSystemUpdateNotification
+                                   ? D2D1::RectF(contentX, hintY, contentX + contentW,
+                                                 hintY + hintH)
+                                   : D2D1_RECT_F{};
+        const float cardH =
+            useSystemUpdateNotification ? (hintY - cardY + hintH + 10.0f) : 130.0f;
+        infoCardRect = D2D1::RectF(pad, cardY, std::max(pad, w - pad), cardY + cardH);
 
         const float btnH = fluent::metrics::controlHeight;
         const float closeW = 88.0f;
@@ -825,23 +1004,21 @@ struct AboutDialog::Impl {
         const float notesBottom = statusY - gap;
         const float tabW = 74.0f;
         const float tabGap = 6.0f;
-        releaseNotesTabRect = D2D1::RectF(pad, releaseTitleY,
-                                          std::min(pad + tabW, w - pad),
+        releaseNotesTabRect = D2D1::RectF(pad, releaseTitleY, pad + tabW,
                                           releaseTitleY + tabH);
         const float disclaimerX = releaseNotesTabRect.right + tabGap;
-        disclaimerTabRect = D2D1::RectF(disclaimerX, releaseTitleY,
-                                        std::min(disclaimerX + tabW, w - pad),
+        disclaimerTabRect = D2D1::RectF(disclaimerX, releaseTitleY, disclaimerX + tabW,
                                         releaseTitleY + tabH);
         notesRect = D2D1::RectF(pad, notesY, std::max(pad, w - pad),
                                 std::max(notesY + 80.0f, notesBottom));
         statusRect = D2D1::RectF(pad, statusY, std::max(pad, w - pad), statusY + statusH);
         latestRect = D2D1::RectF(pad, latestY, std::max(pad, w - pad), latestY + latestH);
         fluent::offsetDialogRects(content.offsetX, {
-            &autoSwitchRect, &titleRect, &subtitleRect, &infoCardRect,
-            &versionRect, &autoCheckLabelRect, &releaseNotesTabRect, &disclaimerTabRect,
-            &statusRect, &latestRect, &projectRect, &checkRect, &releaseRect,
-            &closeRect, &notesRect});
-
+            &autoSwitchRect, &infoCardRect, &appNameRect,
+            &versionRect, &autoCheckLabelRect, &notifyModeLabelRect, &dialogNotifyRect,
+            &systemNotifyRect, &previewNotifyRect, &systemNotifyHintRect, &releaseNotesTabRect,
+            &disclaimerTabRect, &statusRect, &latestRect, &projectRect, &checkRect,
+            &releaseRect, &closeRect, &notesRect});
     }
 
     void clearDownloadedInstaller() {
@@ -873,8 +1050,9 @@ struct AboutDialog::Impl {
         statusText = L"正在准备下载更新安装器…";
         activeRequest = update_service::nextRequestId();
         downloadCancel = std::make_shared<std::atomic_bool>(false);
-        runtime_log::writef(L"[action][update] download-start version=%s url=%s "
+        runtime_log::writef(L"[action][update] download-start source=%s version=%s url=%s "
                             L"size=%llu output=%s",
+                            update_service::updateSourceName(updateSource),
                             latestRelease->version.c_str(),
                             latestRelease->installerUrl.c_str(),
                             static_cast<unsigned long long>(latestRelease->installerSize),
@@ -899,7 +1077,7 @@ struct AboutDialog::Impl {
         };
         update_service::downloadInstaller(
             latestRelease->installerUrl, outputPath, latestRelease->installerSize,
-            L"GitHub", downloadCancel, std::move(callbacks));
+            update_service::updateSourceName(updateSource), downloadCancel, std::move(callbacks));
         surface.invalidate();
     }
 
@@ -933,15 +1111,17 @@ struct AboutDialog::Impl {
         releaseButtonAccent = false;
         releaseButtonText = L"无可用更新";
         activeRequest = update_service::nextRequestId();
-        releaseUrl = app_info::kLatestReleasePage;
+        releaseUrl = update_service::updateSourceReleasePage(updateSource);
         // 打开瞬间只保留一处即时反馈；旧结果（更新日志/版本标签/按钮高亮）
         // 留到 kMsgUpdateReady 统一刷新。
-        statusText = L"正在检查 GitHub 更新…";
-        runtime_log::writef(L"[action][update] check-start request=%llu",
+        statusText = L"正在检查" +
+                     std::wstring(update_service::updateSourceName(updateSource)) + L"更新…";
+        runtime_log::writef(L"[action][update] check-start source=%s request=%llu",
+                            update_service::updateSourceName(updateSource),
                             static_cast<unsigned long long>(activeRequest));
         HWND target = hwnd;
         update_service::requestLatestRelease(
-            activeRequest, [target](update_service::UpdateCheckResult result) {
+            activeRequest, updateSource, [target](update_service::UpdateCheckResult result) {
                 auto* payload = new update_service::UpdateCheckResult(std::move(result));
                 if (!PostMessageW(target, kMsgUpdateReady, 0, reinterpret_cast<LPARAM>(payload)))
                     delete payload;
@@ -970,15 +1150,28 @@ AboutDialog::~AboutDialog() {
     destroy();
 }
 
-bool AboutDialog::create(HINSTANCE inst, HWND parent, bool autoCheckOnStartup,
-                         std::function<void(bool)> onAutoCheckChanged,
-                         std::function<bool(const std::wstring&)> onInstallUpdate,
-                         StartupUpdateCheck* startupCheck) {
+bool AboutDialog::create(
+    HINSTANCE inst, HWND parent, bool autoCheckOnStartup, bool useGiteeUpdateSource,
+    bool useSystemUpdateNotification, std::function<void(bool)> onAutoCheckChanged,
+    std::function<void(bool)> onUpdateSourceChanged,
+    std::function<void(bool)> onNotifyStyleChanged,
+    std::function<void(bool)> onPreviewNotification,
+    std::function<bool(const std::wstring&)> onInstallUpdate, StartupUpdateCheck* startupCheck,
+    std::function<void(update_service::UpdateSource, const update_service::UpdateCheckResult&)>
+        onCheckResult) {
     impl_->notifyHwnd = parent; // 仅用于关闭通知；托盘窗口不能作为普通窗口的可见所有者。
     impl_->inst = inst;
     impl_->autoCheckOnStartup = autoCheckOnStartup;
+    impl_->useSystemUpdateNotification = useSystemUpdateNotification;
+    // 本分支仅提供 GitHub 更新源；参数保留以兼容调用方，忽略传入值。
+    (void)useGiteeUpdateSource;
+    impl_->updateSource = update_service::UpdateSource::GitHub;
     impl_->onAutoCheckChanged = std::move(onAutoCheckChanged);
+    impl_->onUpdateSourceChanged = std::move(onUpdateSourceChanged);
+    impl_->onNotifyStyleChanged = std::move(onNotifyStyleChanged);
+    impl_->onPreviewNotification = std::move(onPreviewNotification);
     impl_->onInstallUpdate = std::move(onInstallUpdate);
+    impl_->onCheckResult = std::move(onCheckResult);
     impl_->downloadAfterCheck = false;
     impl_->checking = false;
     impl_->downloading = false;
@@ -990,7 +1183,7 @@ bool AboutDialog::create(HINSTANCE inst, HWND parent, bool autoCheckOnStartup,
     impl_->releaseButtonAccent = false;
     impl_->releaseButtonText = L"无可用更新";
     impl_->activeRequest = update_service::nextRequestId();
-    impl_->releaseUrl = app_info::kLatestReleasePage;
+    impl_->releaseUrl = update_service::updateSourceReleasePage(impl_->updateSource);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -1022,12 +1215,12 @@ bool AboutDialog::create(HINSTANCE inst, HWND parent, bool autoCheckOnStartup,
                                      kMinClientWidthDip, kMinClientHeightDip);
     app_icon::applyWindowIcon(impl_->hwnd);
 
-    // 弹窗触发下载时复用启动检查结果；界面仍只在用户打开时创建。
+    // 弹窗触发下载时复用后台检查缓存的 Release；wp=1 标记为缓存回填，避免反向覆盖检查时间。
     if (startupCheck) {
-        if (auto available = startupCheck->takeAvailableResult()) {
+        if (auto available = startupCheck->cachedAvailableResult(impl_->updateSource)) {
             impl_->activeRequest = available->requestId;
             auto result = std::make_unique<update_service::UpdateCheckResult>(std::move(*available));
-            impl_->handle(kMsgUpdateReady, 0, reinterpret_cast<LPARAM>(result.release()));
+            impl_->handle(kMsgUpdateReady, 1, reinterpret_cast<LPARAM>(result.release()));
         }
     }
     return true;
@@ -1050,12 +1243,26 @@ void AboutDialog::show(bool downloadUpdate) {
     }
 }
 
+void AboutDialog::focusWindow() {
+    if (!impl_->hwnd || !IsWindow(impl_->hwnd))
+        return;
+    if (IsIconic(impl_->hwnd))
+        ShowWindow(impl_->hwnd, SW_RESTORE);
+    else
+        ShowWindow(impl_->hwnd, SW_SHOW);
+    SetForegroundWindow(impl_->hwnd);
+}
+
 void AboutDialog::destroy() {
     impl_->destroy();
 }
 
 bool AboutDialog::isOpen() const {
     return impl_->hwnd != nullptr && IsWindow(impl_->hwnd);
+}
+
+bool AboutDialog::isUpdateBusy() const {
+    return isOpen() && (impl_->checking || impl_->downloading || impl_->installingUpdate);
 }
 
 HWND AboutDialog::hwnd() const {

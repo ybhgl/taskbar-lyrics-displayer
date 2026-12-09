@@ -245,6 +245,8 @@ void ResourceMonitor::sampleNetwork(ResourceSnapshot& result) {
     uint64_t sentDelta = 0;
     for (ULONG i = 0; i < table->NumEntries; ++i) {
         const MIB_IF_ROW2& row = table->Table[i];
+        // 只统计物理网卡：虚拟接口转发的流量同时会计入底层物理网卡。
+        // 没有物理网卡的环境（如虚拟机）退回全部可用接口，避免完全没有读数。
         if (!isUsable(row))
             continue;
         if (havePhysical && !row.InterfaceAndOperStatusFlags.HardwareInterface)

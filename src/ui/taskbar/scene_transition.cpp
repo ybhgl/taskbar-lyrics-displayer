@@ -3,11 +3,6 @@
 #include <cmath>
 
 namespace taskbar_detail {
-namespace {
-bool sameGeometry(const WindowPlacement& a, const WindowPlacement& b) {
-    return a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height;
-}
-} // namespace
 
 bool SceneTransition::isMediaScene(DisplayScene scene) {
     return scene == DisplayScene::Searching || scene == DisplayScene::Lyrics ||
@@ -35,7 +30,7 @@ void SceneTransition::resetContent() {
 
 bool SceneTransition::beginResize(const WindowPlacement& from, const WindowPlacement& to,
                                   ULONGLONG now) {
-    if (sameGeometry(from, to)) {
+    if (sameWindowGeometry(from, to)) {
         cancelResize();
         return false;
     }
@@ -44,7 +39,7 @@ bool SceneTransition::beginResize(const WindowPlacement& from, const WindowPlace
 }
 
 bool SceneTransition::targets(const WindowPlacement& placement) const {
-    return resize_ && sameGeometry(resize_->to, placement);
+    return resize_ && sameWindowGeometry(resize_->to, placement);
 }
 
 void SceneTransition::synchronizeResizeStart(ULONGLONG now) {
@@ -59,15 +54,8 @@ std::optional<WindowPlacement> SceneTransition::advanceResize(ULONGLONG now) {
     const auto elapsed = now > resize.startMs ? now - resize.startMs : 0;
     const float progress = std::clamp(static_cast<float>(elapsed) / kDurationMs, 0.0f, 1.0f);
     const float t = progress * progress * (3.0f - 2.0f * progress);
-    auto interpolate = [t](int from, int to) {
-        return static_cast<int>(std::lround(from + (to - from) * t));
-    };
-    WindowPlacement placement;
-    placement.x = interpolate(resize.from.x, resize.to.x);
-    placement.y = interpolate(resize.from.y, resize.to.y);
-    placement.width = interpolate(resize.from.width, resize.to.width);
-    placement.height = interpolate(resize.from.height, resize.to.height);
-    const bool changed = !sameGeometry(placement, resize.lastApplied);
+    const WindowPlacement placement = interpolateWindowPlacement(resize.from, resize.to, t);
+    const bool changed = !sameWindowGeometry(placement, resize.lastApplied);
     resize.lastApplied = placement;
     if (progress >= 1.0f)
         cancelResize();

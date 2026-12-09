@@ -18,13 +18,14 @@ public:
     virtual ~SmtcPlayerAdapter() = default;
 
     virtual SmtcPlayerType playerType() const noexcept = 0;
+    // 只在 SMTC 子进程调用，可访问 WinRT 会话；其余方法只在主进程处理纯值样本。
     virtual SmtcSessionIdentity identifySession(const Session& session) const = 0;
 
-    // 对 refreshAll 读取的原始快照做播放器专属的初始锚点处理。
+    // 对子进程完整回报建立的原始快照做播放器专属的初始锚点处理。
     virtual void prepareInitialSnapshot(SmtcSnapshot& snapshot) const = 0;
 
-    // 调用方持有 SmtcMonitor::Impl::mtx；WinRT 读取已在锁外转为纯值样本，
-    // 适配器不再在持锁状态下执行 COM 调用或自行管理会话锁。
+    // 调用方持有 SmtcMonitor::Impl::mtx；样本由子进程读取后传入，
+    // 适配器不执行 COM 调用，也不自行管理会话锁。
     virtual void refreshTimeline(const PlaybackSample& playback,
                                  const TimelineSample& timeline,
                                  SmtcSnapshot& snapshot,

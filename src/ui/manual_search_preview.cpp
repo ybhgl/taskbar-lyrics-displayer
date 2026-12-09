@@ -66,18 +66,24 @@ void ManualSearchPreview::refreshAnimations(HWND hwnd) {
 void ManualSearchPreview::updateCapability() {
     hasTranslation_ = false;
     hasRomanization_ = false;
+    bool translationAi = false;
+    bool romanizationAi = false;
     for (const auto& line : lines_) {
         hasTranslation_ = hasTranslation_ || !line.translation.empty();
         hasRomanization_ = hasRomanization_ || !line.romanization.empty();
+        translationAi = translationAi || line.translationAi;
+        romanizationAi = romanizationAi || line.romanizationAi;
     }
     showTranslation_ = showTranslation_ && hasTranslation_;
     showRomanization_ = showRomanization_ && hasRomanization_;
+    const std::wstring translationLabel = translationAi ? L"翻译（AI 生成）" : L"翻译";
+    const std::wstring romanizationLabel = romanizationAi ? L"罗马音（AI 生成）" : L"罗马音";
     if (hasTranslation_ && hasRomanization_)
-        capabilityLabel_ = L"[支持翻译 + 罗马音]";
+        capabilityLabel_ = L"[支持" + translationLabel + L" + " + romanizationLabel + L"]";
     else if (hasTranslation_)
-        capabilityLabel_ = L"[支持翻译]";
+        capabilityLabel_ = L"[支持" + translationLabel + L"]";
     else if (hasRomanization_)
-        capabilityLabel_ = L"[支持罗马音]";
+        capabilityLabel_ = L"[支持" + romanizationLabel + L"]";
     else
         capabilityLabel_.clear();
 }
@@ -135,12 +141,64 @@ void ManualSearchPreview::resetView(int64_t playbackPositionMs) {
 void ManualSearchPreview::setLines(const std::vector<LyricLine>& lines,
                                    int64_t playbackPositionMs) {
     lines_ = lines;
+    sourceTranslations_.clear();
+    sourceRomanizations_.clear();
+    sourceTranslations_.reserve(lines_.size());
+    sourceRomanizations_.reserve(lines_.size());
+    for (const auto& line : lines_) {
+        sourceTranslations_.push_back(line.translation);
+        sourceRomanizations_.push_back(line.romanization);
+    }
     measuredWidth_ = -1.0f;
     mainHeights_.clear();
     rowHeights_.clear();
     rowOffsets_.clear();
     updateCapability();
     resetView(playbackPositionMs);
+}
+
+bool ManualSearchPreview::hasAiSecondary(AiSecondaryKind kind) const {
+    const bool translation = kind == AiSecondaryKind::Translation;
+    return std::any_of(lines_.begin(), lines_.end(), [translation](const LyricLine& line) {
+        return translation ? line.translationAi : line.romanizationAi;
+    });
+}
+
+std::vector<LyricLine> ManualSearchPreview::sourceLines() const {
+    std::vector<LyricLine> result = lines_;
+    for (size_t i = 0; i < result.size(); ++i) {
+        LyricLine& line = result[i];
+        line.translation = i < sourceTranslations_.size() ? sourceTranslations_[i] : std::wstring();
+        line.romanization =
+            i < sourceRomanizations_.size() ? sourceRomanizations_[i] : std::wstring();
+        line.translationAi = false;
+        line.romanizationAi = false;
+    }
+    return result;
+}
+
+bool ManualSearchPreview::hasSourceSecondary(AiSecondaryKind kind) const {
+    const auto& texts =
+        kind == AiSecondaryKind::Translation ? sourceTranslations_ : sourceRomanizations_;
+    return std::any_of(texts.begin(), texts.end(),
+                       [](const std::wstring& text) { return !text.empty(); });
+}
+
+void ManualSearchPreview::restoreSourceSecondary(AiSecondaryKind kind) {
+    const bool translation = kind == AiSecondaryKind::Translation;
+    const auto& texts = translation ? sourceTranslations_ : sourceRomanizations_;
+    for (size_t i = 0; i < lines_.size(); ++i) {
+        LyricLine& line = lines_[i];
+        (translation ? line.translation : line.romanization) =
+            i < texts.size() ? texts[i] : std::wstring();
+        (translation ? line.translationAi : line.romanizationAi) = false;
+    }
+    updateCapability();
+    measuredWidth_ = -1.0f;
+    manualScroll_ = false;
+    snapNextSync_ = true;
+    autoResumePending_ = false;
+    contentDirty_ = true;
 }
 
 bool ManualSearchPreview::setPosition(int64_t positionMs) {
@@ -187,6 +245,27 @@ void ManualSearchPreview::toggleTranslation() {
     contentDirty_ = true;
 }
 
+void ManualSearchPreview::applyAiSecondary(AiSecondaryKind kind, std::vector<std::wstring> texts) {
+    const bool translation = kind == AiSecondaryKind::Translation;
+    for (size_t i = 0; i < lines_.size(); ++i) {
+        LyricLine& line = lines_[i];
+        std::wstring text = i < texts.size() ? std::move(texts[i]) : std::wstring();
+        const bool fromAi = !text.empty();
+        (translation ? line.translation : line.romanization) = std::move(text);
+        (translation ? line.translationAi : line.romanizationAi) = fromAi;
+    }
+    updateCapability();
+    if (translation)
+        showTranslation_ = hasTranslation_;
+    else
+        showRomanization_ = hasRomanization_;
+    measuredWidth_ = -1.0f;
+    manualScroll_ = false;
+    snapNextSync_ = true;
+    autoResumePending_ = false;
+    contentDirty_ = true;
+}
+
 void ManualSearchPreview::onPointerDown() {
     if (manualScroll_) {
         scrollView_.stop();
@@ -227,11 +306,12 @@ void ManualSearchPreview::onThemeChange() {
 }
 
 void ManualSearchPreview::layoutToggleButtons(const D2D1_RECT_F& previewRect,
+                                              bool showRomanization, bool showTranslation,
                                               D2D1_RECT_F& romanizationRect,
                                               D2D1_RECT_F& translationRect) const {
     romanizationRect = {};
     translationRect = {};
-    const int toggleCount = (hasRomanization_ ? 1 : 0) + (hasTranslation_ ? 1 : 0);
+    const int toggleCount = (showRomanization ? 1 : 0) + (showTranslation ? 1 : 0);
     if (toggleCount <= 0)
         return;
 
@@ -241,12 +321,12 @@ void ManualSearchPreview::layoutToggleButtons(const D2D1_RECT_F& previewRect,
         std::max(previewRect.top + contentTop(), toggleBottom - toggleRailHeight);
     const float toggleRight = previewRect.right - kToggleMargin;
     float nextTop = toggleTop;
-    if (hasRomanization_) {
+    if (showRomanization) {
         romanizationRect = D2D1::RectF(toggleRight - kToggleSize, nextTop, toggleRight,
                                        nextTop + kToggleSize);
         nextTop += kToggleSize + kToggleGap;
     }
-    if (hasTranslation_) {
+    if (showTranslation) {
         translationRect = D2D1::RectF(toggleRight - kToggleSize, nextTop, toggleRight,
                                       nextTop + kToggleSize);
     }
@@ -612,10 +692,10 @@ void ManualSearchPreview::draw(fluent::FluentDialogSurface::Painter& painter,
         },
         false, forceRedraw);
 
-    if (hasRomanization_)
-        drawToggleButton(painter, ctx.romanizationRect, L"音", showRomanization_,
-                         ctx.romanizationId, ctx);
-    if (hasTranslation_)
-        drawToggleButton(painter, ctx.translationRect, L"译", showTranslation_,
-                         ctx.translationId, ctx);
+    if (ctx.romanizationRect.right > ctx.romanizationRect.left)
+        drawToggleButton(painter, ctx.romanizationRect, L"音",
+                         showRomanization_ || ctx.romanizationPending, ctx.romanizationId, ctx);
+    if (ctx.translationRect.right > ctx.translationRect.left)
+        drawToggleButton(painter, ctx.translationRect, L"译",
+                         showTranslation_ || ctx.translationPending, ctx.translationId, ctx);
 }

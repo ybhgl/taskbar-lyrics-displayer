@@ -21,6 +21,7 @@ struct RowPaintContext {
     std::span<const IdleAppInfo> idleApps;
     std::span<const GenericSmtcAppRule> genericSmtcRules;
     std::span<const GenericSmtcAppRule> customLocalLyricsPlayers;
+    std::span<const GenericSmtcAppRule> aiTrackMatchFirstPlayers;
     UINT dpi = 96;
     bool idleAppDragging = false;
     int idleAppDragIndex = -1;
@@ -31,15 +32,28 @@ struct RowPaintContext {
     int pressedOption = -1;
     int focusedId = 0;
     bool focusVisible = false;
+    // 悬停过渡：当前目标的淡入进度与上一个目标的淡出进度，均为 0~1。
+    float hoverAmount = 1.0f;
+    int leaveId = 0;
+    int leaveOption = -1;
+    float leaveAmount = 0.0f;
+    // 分段选择器滑块动画：segmentPosition 以选项序号为单位，仅对 segmentMotionId 生效。
+    int segmentMotionId = 0;
+    float segmentPosition = 0.0f;
 };
+
+// 行级悬停权重（不区分选项）与选项级悬停权重。
+float hoverWeight(const RowPaintContext& ctx, int id);
+float hoverWeight(const RowPaintContext& ctx, int id, int option);
 
 D2D1_RECT_F sliderValueRect(const Row& row);
 D2D1_RECT_F sliderNumberRect(const Row& row);
 
 void drawButton(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
                 const Row& row);
+// position 为滑块位置（0 关、1 开），小于 0 时按 row.checked 绘制。
 void drawToggle(fluent::FluentDialogSurface::Painter& painter, const Row& row,
-                bool hovered, bool focused);
+                float hover, bool focused, float position = -1.0f);
 void drawSlider(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
                 const Row& row);
 void drawRadio(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,

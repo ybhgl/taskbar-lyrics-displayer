@@ -2,7 +2,21 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
-namespace {}
+#include <optional>
+namespace {
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kGlowDirs[8][2] = {{1.0f, 0.0f},  {0.7071f, 0.7071f},   {0.0f, 1.0f},
+                                   {-0.7071f, 0.7071f}, {-1.0f, 0.0f}, {-0.7071f, -0.7071f},
+                                   {0.0f, -1.0f}, {0.7071f, -0.7071f}};
+constexpr int64_t kLongNoteMinMs = 650;
+constexpr int64_t kLongNoteFadeMs = 450;
+constexpr int64_t kSpotlightFadeMs = 300;
+constexpr int64_t kPopMaxMs = 240;
+float smoothstep(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+} // namespace
 float LyricEffectsRenderer::starRadius(float fontSize) {
     return std::clamp(fontSize * 0.40f, 5.5f, 8.5f);
 }
@@ -34,16 +48,76 @@ void LyricEffectsRenderer::createBrushes() {
             followCollection, brushLyricFollow_.ReleaseAndGetAddressOf());
         followCollection->Release();
     }
+    // 唱词聚光：中心为提亮的已播放色，向外柔和透明。
+    const auto glow = D2D1::ColorF(base.r + (1 - base.r) * 0.5f, base.g + (1 - base.g) * 0.5f,
+                                   base.b + (1 - base.b) * 0.5f, 1.0f);
+    const D2D1_GRADIENT_STOP spotlightStops[] = {
+        {0.0f, glow},
+        {0.45f, D2D1::ColorF(glow.r, glow.g, glow.b, 0.55f)},
+        {1.0f, D2D1::ColorF(glow.r, glow.g, glow.b, 0.0f)}};
+    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> spotlightCollection;
+    brushSpotlight_.Reset();
+    if (SUCCEEDED(rt->CreateGradientStopCollection(spotlightStops, _countof(spotlightStops),
+                                                   spotlightCollection.GetAddressOf()))) {
+        rt->CreateRadialGradientBrush(
+            D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 1, 1),
+            spotlightCollection.Get(), brushSpotlight_.ReleaseAndGetAddressOf());
+    }
+    const D2D1_GRADIENT_STOP glowFadeStops[] = {{0.0f, D2D1::ColorF(1, 1, 1, 0)},
+                                                {1.0f, D2D1::ColorF(1, 1, 1, 1)}};
+    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> glowFadeCollection;
+    brushGlowFadeIn_.Reset();
+    brushGlowFadeOut_.Reset();
+    if (SUCCEEDED(rt->CreateGradientStopCollection(glowFadeStops, _countof(glowFadeStops),
+                                                   glowFadeCollection.GetAddressOf()))) {
+        const auto fadeProperties =
+            D2D1::LinearGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(1, 0));
+        rt->CreateLinearGradientBrush(fadeProperties, glowFadeCollection.Get(),
+                                      brushGlowFadeIn_.ReleaseAndGetAddressOf());
+        rt->CreateLinearGradientBrush(fadeProperties, glowFadeCollection.Get(),
+                                      brushGlowFadeOut_.ReleaseAndGetAddressOf());
+    }
 }
 void LyricEffectsRenderer::discardDeviceResources() {
     clearLyricEffectGeometry();
     brushLyricFx_.Reset();
     brushLyricFollow_.Reset();
+    brushSpotlight_.Reset();
+    brushGlowFadeIn_.Reset();
+    brushGlowFadeOut_.Reset();
     lyricStar_.reset();
     context_ = {};
 }
 bool LyricEffectsRenderer::lyricEffectEnabled(LyricEffect effect) const {
     return (context_.effects & lyricEffectBit(effect)) != 0;
+}
+
+bool LyricEffectsRenderer::timedEffectLine(int lineIndex) const {
+    return context_.lines && context_.animations && !context_.minimal && !context_.stopped &&
+           context_.scene == DisplayScene::Lyrics && lineIndex >= 0 &&
+           static_cast<size_t>(lineIndex) < context_.lines->size() &&
+           !(*context_.lines)[lineIndex].chars.empty();
+}
+
+std::optional<LyricEffectsRenderer::LyricPop> LyricEffectsRenderer::lyricPop(int lineIndex,
+                                                                             float width) {
+    if (!lyricEffectEnabled(LyricEffect::PopIn) || lineIndex != context_.currentLine ||
+        context_.vertical || width <= 0.0f || !timedEffectLine(lineIndex) ||
+        wordWaveEnabled(lineIndex))
+        return std::nullopt;
+    const auto& tokens = lyricEffectTokens(lineIndex);
+    const KaraokeSpan* found = karaoke_timeline::activeSpan(tokens, context_.positionMs);
+    if (!found)
+        return std::nullopt;
+    const auto& active = *found;
+    // 弹入不超过字本身的时长，下一个字开始前已回到原尺寸，避免缩放跳变。
+    const int64_t duration = std::clamp<int64_t>(active.endMs - active.startMs, 60, kPopMaxMs);
+    const float t = static_cast<float>(context_.positionMs - active.startMs) /
+                    static_cast<float>(duration);
+    if (!active.visible || t < 0.0f || t >= 1.0f || active.endX <= active.startX)
+        return std::nullopt;
+    return LyricPop{active.startX * width, active.endX * width,
+                    1.0f + 0.08f * std::sin(kPi * t)};
 }
 
 void LyricEffectsRenderer::syncLyricEffectClock(int64_t position, bool playing, bool reset) {
@@ -64,7 +138,7 @@ void LyricEffectsRenderer::syncLyricEffectClock(int64_t position, bool playing, 
     }
     if (discontinuity || (playing && !lyricFxPlaying_)) {
         lyricFxEmitFromMs_ = position;
-        if (context_.effects != 0)
+        if (context_.effects != 0 || context_.easterEggs)
             requestFrame();
     }
     if (!playing && (lyricFxPlaying_ || lyricFxPauseMs_ == 0))
@@ -77,16 +151,15 @@ void LyricEffectsRenderer::syncLyricEffectClock(int64_t position, bool playing, 
 }
 
 bool LyricEffectsRenderer::lyricEffectsAnimating() const {
-    if (context_.effects == 0 || !context_.lines || !context_.animations || context_.minimal || context_.stopped ||
+    if ((context_.effects == 0 && !context_.easterEggs) || !context_.lines ||
+        !context_.animations || context_.minimal || context_.stopped ||
         context_.scene != DisplayScene::Lyrics || context_.currentLine < 0 ||
         static_cast<size_t>(context_.currentLine) >= context_.lines->size())
         return false;
-    if (!context_.vertical && context_.compactHeight <= 0.0f &&
-        lyricEffectEnabled(LyricEffect::EasterEggs) &&
+    if (!context_.vertical && context_.compactHeight <= 0.0f && context_.easterEggs &&
         easterEggs_.active())
         return true;
-    const auto otherEffects = context_.effects &
-        ~(lyricEffectBit(LyricEffect::WordWave) | lyricEffectBit(LyricEffect::EasterEggs));
+    const auto otherEffects = context_.effects & ~lyricEffectBit(LyricEffect::WordWave);
     const bool wave = wordWaveEnabled(context_.currentLine);
     if (otherEffects == 0) {
         return context_.playing && wave &&
@@ -142,15 +215,15 @@ void LyricEffectsRenderer::drawWordWaveText(D2D1_POINT_2F origin, ID2D1Brush* br
 bool LyricEffectsRenderer::lyricStarEnabled(int lineIndex) const {
     const bool singleLine = lineIndex == context_.outgoingLine ? !context_.outgoingDoubleLine
                                                                : !context_.currentDoubleLine;
-    return lineIndex >= 0 && static_cast<size_t>(lineIndex) < (*context_.lines).size() &&
+    return lineIndex >= 0 && context_.lines &&
+           static_cast<size_t>(lineIndex) < context_.lines->size() &&
            !(*context_.lines)[lineIndex].chars.empty() && singleLine &&
            context_.compactHeight <= 0.0f && (!context_.doubleLineEnabled || context_.vertical) &&
            context_.animations && !context_.minimal && !context_.stopped &&
            context_.scene == DisplayScene::Lyrics && lyricEffectEnabled(LyricEffect::Stardust);
 }
 
-const std::vector<LyricEffectsRenderer::LyricFxToken>&
-LyricEffectsRenderer::lyricEffectTokens(int lineIndex) {
+const std::vector<KaraokeSpan>& LyricEffectsRenderer::lyricEffectTokens(int lineIndex) {
     const bool current = lineIndex == context_.currentLine;
     auto& cache = lyricFxSources_[current ? 0 : 1];
     IDWriteTextLayout* layout = current                              ? context_.currentLayout
@@ -162,45 +235,23 @@ LyricEffectsRenderer::lyricEffectTokens(int lineIndex) {
     cache = {};
     cache.layout = layout;
     cache.line = lineIndex;
-    if (!layout || width <= 0 || lineIndex < 0 ||
-        static_cast<size_t>(lineIndex) >= (*context_.lines).size())
+    if (!layout || width <= 0 || lineIndex < 0 || !context_.lines ||
+        static_cast<size_t>(lineIndex) >= context_.lines->size())
         return cache.tokens;
-    UINT32 offset = 0;
-    cache.tokens.reserve((*context_.lines)[lineIndex].chars.size());
-    for (const auto& token : (*context_.lines)[lineIndex].chars) {
-        const UINT32 length = static_cast<UINT32>(token.text.size());
-        if (length == 0)
-            continue;
-        DWRITE_HIT_TEST_METRICS hit{};
-        float first = 0, last = 0, y = 0;
-        const bool valid =
-            SUCCEEDED(layout->HitTestTextPosition(offset, FALSE, &first, &y, &hit)) &&
-            SUCCEEDED(layout->HitTestTextPosition(offset + length - 1, TRUE, &last, &y, &hit));
-        const bool visible =
-            valid && token.text.find_first_not_of(L" \t\r\n") != std::wstring::npos;
-        cache.tokens.push_back({token.startMs, token.endMs, std::clamp(first / width, 0.0f, 1.0f),
-                                std::clamp(last / width, 0.0f, 1.0f), visible});
-        offset += length;
+    cache.tokens = karaoke_timeline::buildSpans((*context_.lines)[lineIndex], layout);
+    for (auto& token : cache.tokens) {
+        token.startX = std::clamp(token.startX / width, 0.0f, 1.0f);
+        token.endX = std::clamp(token.endX / width, 0.0f, 1.0f);
     }
     return cache.tokens;
 }
 
 float LyricEffectsRenderer::lyricEffectProgress(int lineIndex) {
     // 预览、翻译和歌曲信息没有演唱行，不得驱逐旧行的时间轴缓存。
-    if (lineIndex < 0 || static_cast<size_t>(lineIndex) >= (*context_.lines).size())
+    if (lineIndex < 0 || !context_.lines ||
+        static_cast<size_t>(lineIndex) >= context_.lines->size())
         return 0.0f;
-    const auto& tokens = lyricEffectTokens(lineIndex);
-    auto it = std::upper_bound(
-        tokens.begin(), tokens.end(), context_.positionMs,
-        [](int64_t time, const LyricFxToken& token) { return time < token.startMs; });
-    if (it == tokens.begin())
-        return 0;
-    --it;
-    const float t =
-        static_cast<float>(std::clamp(static_cast<double>(context_.positionMs - it->startMs) /
-                                          std::max<int64_t>(1, it->endMs - it->startMs),
-                                      0.0, 1.0));
-    return it->first + (it->last - it->first) * t;
+    return karaoke_timeline::progressX(lyricEffectTokens(lineIndex), context_.positionMs);
 }
 
 LyricEffectsRenderer::LyricFxGeometry&
@@ -239,14 +290,15 @@ LyricEffectsRenderer::lyricEffectGeometry(IDWriteTextLayout* layout, int lineInd
         point.center = D2D1::Point2F(hit.left + hit.width * 0.5f, hit.top + hit.height * 0.5f);
         point.edge =
             vertical ? D2D1::Point2F(hit.left + hit.width, py) : D2D1::Point2F(px, hit.top);
+        point.box = D2D1::RectF(hit.left, hit.top, hit.left + hit.width, hit.top + hit.height);
         point.valid = true;
         return point;
     };
     const auto& tokens = lyricEffectTokens(lineIndex);
     geometry->tokens.reserve(tokens.size());
     for (const auto& token : tokens) {
-        const float first = std::max(token.first, rangeStart);
-        const float last = std::min(token.last, rangeStart + rangeSize);
+        const float first = std::max(token.startX, rangeStart);
+        const float last = std::min(token.endX, rangeStart + rangeSize);
         const auto point =
             token.visible && last > first ? locate((first + last) * 0.5f) : LyricFxPoint{};
         geometry->tokens.push_back(point);
@@ -289,7 +341,7 @@ void LyricEffectsRenderer::drawEasterEggs(D2D1_RECT_F viewport) {
     auto* rt = drawTarget();
     if (!rt || !brushLyricFx_ || !context_.lines || !context_.animations ||
         context_.minimal || context_.stopped || context_.vertical || context_.compactHeight > 0 ||
-        context_.scene != DisplayScene::Lyrics || !lyricEffectEnabled(LyricEffect::EasterEggs) ||
+        context_.scene != DisplayScene::Lyrics || !context_.easterEggs ||
         context_.currentLine < 0 || static_cast<size_t>(context_.currentLine) >= context_.lines->size() ||
         viewport.right <= viewport.left || viewport.bottom <= viewport.top)
         return;
@@ -297,7 +349,33 @@ void LyricEffectsRenderer::drawEasterEggs(D2D1_RECT_F viewport) {
     rt->PushAxisAlignedClip(viewport, D2D1_ANTIALIAS_MODE_ALIASED);
     easterEggs_.draw(rt, brushLyricFx_.Get(), (*context_.lines)[context_.currentLine],
                     context_.currentLine, viewport, context_.positionMs, lyricEggEmitFromMs_,
-                    context_.playing);
+                    context_.playing, context_.festival);
+    rt->PopAxisAlignedClip();
+}
+
+void LyricEffectsRenderer::drawGlyphs(IDWriteTextLayout* layout, LyricFxGeometry& geometry,
+                                      bool wave, D2D1_POINT_2F origin, D2D1_RECT_F clip,
+                                      ID2D1Brush* brush) {
+    auto* rt = drawTarget();
+    if (!rt || !brush || clip.right <= clip.left || clip.bottom <= clip.top)
+        return;
+    if (!wave) {
+        ensureLyricGlyphMask(layout, geometry);
+        if (!geometry.glyphMask.Get())
+            return;
+    }
+    rt->PushAxisAlignedClip(clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+    if (wave) {
+        drawWordWaveText(origin, brush);
+    } else {
+        const auto destination = D2D1::RectF(origin.x, origin.y, origin.x + geometry.width,
+                                             origin.y + geometry.height);
+        const auto source = D2D1::RectF(0, 0, geometry.width, geometry.height);
+        const auto antialias = rt->GetAntialiasMode();
+        rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+        rt->FillOpacityMask(geometry.glyphMask.Get(), brush, &destination, &source);
+        rt->SetAntialiasMode(antialias);
+    }
     rt->PopAxisAlignedClip();
 }
 
@@ -306,9 +384,9 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
                                             float opacity, float progress, bool foreground,
                                             float rangeStart, float rangeSize) {
     auto* rt = drawTarget();
-    if (!foreground || !rt || !layout || !brushLyricFx_.Get() || !context_.lines ||
-        (context_.effects & ~(lyricEffectBit(LyricEffect::WordWave) |
-                              lyricEffectBit(LyricEffect::EasterEggs))) == 0 ||
+    if ((!foreground && !lyricEffectEnabled(LyricEffect::Spotlight)) || !rt || !layout ||
+        !brushLyricFx_.Get() || !context_.lines ||
+        (context_.effects & ~lyricEffectBit(LyricEffect::WordWave)) == 0 ||
         !context_.animations || context_.minimal || context_.stopped ||
         context_.scene != DisplayScene::Lyrics || lineIndex < 0 ||
         static_cast<size_t>(lineIndex) >= (*context_.lines).size() || width <= 0 || height <= 0 ||
@@ -335,20 +413,47 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
         value.a *= std::clamp(alpha * opacity, 0.0f, 1.0f);
         brushLyricFx_->SetColor(value);
     };
-    auto upper = std::upper_bound(
-        tokens.begin(), tokens.end(), context_.positionMs,
-        [](int64_t time, const LyricFxToken& token) { return time < token.startMs; });
+    const auto upper = karaoke_timeline::upperSpan(tokens, context_.positionMs);
     const float localProgress = std::clamp((progress - rangeStart) / rangeSize, 0.0f, 1.0f);
+    if (!foreground) {
+        // 背景层只画唱词聚光，位于文字下方，随逐字进度移动，换字后 180ms 内由拉长恢复。
+        if (!lyricEffectEnabled(LyricEffect::Spotlight) || !brushSpotlight_ || tokens.empty() ||
+            upper == tokens.begin() || liveAlpha <= 0.0f || context_.positionMs < line.ms ||
+            progress < rangeStart || progress > rangeStart + rangeSize)
+            return;
+        const auto& active = *std::prev(upper);
+        const int64_t lineEnd = tokens.back().endMs;
+        const float endFade =
+            context_.positionMs <= lineEnd
+                ? 1.0f
+                : 1.0f - static_cast<float>(context_.positionMs - lineEnd) / kSpotlightFadeMs;
+        if (endFade <= 0.0f)
+            return;
+        const float stretch =
+            1.0f - smoothstep(static_cast<float>(context_.positionMs - active.startMs) / 180.0f);
+        const float along = localProgress * (vertical ? height : width);
+        const float radiusAlong =
+            std::clamp(context_.fontSize * 0.85f, 8.0f, 20.0f) * (1.0f + 0.35f * stretch);
+        const float radiusCross = (vertical ? width : height) * 0.55f * (1.0f - 0.08f * stretch);
+        const auto center = vertical ? D2D1::Point2F(x + width * 0.5f, y + along)
+                                     : D2D1::Point2F(x + along, y + height * 0.5f);
+        const float radiusX = vertical ? radiusCross : radiusAlong;
+        const float radiusY = vertical ? radiusAlong : radiusCross;
+        brushSpotlight_->SetCenter(center);
+        brushSpotlight_->SetGradientOriginOffset(D2D1::Point2F(0, 0));
+        brushSpotlight_->SetRadiusX(radiusX);
+        brushSpotlight_->SetRadiusY(radiusY);
+        brushSpotlight_->SetOpacity(0.32f * liveAlpha * endFade * opacity);
+        rt->FillEllipse(D2D1::Ellipse(center, radiusX, radiusY), brushSpotlight_.Get());
+        return;
+    }
     if (stardust && upper != tokens.begin() && liveAlpha > 0.0f && progress >= rangeStart &&
         progress <= rangeStart + rangeSize) {
         const auto active = std::prev(upper);
         const size_t index = static_cast<size_t>(active - tokens.begin());
         const auto& origin = geometry.starAnchor;
         if (origin.valid) {
-            const float t = static_cast<float>(std::clamp(
-                static_cast<double>(context_.positionMs - active->startMs) /
-                    static_cast<double>(std::max<int64_t>(1, active->endMs - active->startMs)),
-                0.0, 1.0));
+            const float t = karaoke_timeline::spanFraction(*active, context_.positionMs);
             constexpr float pi = 3.14159265358979323846f;
             const float hop = std::sin(pi * t) * 3.0f;
             const float radius = lyricStarRadius();
@@ -369,7 +474,7 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
                                  0.0f, 1.0f)
                     : 1.0f;
             // 每 24ms 沿缓存轨迹发射一粒，最多 18 粒；固定出生时间保证粒子连续漂移。
-            const float rawProgress = active->first + (active->last - active->first) * t;
+            const float rawProgress = active->startX + (active->endX - active->startX) * t;
             const float rawAlong =
                 std::clamp((rawProgress - rangeStart) / rangeSize * extent, inset, extent - inset);
             const float smoothOffset = along - rawAlong;
@@ -377,18 +482,12 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
                 const int64_t sampleMs = (context_.positionMs / 24 - i) * 24;
                 if (sampleMs < lyricFxEmitFromMs_)
                     continue;
-                auto sample = std::upper_bound(
-                    tokens.begin(), tokens.end(), sampleMs,
-                    [](int64_t time, const LyricFxToken& token) { return time < token.startMs; });
-                if (sample == tokens.begin())
+                const KaraokeSpan* sample = karaoke_timeline::activeSpan(tokens, sampleMs);
+                if (!sample)
                     continue;
-                --sample;
-                const float sampleT = static_cast<float>(std::clamp(
-                    static_cast<double>(sampleMs - sample->startMs) /
-                        static_cast<double>(std::max<int64_t>(1, sample->endMs - sample->startMs)),
-                    0.0, 1.0));
+                const float sampleT = karaoke_timeline::spanFraction(*sample, sampleMs);
                 const float sampleProgress =
-                    sample->first + (sample->last - sample->first) * sampleT;
+                    sample->startX + (sample->endX - sample->startX) * sampleT;
                 if (sampleProgress < rangeStart || sampleProgress > rangeStart + rangeSize)
                     continue;
                 const float sampleAlong =
@@ -505,5 +604,87 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
             rt->SetAntialiasMode(antialias);
         }
         brushLyricFollow_->SetOpacity(previous);
+    }
+    const bool longNote =
+        hasTiming && liveAlpha > 0.0f && lyricEffectEnabled(LyricEffect::LongNoteGlow);
+    if (!longNote)
+        return;
+    const bool wave = !vertical && prepareWordWave(layout, lineIndex);
+    // 字框沿演唱方向取实际字位，横向使用时间轴切分位置，竖排使用命中测试字框。
+    auto tokenClip = [&](size_t index, float pad) -> std::optional<D2D1_RECT_F> {
+        if (index >= geometry.tokens.size() || !geometry.tokens[index].valid)
+            return std::nullopt;
+        const auto& point = geometry.tokens[index];
+        const float a = vertical ? point.box.top
+                                 : std::clamp((tokens[index].startX - rangeStart) / rangeSize,
+                                              0.0f, 1.0f) * width;
+        const float b = vertical ? point.box.bottom
+                                 : std::clamp((tokens[index].endX - rangeStart) / rangeSize,
+                                              0.0f, 1.0f) * width;
+        return vertical ? D2D1::RectF(x - pad, y + a - pad, x + width + pad, y + b + pad)
+                        : D2D1::RectF(x + a - pad, y - pad, x + b + pad, y + height + pad);
+    };
+    int64_t total = 0;
+    int count = 0;
+    for (const auto& token : tokens) {
+        if (!token.visible)
+            continue;
+        total += token.endMs - token.startMs;
+        ++count;
+    }
+    int scanned = 0;
+    for (auto it = upper; it != tokens.begin() && scanned++ < 24;) {
+        --it;
+        if (context_.positionMs - it->endMs > kLongNoteFadeMs)
+            break;
+        const int64_t duration = it->endMs - it->startMs;
+        // 长音需同时满足绝对时长和明显长于同句其他字，均匀估算的模拟逐字不会整句发光。
+        const float others =
+            count > 1 ? static_cast<float>(total - duration) / (count - 1) : 0.0f;
+        if (!it->visible || duration < kLongNoteMinMs ||
+            static_cast<float>(duration) < others * 1.8f)
+            continue;
+        const float elapsed = static_cast<float>(context_.positionMs - it->startMs);
+        const float grow =
+            smoothstep(elapsed / static_cast<float>(std::min<int64_t>(duration, 900)));
+        const float breathe = 0.86f + 0.14f * std::sin(elapsed / 900.0f * 2.0f * kPi);
+        const float fade =
+            context_.positionMs <= it->endMs
+                ? 1.0f
+                : 1.0f - static_cast<float>(context_.positionMs - it->endMs) / kLongNoteFadeMs;
+        const float intensity = grow * breathe * std::clamp(fade, 0.0f, 1.0f) * liveAlpha;
+        const auto clip = tokenClip(static_cast<size_t>(it - tokens.begin()), 4.0f);
+        if (intensity <= 0.01f || !clip)
+            continue;
+        // 演唱方向两端从扩展区外缘透明渐变到字框内侧不透明，相邻字被照到的笔画尾部柔和淡出。
+        const bool fadeEdges = brushGlowFadeIn_ && brushGlowFadeOut_;
+        if (fadeEdges) {
+            const float start = vertical ? clip->top : clip->left;
+            const float end = vertical ? clip->bottom : clip->right;
+            const float ramp = std::min(4.0f + std::clamp((end - start - 8.0f) * 0.25f, 2.0f, 5.0f),
+                                        (end - start) * 0.5f);
+            auto axisPoint = [&](float along) {
+                return vertical ? D2D1::Point2F(x, along) : D2D1::Point2F(along, y);
+            };
+            brushGlowFadeIn_->SetStartPoint(axisPoint(start));
+            brushGlowFadeIn_->SetEndPoint(axisPoint(start + ramp));
+            brushGlowFadeOut_->SetStartPoint(axisPoint(end));
+            brushGlowFadeOut_->SetEndPoint(axisPoint(end - ramp));
+            for (auto* mask : {brushGlowFadeIn_.Get(), brushGlowFadeOut_.Get()})
+                rt->PushLayer(D2D1::LayerParameters1(*clip, nullptr,
+                                                     D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                     D2D1::Matrix3x2F::Identity(), 1.0f, mask),
+                              nullptr);
+        }
+        color(0.16f * intensity, true);
+        for (const auto& d : kGlowDirs)
+            drawGlyphs(layout, geometry, wave, D2D1::Point2F(x + d[0] * 1.8f, y + d[1] * 1.8f),
+                       *clip, brushLyricFx_.Get());
+        color(0.5f * intensity, true);
+        drawGlyphs(layout, geometry, wave, D2D1::Point2F(x, y), *clip, brushLyricFx_.Get());
+        if (fadeEdges) {
+            rt->PopLayer();
+            rt->PopLayer();
+        }
     }
 }

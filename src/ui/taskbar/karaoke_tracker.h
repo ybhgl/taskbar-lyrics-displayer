@@ -1,5 +1,6 @@
 #pragma once
 #include "lyric/lyric_types.h"
+#include "ui/taskbar/karaoke_timeline.h"
 #include <dwrite.h>
 #include <vector>
 
@@ -22,11 +23,7 @@ public:
     float progressForLine(int line) const { return line_ == line ? progress_ : 0.0f; }
 
 private:
-    struct Span {
-        int64_t startMs{}, endMs{};
-        float startX{}, endX{};
-    };
-    std::vector<Span> spans_;
+    std::vector<KaraokeSpan> spans_;
     int geometryLine_ = -1;
     const IDWriteTextLayout* geometryLayout_ = nullptr;
     float progress_ = 0.0f, smooth_ = 0.0f;

@@ -69,11 +69,11 @@ struct SmtcSourceSelection {
     std::wstring preferredAppUserModelId; // 空值表示自动选择
 };
 
-// 监听受支持的系统媒体会话。
+// 监听受支持的系统媒体会话。WinRT 会话访问在独立的 SMTC 子进程中完成，
+// 系统组件异常只结束子进程；子进程重启期间保留最后一份快照。
 class SmtcMonitor {
 public:
-    using ChangeCallback = std::function<void()>; // 快照变化后触发（后台刷新/封面线程）
-    using SourceTargetResolver = std::function<AudioSessionTarget(const std::wstring&)>;
+    using ChangeCallback = std::function<void()>; // 快照变化后触发（子进程消息读取线程）
 
     SmtcMonitor();
     ~SmtcMonitor();
@@ -82,8 +82,6 @@ public:
     SmtcMonitor& operator=(const SmtcMonitor&) = delete;
 
     void start(ChangeCallback onChange);
-    // 注入来源标识到进程/包族的解析器，用于通用 SMTC 规则按进程名与包族跨 AUMID 匹配。
-    void setSourceTargetResolver(SourceTargetResolver resolver);
     // 更新通用 SMTC 开关与白名单/黑名单过滤配置（运行期实时生效，无需重启）。
     void setGenericSmtcFilter(GenericSmtcFilterConfig config);
     // 仅开关白名单外通用 SMTC 会话识别的便捷入口。

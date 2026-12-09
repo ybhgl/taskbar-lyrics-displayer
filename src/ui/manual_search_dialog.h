@@ -1,5 +1,7 @@
 #pragma once
 
+#include "lyric/ai_secondary_lyric.h"
+#include "lyric/ai_track_match.h"
 #include "lyric/lyric_provider.h"
 
 #include <windows.h>
@@ -7,13 +9,43 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
+
+// 手动搜索 AI 入口的当前可用性与翻译设置，不含 API Key。
+struct ManualSearchAiSettings {
+    bool serviceConfigured = false; // 接口地址、模型和 API Key 均已配置
+    bool secondaryEnabled = false;  // AI 翻译 / AI 罗马音：开关开启且服务已配置
+    bool trackMatchEnabled = false; // 「AI 辅助识别歌曲」开关，控制「AI 填充」是否显示
+    AiTranslationStyle style = AiTranslationStyle::Standard;
+};
+
+// 用户发起 AI 请求时读取的服务配置（含 API Key，只按值传递）与缓存目录。
+struct ManualSearchAiService {
+    AiServiceConfig service;
+    std::wstring secondaryCacheDir;
+    std::wstring trackMatchCacheDir;
+};
+
+// 由应用提供的 AI 能力；回调只在主线程调用，取消函数可中止在途请求。
+struct ManualSearchAiServices {
+    std::function<uint64_t(AiSecondaryRequest, AiSecondaryLyricProvider::ResultCallback)>
+        requestSecondary;
+    std::function<void(uint64_t)> cancelSecondary;
+    std::function<uint64_t(AiTrackMatchRequest, AiTrackMatchProvider::ResultCallback)>
+        requestTrackMatch;
+    std::function<void(uint64_t)> cancelTrackMatch;
+    std::function<ManualSearchAiSettings()> settings;
+    // 服务未配置或读取凭据失败时返回空。
+    std::function<std::optional<ManualSearchAiService>()> loadService;
+};
 
 // 手动搜索/选择歌词对话框
 class ManualSearchDialog {
 public:
-    using ApplyCallback = std::function<void(LyricResult)>;
+    // result 为候选原始歌词（含时间调整）及接口提供的辅助歌词，不含预览中的 AI 内容。
+    using ApplyCallback = std::function<void(LyricResult result)>;
 
     ManualSearchDialog();
     ~ManualSearchDialog();
@@ -32,11 +64,6 @@ public:
     bool isOpen() const;
     HWND hwnd() const;
 
-    // 由主线程在收到工作线程消息后调用
-    void onCandidatesReady(const std::vector<SearchCandidate>& cands);
-    void onPreviewLyricReady(int idx, bool ok, const std::vector<LyricLine>& lines,
-                             const SongInfo& info);
-
     // 同步当前播放进度（用于预览面板高亮/滚动）
     void setPlaybackPosition(int64_t positionMs);
 
@@ -46,8 +73,10 @@ public:
                        const std::wstring& album, const std::wstring& sourceAppId = {});
 
     void setApplyCallback(ApplyCallback cb);
+    // 需在 create 之前设置。
+    void setAiServices(ManualSearchAiServices services);
 
 private:
     struct Impl;
-    std::unique_ptr<Impl> impl_;
+    std::shared_ptr<Impl> impl_;
 };

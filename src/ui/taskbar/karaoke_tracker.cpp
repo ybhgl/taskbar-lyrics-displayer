@@ -7,33 +7,10 @@ void KaraokeTracker::build(const std::vector<LyricLine>& lines, int lineIndex,
     clearGeometry();
     if (lineIndex < 0 || (size_t)lineIndex >= lines.size() || !layout)
         return;
-
     const LyricLine& line = lines[(size_t)lineIndex];
     if (line.chars.empty())
         return;
-
-    UINT32 textOffset = 0;
-    spans_.reserve(line.chars.size());
-    for (const LyricChar& c : line.chars) {
-        const UINT32 textLength = static_cast<UINT32>(c.text.size());
-        if (textLength == 0)
-            continue;
-
-        DWRITE_HIT_TEST_METRICS metrics{};
-        float startX = 0.0f;
-        float y = 0.0f;
-        if (FAILED(layout->HitTestTextPosition(textOffset, FALSE, &startX, &y, &metrics))) {
-            textOffset += textLength;
-            continue;
-        }
-
-        float endX = startX;
-        if (FAILED(layout->HitTestTextPosition(textOffset + textLength - 1, TRUE, &endX, &y,
-                                               &metrics)))
-            endX = startX;
-        spans_.push_back({c.startMs, c.endMs, startX, endX});
-        textOffset += textLength;
-    }
+    spans_ = karaoke_timeline::buildSpans(line, layout);
     geometryLine_ = lineIndex;
     geometryLayout_ = layout;
 }
@@ -44,16 +21,12 @@ float KaraokeTracker::target(int currentLine, IDWriteTextLayout* layout, int64_t
     if (geometryLine_ != currentLine || geometryLayout_ != layout || spans_.empty())
         return 0.0f;
 
-    auto it = std::upper_bound(
-        spans_.begin(), spans_.end(), positionMs,
-        [](int64_t position, const Span& span) { return position < span.startMs; });
-    if (it == spans_.begin())
+    const KaraokeSpan* active = karaoke_timeline::activeSpan(spans_, positionMs);
+    if (!active)
         return 0.0f;
-    --it;
-
-    durOut = std::max<int64_t>(it->endMs - it->startMs, 1);
-    float frac = (float)std::clamp((double)(positionMs - it->startMs) / (double)durOut, 0.0, 1.0);
-    return it->startX + (it->endX - it->startX) * frac;
+    durOut = std::max<int64_t>(active->endMs - active->startMs, 1);
+    return active->startX +
+           (active->endX - active->startX) * karaoke_timeline::spanFraction(*active, positionMs);
 }
 
 float KaraokeTracker::advance(int currentLine, IDWriteTextLayout* layout, int64_t positionMs,

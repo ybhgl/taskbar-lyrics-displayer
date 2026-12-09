@@ -8,6 +8,8 @@ const wchar_t* viewModeShortName(TaskbarViewMode mode) {
         return L"沉浸";
     case TaskbarViewMode::AppBar:
         return L"Dock 模式";
+    case TaskbarViewMode::Floating:
+        return L"悬浮";
     case TaskbarViewMode::Embedded:
     default:
         return L"内嵌";
@@ -115,12 +117,12 @@ bool App::updateMonitorSettings(const std::wstring& deviceName,
 bool App::anyEmbeddedHostConfigured() const {
     const auto displays = desiredTaskbarDisplays(monitor.snapshot());
     if (displays.empty())
-        return settings_.taskbarViewMode_ == TaskbarViewMode::Embedded;
+        return display_rules::viewModeUsesInlineLayout(settings_.taskbarViewMode_);
     for (const auto& display : displays) {
         const auto profile = monitorSettingsForDisplay(display);
         const bool vertical = !display.taskbarWindow || !display.horizontalTaskbar;
-        if (display_rules::effectiveTaskbarViewMode(profile.viewMode, vertical) ==
-            TaskbarViewMode::Embedded)
+        if (display_rules::viewModeUsesInlineLayout(
+                display_rules::effectiveTaskbarViewMode(profile.viewMode, vertical)))
             return true;
     }
     return false;
@@ -129,9 +131,37 @@ bool App::anyEmbeddedHostConfigured() const {
 bool App::anyHorizontalEmbeddedHostConfigured() const {
     const auto displays = desiredTaskbarDisplays(monitor.snapshot());
     if (displays.empty())
+        return display_rules::viewModeUsesInlineLayout(settings_.taskbarViewMode_) &&
+               !taskbarVertical_;
+    for (const auto& display : displays) {
+        const auto profile = monitorSettingsForDisplay(display);
+        if (profile.viewMode == TaskbarViewMode::Floating) {
+            if (!(profile.floating.style == FloatingStyle::Capsule &&
+                  profile.floating.capsuleVertical))
+                return true;
+            continue;
+        }
+        const bool vertical = !display.taskbarWindow || !display.horizontalTaskbar;
+        if (!vertical &&
+            display_rules::effectiveTaskbarViewMode(profile.viewMode, false) ==
+                TaskbarViewMode::Embedded)
+            return true;
+    }
+    return false;
+}
+
+bool App::anyAlignmentEditableHostConfigured() const {
+    const auto displays = desiredTaskbarDisplays(monitor.snapshot());
+    if (displays.empty())
         return settings_.taskbarViewMode_ == TaskbarViewMode::Embedded && !taskbarVertical_;
     for (const auto& display : displays) {
         const auto profile = monitorSettingsForDisplay(display);
+        if (profile.viewMode == TaskbarViewMode::Floating) {
+            if (profile.floating.style == FloatingStyle::Capsule &&
+                !profile.floating.capsuleVertical)
+                return true;
+            continue;
+        }
         const bool vertical = !display.taskbarWindow || !display.horizontalTaskbar;
         if (!vertical &&
             display_rules::effectiveTaskbarViewMode(profile.viewMode, false) ==
@@ -161,7 +191,7 @@ std::vector<TaskbarDisplayInfo> App::desiredTaskbarDisplaysFrom(
         const MonitorTaskbarSettings profile = monitorSettingsForDisplay(display);
         if (!profile.enabled)
             continue;
-        if (profile.viewMode != TaskbarViewMode::AppBar &&
+        if (display_rules::viewModeNeedsTaskbar(profile.viewMode) &&
             !isTaskbarWindowReady(display.taskbarWindow))
             continue;
         selected.push_back(display);
@@ -243,10 +273,10 @@ void App::showTaskbarMonitorMenu() {
         const bool activeEnabled = singleDisplay || profile.enabled;
         std::wstring suffix = activeEnabled ? (std::wstring(L" · ") + viewModeShortName(profile.viewMode))
                                             : std::wstring(L" · 未启用");
-        if (activeEnabled && profile.viewMode != TaskbarViewMode::AppBar && !display.taskbarWindow)
+        if (activeEnabled && display_rules::viewModeNeedsTaskbar(profile.viewMode) &&
+            !display.taskbarWindow)
             suffix += L"（无任务栏）";
         item.text = taskbarDisplayLabel(display) + suffix;
-        item.icon = settings_icon::Kind::Display;
         item.checked = display.deviceName == editingId;
         taskbarMonitorMenuItems_.emplace_back(item.id, display.deviceName);
         items.push_back(std::move(item));
@@ -276,7 +306,8 @@ void App::applyMonitorEnabled(bool on) {
                 continue;
             const auto profile = monitorSettingsForDisplay(display);
             if (profile.enabled &&
-                (profile.viewMode == TaskbarViewMode::AppBar || display.taskbarWindow != nullptr))
+                (!display_rules::viewModeNeedsTaskbar(profile.viewMode) ||
+                 display.taskbarWindow != nullptr))
                 ++otherEnabledCount;
         }
         if (otherEnabledCount == 0) {
@@ -309,6 +340,9 @@ void App::applyMonitorSettingsToAll() {
         profile.enabled = true;
         profile.viewMode = source.viewMode;
         profile.appBarEdge = source.appBarEdge;
+        profile.floating = source.floating;
+        profile.embeddedWidthPercent = source.embeddedWidthPercent;
+        profile.embeddedVerticalLengthPercent = source.embeddedVerticalLengthPercent;
         profile.immersiveBackgroundBlur = source.immersiveBackgroundBlur;
         profile.dockBackgroundBlur = source.dockBackgroundBlur;
         profile.immersiveBackgroundAdjustment = source.immersiveBackgroundAdjustment;
@@ -336,6 +370,9 @@ void App::applyMonitorSettingsToAll() {
             applyEffectiveTaskbarSettings();
             publishPresentationFrame(monitor.snapshot(), {.lyricsChanged = true});
         }
+        syncSpectrumWithMode();
+        if (fullscreenRenderModeActive_)
+            syncFullscreenRenderMode(true);
     }
     runtime_log::writef(L"[action][setting] apply-monitor-settings-to-all source=%s",
                         sourceId.c_str());
@@ -385,7 +422,6 @@ void App::showFullscreenRenderModeMonitorMenu() {
     fluent::FluentMenuItem all;
     all.id = kCmdTaskbarMonitorAll;
     all.text = L"全部显示器";
-    all.icon = settings_icon::Kind::Display;
     all.checked = fullscreenTargetAllMonitors();
     items.push_back(std::move(all));
     for (size_t i = 0; i < displays.size(); ++i) {
@@ -393,7 +429,6 @@ void App::showFullscreenRenderModeMonitorMenu() {
         fluent::FluentMenuItem item;
         item.id = kCmdTaskbarMonitorBase + static_cast<int>(i);
         item.text = taskbarDisplayLabel(display);
-        item.icon = settings_icon::Kind::Display;
         item.checked = !fullscreenTargetAllMonitors() &&
                        settings_.fullscreenRenderModeMonitorId_ == display.deviceName;
         taskbarMonitorMenuItems_.emplace_back(item.id, display.deviceName);
@@ -539,7 +574,7 @@ void App::syncTaskbarView(const SmtcSnapshot& snap) {
         host->setAppBarEdge(profile.appBarEdge);
         const auto configuredMode = profile.viewMode;
         const bool vertical =
-            configuredMode == TaskbarViewMode::Immersive && host->isVerticalTaskbar();
+            configuredMode == TaskbarViewMode::Immersive && host->isVerticalSystemTaskbar();
         host->setViewMode(display_rules::effectiveTaskbarViewMode(configuredMode, vertical));
     });
     syncTaskbarOrientation();
@@ -550,7 +585,8 @@ void App::syncSpectrumWithMode() {
     if (!taskbarSpectrumSuppressedForNoSpace_) {
         forEachHost([&](TaskbarHost* host) {
             if (display_rules::spectrumRequested(settings_, effectiveRenderModeForHost(host),
-                                                 host->isVerticalTaskbar())) {
+                                                 host->isVerticalTaskbar(),
+                                                 monitorSettingsForHost(host).viewMode)) {
                 anyHostActive = true;
             }
         });
@@ -565,7 +601,8 @@ void App::syncSpectrumWithMode() {
         spectrum_.start();
         forEachHost([&](TaskbarHost* host) {
             host->setSpectrumVisible(display_rules::spectrumRequested(
-                settings_, effectiveRenderModeForHost(host), host->isVerticalTaskbar()));
+                settings_, effectiveRenderModeForHost(host), host->isVerticalTaskbar(),
+                monitorSettingsForHost(host).viewMode));
         });
     } else {
         spectrum_.stop();
@@ -574,10 +611,17 @@ void App::syncSpectrumWithMode() {
 }
 
 void App::tryRestoreSpectrumAfterNoSpace() {
-    if (!taskbarSpectrumSuppressedForNoSpace_ || taskbarSpectrumRestoring_ ||
-        !display_rules::spectrumRequested(settings_, effectiveRenderModeForHost(taskbarHost.get()),
-                                          taskbarVertical_) ||
-        !taskbarHost)
+    if (!taskbarSpectrumSuppressedForNoSpace_ || taskbarSpectrumRestoring_ || !taskbarHost)
+        return;
+    bool anyRequested = false;
+    forEachHost([&](TaskbarHost* host) {
+        if (display_rules::spectrumRequested(settings_, effectiveRenderModeForHost(host),
+                                             host->isVerticalTaskbar(),
+                                             monitorSettingsForHost(host).viewMode)) {
+            anyRequested = true;
+        }
+    });
+    if (!anyRequested)
         return;
 
     // 频谱本身会扩大任务栏歌词窗口；恢复空间时先试着恢复用户设置，
@@ -594,6 +638,7 @@ void App::syncTaskbarOrientation() {
     const bool compact = taskbarHost->isCompactTaskbar();
     if (compact != taskbarCompact_) {
         taskbarCompact_ = compact;
+        syncAiEasterEggs();
         refreshSettingsDialog(true);
     }
     const bool vertical = taskbarHost->isVerticalTaskbar();
@@ -606,7 +651,7 @@ void App::syncTaskbarOrientation() {
         const auto profile = monitorSettingsForHost(host);
         const auto configuredMode = profile.viewMode;
         const bool hostVertical =
-            configuredMode == TaskbarViewMode::Immersive && host->isVerticalTaskbar();
+            configuredMode == TaskbarViewMode::Immersive && host->isVerticalSystemTaskbar();
         host->setViewMode(display_rules::effectiveTaskbarViewMode(configuredMode, hostVertical));
     });
     applyEffectiveTaskbarSettings();
@@ -706,6 +751,23 @@ void App::configureTaskbarHostCallbacks(TaskbarHost* host, bool primary) {
     host->setAnchorOptionsChangedCallback([this, host](std::vector<TaskbarAnchorOption> options) {
         if (isLiveTaskbarHost(host))
             taskbarAnchorOptions_[host] = std::move(options);
+    });
+    host->setFloatingLayoutChangedCallback([this, host](FloatingLayout layout) {
+        if (isLiveTaskbarHost(host))
+            onFloatingLayoutDragged(host, layout);
+    });
+    host->setFloatingToolCallback([this, host](FloatingToolAction action) {
+        if (!isLiveTaskbarHost(host))
+            return;
+        const std::wstring deviceName = host->monitorDeviceName();
+        if (action == FloatingToolAction::ToggleLock) {
+            applyFloatingLocked(deviceName, !monitorSettingsForDevice(deviceName).floating.locked);
+            return;
+        }
+        // 设置窗口定位到该悬浮窗口所在显示器的配置。
+        settingsEditingMonitorId_ = deviceName;
+        refreshSettingsDialog(true);
+        showSettings();
     });
     host->setAppVolumeCallback([this](AppVolumeRequest request) {
         if (request.revision <= appVolumeRequestRevision_)
@@ -833,7 +895,7 @@ TaskbarCreateResult App::createTaskbar(HINSTANCE inst, bool allowOverlap) {
     auto systemTaskbarReady = [&] {
         for (const auto& display : displays) {
             const auto profile = monitorSettingsForDisplay(display);
-            if (profile.viewMode == TaskbarViewMode::AppBar)
+            if (!display_rules::viewModeNeedsTaskbar(profile.viewMode))
                 return true;
             if (isTaskbarWindowReady(display.taskbarWindow))
                 return true;
@@ -861,6 +923,9 @@ TaskbarCreateResult App::createTaskbar(HINSTANCE inst, bool allowOverlap) {
         // 完全停止模式下新宿主从创建开始就保持隐藏，避免同步首帧后闪现。
         host->setRenderMode(effectiveRenderModeForHost(host.get()));
         host->setAppBarEdge(profile.appBarEdge);
+        // 悬浮窗口的位置来自外观中的位置偏好；先于首帧下发，避免在默认位置闪现。
+        if (profile.viewMode == TaskbarViewMode::Floating)
+            host->applyAppearance(appearanceForHost(host.get()));
         return host;
     };
 
@@ -964,11 +1029,11 @@ TaskbarCreateResult App::createTaskbar(HINSTANCE inst, bool allowOverlap) {
         runtime_log::writef(L"[taskbar] placement unavailable after creation");
         bool allAppBar = true;
         forEachHost([&](TaskbarHost* host) {
-            if (monitorSettingsForHost(host).viewMode != TaskbarViewMode::AppBar)
+            if (display_rules::viewModeNeedsTaskbar(monitorSettingsForHost(host).viewMode))
                 allAppBar = false;
         });
         destroyTaskbar();
-        // AppBar 的注册失败属于真正的创建失败，不作为 Explorer 未就绪处理。
+        // 脱离任务栏的宿主失败属于真正的创建失败，不作为 Explorer 未就绪处理。
         return allAppBar ? TaskbarCreateResult::Failed : waitForTaskbar();
     }
     taskbarAutoClosedForNoSpace_ = false;
@@ -1021,7 +1086,7 @@ bool App::taskbarEnabledForUserAction() {
         if (status != TaskbarPlacementStatus::NoSpace &&
             status != TaskbarPlacementStatus::Unavailable) {
             anyAvailable = true;
-            if (monitorSettingsForHost(host).viewMode == TaskbarViewMode::AppBar)
+            if (!display_rules::viewModeNeedsTaskbar(monitorSettingsForHost(host).viewMode))
                 anyAppBar = true;
             if (host->isDisplayed())
                 anyDisplayed = true;
@@ -1029,7 +1094,7 @@ bool App::taskbarEnabledForUserAction() {
     });
     if (!anyAvailable)
         return false;
-    // AppBar 在无媒体且关闭空闲入口时会主动隐藏并释放工作区，
+    // AppBar 与悬浮窗口在无媒体且关闭空闲入口时会主动隐藏，
     // 但宿主与用户选择仍是开启状态，托盘操作不能把它误判为关闭。
     if (anyAppBar)
         return true;
@@ -1111,7 +1176,8 @@ void App::onTaskbarPlacementStatus(TaskbarPlacementStatus status) {
                 if (taskbarSpectrumSuppressedForNoSpace_) {
                     if (display_rules::spectrumRequested(
                             settings_, effectiveRenderModeForHost(taskbarHost.get()),
-                            taskbarVertical_))
+                            taskbarVertical_,
+                            monitorSettingsForHost(taskbarHost.get()).viewMode))
                         tryRestoreSpectrumAfterNoSpace();
                     else
                         // 频谱因用户设置、竖向任务栏或性能模式关闭时，

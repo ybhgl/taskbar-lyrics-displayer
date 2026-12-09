@@ -1,6 +1,7 @@
 #include "ui/ui_dispatcher.h"
 #include "ui/fluent_theme.h"
 #include "ui/dock_backdrop.h"
+#include "monitor/ui_hang_watchdog.h"
 #include <deque>
 #include <mutex>
 #include <winrt/base.h>
@@ -110,10 +111,10 @@ LRESULT CALLBACK UiDispatcher::windowProc(HWND window, UINT message, WPARAM wp, 
     return DefWindowProcW(window, message, wp, lp);
 }
 
-UiThread::UiThread() {
+UiThread::UiThread(const wchar_t* role) {
     std::promise<UiDispatcher*> ready;
     auto result = ready.get_future();
-    thread_ = std::thread([ready = std::move(ready)]() mutable {
+    thread_ = std::thread([ready = std::move(ready), role]() mutable {
         try {
             winrt::init_apartment(winrt::apartment_type::single_threaded);
         } catch (...) {
@@ -128,12 +129,16 @@ UiThread::UiThread() {
             winrt::uninit_apartment();
             return;
         }
+        // 登记覆盖整个消息循环，包括析构时等待 PostQuitMessage 的阶段。
+        const HWND dispatcherWindow = dispatcher->hwnd();
+        ui_watchdog::registerWindow(dispatcherWindow, role, GetCurrentThreadId());
         ready.set_value(dispatcher.get());
         MSG message{};
         while (GetMessageW(&message, nullptr, 0, 0) > 0) {
             TranslateMessage(&message);
             DispatchMessageW(&message);
         }
+        ui_watchdog::unregisterWindow(dispatcherWindow);
         dispatcher.reset();
         DockBackdrop::shutdownThreadResources();
         fluent::releaseThreadThemeResources();

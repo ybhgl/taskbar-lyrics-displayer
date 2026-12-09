@@ -15,6 +15,8 @@ const wchar_t* trayCommandName(int command) {
         return L"secondary-translation";
     case kCmdSecondaryRomanization:
         return L"secondary-romanization";
+    case kCmdAiSecondaryRomanization:
+        return L"ai-secondary-romanization";
     case kCmdSongInfo:
         return L"song-info";
     case kCmdAlbumCover:
@@ -29,6 +31,8 @@ const wchar_t* trayCommandName(int command) {
         return L"platform-icon";
     case kCmdAbout:
         return L"about";
+    case kCmdOnboarding:
+        return L"onboarding";
     case kCmdLyricAlignLeft:
         return L"lyric-align-left";
     case kCmdLyricAlignCenter:
@@ -63,6 +67,22 @@ const wchar_t* trayCommandName(int command) {
         return L"appbar-top";
     case kCmdAppBarBottom:
         return L"appbar-bottom";
+    case kCmdTaskbarModeFloating:
+        return L"taskbar-mode-floating";
+    case kCmdFloatingStyleBar:
+        return L"floating-style-bar";
+    case kCmdFloatingStyleCapsule:
+        return L"floating-style-capsule";
+    case kCmdFloatingCapsuleAutoHide:
+        return L"floating-capsule-auto-collapse";
+    case kCmdFloatingCapsuleHorizontal:
+        return L"floating-capsule-horizontal";
+    case kCmdFloatingCapsuleVertical:
+        return L"floating-capsule-vertical";
+    case kCmdFloatingTopmost:
+        return L"floating-topmost";
+    case kCmdFloatingLocked:
+        return L"floating-locked";
     case kCmdPickFont:
         return L"pick-font";
     case kCmdFontColorEffect:
@@ -199,6 +219,52 @@ std::wstring configDir() {
         CreateDirectoryW(dir.c_str(), nullptr);
     }
     return dir;
+}
+
+void registerProcessNotificationIdentity() {
+    // 导出内嵌通知图标到用户配置目录，供 Windows 11 AUMID 注册表 IconUri 引用。
+    std::wstring iconPath;
+    if (const std::wstring dir = configDir(); !dir.empty()) {
+        iconPath = dir + L"\\notification-icon.ico";
+        HMODULE module = GetModuleHandleW(nullptr);
+        if (HRSRC res = FindResourceW(module, MAKEINTRESOURCEW(104), RT_RCDATA)) {
+            const DWORD resSize = SizeofResource(module, res);
+            if (HGLOBAL loaded = LoadResource(module, res); loaded && resSize > 0) {
+                if (const void* bytes = LockResource(loaded)) {
+                    std::error_code ec;
+                    const bool exists = std::filesystem::exists(iconPath, ec);
+                    const auto existingSize = exists ? std::filesystem::file_size(iconPath, ec) : 0;
+                    if (!exists || ec || existingSize != static_cast<uintmax_t>(resSize)) {
+                        std::ofstream out(std::filesystem::path(iconPath),
+                                          std::ios::binary | std::ios::trunc);
+                        if (out)
+                            out.write(static_cast<const char*>(bytes),
+                                      static_cast<std::streamsize>(resSize));
+                    }
+                }
+            }
+        }
+    }
+
+    const std::wstring keyPath =
+        std::wstring(L"Software\\Classes\\AppUserModelId\\") + app_info::kAppUserModelId;
+    HKEY key = nullptr;
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, keyPath.c_str(), 0, nullptr, 0, KEY_SET_VALUE, nullptr,
+                        &key, nullptr) == ERROR_SUCCESS) {
+        const std::wstring displayName = app_info::kName;
+        RegSetValueExW(key, L"DisplayName", 0, REG_SZ,
+                       reinterpret_cast<const BYTE*>(displayName.c_str()),
+                       static_cast<DWORD>((displayName.size() + 1) * sizeof(wchar_t)));
+        std::error_code ec;
+        if (!iconPath.empty() && std::filesystem::exists(iconPath, ec)) {
+            RegSetValueExW(key, L"IconUri", 0, REG_SZ,
+                           reinterpret_cast<const BYTE*>(iconPath.c_str()),
+                           static_cast<DWORD>((iconPath.size() + 1) * sizeof(wchar_t)));
+        }
+        RegCloseKey(key);
+    }
+
+    SetCurrentProcessExplicitAppUserModelID(app_info::kAppUserModelId);
 }
 
 bool autoStartEnabled() {

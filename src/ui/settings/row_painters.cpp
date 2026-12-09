@@ -1,5 +1,6 @@
 #include "ui/settings/row_painters.h"
 
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_controls.h"
 #include "ui/fluent_theme.h"
 #include "ui/font_sizes.h"
@@ -16,35 +17,40 @@
 namespace settings_ui::row_painters {
 namespace {
 
+using fluent::mixColor;
+
+constexpr float kOptionCardRadius = 6.0f;
+
 bool isOptionEnabled(const Row& row, size_t option) {
     return option >= row.optionEnabled.size() || row.optionEnabled[option];
 }
 
+// 选中卡片在不透明控件底色上叠一层淡强调色，避免灰底被误读为禁用或悬停。
+D2D1_COLOR_F selectedTint(const fluent::Palette& p) {
+    return D2D1::ColorF(p.accent.r, p.accent.g, p.accent.b,
+                        fluent::isDarkMode() ? 0.14f : 0.08f);
+}
+
 void drawRadioCardBackground(fluent::FluentDialogSurface::Painter& painter,
                              const RowPaintContext& ctx, const Row& row,
-                             const D2D1_RECT_F& card, bool selected, bool hovered,
+                             const D2D1_RECT_F& card, bool selected, float hover,
                              bool pressed) {
     const auto& p = painter.colors();
-    D2D1_COLOR_F fill = p.controlFill;
-    if (!row.enabled)
-        fill = p.listHover;
-    else if (pressed)
-        fill = p.controlPressed;
-    else if (selected)
-        fill = p.listSelected;
-    else if (hovered)
-        fill = p.controlHover;
-    painter.fillRoundRect(fill, card, fluent::metrics::controlRadius);
+    const D2D1_COLOR_F fill = !row.enabled ? p.listHover
+                              : pressed    ? p.controlPressed
+                                           : mixColor(p.controlFill, p.controlHover, hover);
+    painter.fillRoundRect(fill, card, kOptionCardRadius);
+    if (selected && row.enabled)
+        painter.fillRoundRect(selectedTint(p), card, kOptionCardRadius);
 
     const bool focused = ctx.focusedId == row.id && ctx.focusVisible && row.enabled;
     if (selected) {
-        painter.strokeRoundRect(row.enabled ? (hovered ? p.accentHover : p.accent)
+        painter.strokeRoundRect(row.enabled ? mixColor(p.accent, p.accentHover, hover)
                                             : p.disabled,
-                                card, focused ? 2.0f : 1.5f,
-                                fluent::metrics::controlRadius);
+                                card, focused ? 2.0f : 1.5f, kOptionCardRadius);
     } else {
-        painter.strokeRoundRect(p.cardStroke, card, 1.0f,
-                                fluent::metrics::controlRadius);
+        painter.strokeRoundRect(mixColor(p.cardStroke, p.controlStroke, hover), card, 1.0f,
+                                kOptionCardRadius);
     }
 }
 
@@ -103,7 +109,9 @@ void drawSpectrumStyleRadio(fluent::FluentDialogSurface::Painter& painter,
                              ctx.hoverOption == static_cast<int>(i);
         const bool pressed = row.enabled && ctx.pressedId == row.id &&
                              ctx.pressedOption == static_cast<int>(i);
-        drawRadioCardBackground(painter, ctx, row, card, selected, hovered, pressed);
+        drawRadioCardBackground(painter, ctx, row, card, selected,
+                                row.enabled ? hoverWeight(ctx, row.id, static_cast<int>(i)) : 0.0f,
+                                pressed);
 
         const D2D1_RECT_F artwork =
             D2D1::RectF(card.left + 8.0f, card.top + 8.0f, card.right - 24.0f,
@@ -130,12 +138,19 @@ void drawCoverEffectRadio(fluent::FluentDialogSurface::Painter& painter,
     const float gridW = row.controlRect.right - row.controlRect.left;
     const float cardW = (gridW - kCoverEffectCardGap) * 0.5f;
     row.optionRects.clear();
-    const size_t count = std::min<size_t>(row.options.size(), 2);
+    const size_t count = std::min<size_t>(row.options.size(), 4);
+    if (count == 0)
+        return;
+    const size_t rowsCount = (count + 1) / 2;
+    const float gridH = row.controlRect.bottom - row.controlRect.top;
+    const float cardH = (gridH - kCoverEffectCardGap * static_cast<float>(rowsCount - 1)) /
+                        static_cast<float>(rowsCount);
     for (size_t i = 0; i < count; ++i) {
-        const float left = row.controlRect.left + static_cast<float>(i) *
+        const float left = row.controlRect.left + static_cast<float>(i % 2) *
                            (cardW + kCoverEffectCardGap);
-        const D2D1_RECT_F card = D2D1::RectF(left, row.controlRect.top, left + cardW,
-                                             row.controlRect.bottom);
+        const float top = row.controlRect.top + static_cast<float>(i / 2) *
+                          (cardH + kCoverEffectCardGap);
+        const D2D1_RECT_F card = D2D1::RectF(left, top, left + cardW, top + cardH);
         row.optionRects.push_back(card);
 
         const bool selected = static_cast<int>(i) == row.selected;
@@ -143,14 +158,17 @@ void drawCoverEffectRadio(fluent::FluentDialogSurface::Painter& painter,
                              ctx.hoverOption == static_cast<int>(i);
         const bool pressed = row.enabled && ctx.pressedId == row.id &&
                              ctx.pressedOption == static_cast<int>(i);
-        drawRadioCardBackground(painter, ctx, row, card, selected, hovered, pressed);
+        drawRadioCardBackground(painter, ctx, row, card, selected,
+                                row.enabled ? hoverWeight(ctx, row.id, static_cast<int>(i)) : 0.0f,
+                                pressed);
 
         drawRadioIndicator(painter, row, card, selected, hovered, pressed, 16.0f, 16.0f);
 
         const D2D1_RECT_F artwork =
             D2D1::RectF(card.left + 12.0f, card.top + 14.0f, card.left + 56.0f,
                         card.top + 58.0f);
-        ctx.artwork.drawCoverEffectArtwork(painter, artwork, i == 1, row.enabled);
+        ctx.artwork.drawCoverEffectArtwork(painter, artwork, static_cast<AlbumCoverEffect>(i),
+                                           row.enabled);
         painter.drawText(row.options[i], titleFormat,
                          D2D1::RectF(card.left + 68.0f, card.top + 20.0f,
                                      card.right - 28.0f, card.bottom - 14.0f),
@@ -189,7 +207,9 @@ void drawSongToastPositionRadio(fluent::FluentDialogSurface::Painter& painter,
                              ctx.hoverOption == static_cast<int>(i);
         const bool pressed = row.enabled && ctx.pressedId == row.id &&
                              ctx.pressedOption == static_cast<int>(i);
-        drawRadioCardBackground(painter, ctx, row, card, selected, hovered, pressed);
+        drawRadioCardBackground(painter, ctx, row, card, selected,
+                                row.enabled ? hoverWeight(ctx, row.id, static_cast<int>(i)) : 0.0f,
+                                pressed);
 
         const float artworkW = std::min(100.0f, cardW - 20.0f);
         const D2D1_RECT_F artwork = D2D1::RectF(
@@ -225,25 +245,22 @@ void drawIdleQuoteBackgroundRadio(fluent::FluentDialogSurface::Painter& painter,
     row.optionRects.push_back(noneRect);
 
     const bool noneSelected = row.selected == 0;
-    const bool noneHovered = row.enabled && ctx.hoverId == row.id && ctx.hoverOption == 0;
+    const float noneHover = row.enabled ? hoverWeight(ctx, row.id, 0) : 0.0f;
     const bool nonePressed = row.enabled && ctx.pressedId == row.id && ctx.pressedOption == 0;
-    D2D1_COLOR_F noneFill = p.controlFill;
-    if (!row.enabled)
-        noneFill = p.listHover;
-    else if (nonePressed)
-        noneFill = p.controlPressed;
-    else if (noneSelected)
-        noneFill = p.listSelected;
-    else if (noneHovered)
-        noneFill = p.controlHover;
+    const D2D1_COLOR_F noneFill = !row.enabled ? p.listHover
+                                  : nonePressed ? p.controlPressed
+                                                : mixColor(p.controlFill, p.controlHover, noneHover);
     painter.fillRoundRect(noneFill, noneRect, 13.0f);
+    if (noneSelected && row.enabled)
+        painter.fillRoundRect(selectedTint(p), noneRect, 13.0f);
     if (noneSelected) {
-        painter.strokeRoundRect(row.enabled ? (noneHovered ? p.accentHover : p.accent)
+        painter.strokeRoundRect(row.enabled ? mixColor(p.accent, p.accentHover, noneHover)
                                             : p.disabled,
                                 noneRect,
                                 ctx.focusedId == row.id && ctx.focusVisible ? 2.0f : 1.0f, 13.0f);
     } else {
-        painter.strokeRoundRect(p.cardStroke, noneRect, 1.0f, 13.0f);
+        painter.strokeRoundRect(mixColor(p.cardStroke, p.controlStroke, noneHover), noneRect,
+                                1.0f, 13.0f);
     }
     const std::wstring noneText = row.options.empty() ? std::wstring(L"无") : row.options[0];
     painter.drawText(noneText, noneFormat, noneRect,
@@ -269,7 +286,9 @@ void drawIdleQuoteBackgroundRadio(fluent::FluentDialogSurface::Painter& painter,
                              ctx.hoverOption == optionIndex;
         const bool pressed = row.enabled && ctx.pressedId == row.id &&
                              ctx.pressedOption == optionIndex;
-        drawRadioCardBackground(painter, ctx, row, card, selected, hovered, pressed);
+        drawRadioCardBackground(painter, ctx, row, card, selected,
+                                row.enabled ? hoverWeight(ctx, row.id, optionIndex) : 0.0f,
+                                pressed);
 
         const D2D1_RECT_F artwork =
             D2D1::RectF(card.left + 10.0f, card.top + 10.0f, card.right - 10.0f,
@@ -308,7 +327,9 @@ void drawHoverControlStyleRadio(fluent::FluentDialogSurface::Painter& painter,
                              ctx.hoverOption == static_cast<int>(i);
         const bool pressed = row.enabled && ctx.pressedId == row.id &&
                              ctx.pressedOption == static_cast<int>(i);
-        drawRadioCardBackground(painter, ctx, row, card, selected, hovered, pressed);
+        drawRadioCardBackground(painter, ctx, row, card, selected,
+                                row.enabled ? hoverWeight(ctx, row.id, static_cast<int>(i)) : 0.0f,
+                                pressed);
 
         const D2D1_RECT_F artwork =
             D2D1::RectF(card.left + 10.0f, card.top + 10.0f, card.right - 30.0f,
@@ -327,6 +348,22 @@ void drawHoverControlStyleRadio(fluent::FluentDialogSurface::Painter& painter,
 
 } // namespace
 
+float hoverWeight(const RowPaintContext& ctx, int id) {
+    if (id == 0)
+        return 0.0f;
+    if (ctx.hoverId == id)
+        return ctx.hoverAmount;
+    return ctx.leaveId == id ? ctx.leaveAmount : 0.0f;
+}
+
+float hoverWeight(const RowPaintContext& ctx, int id, int option) {
+    if (id == 0)
+        return 0.0f;
+    if (ctx.hoverId == id && ctx.hoverOption == option)
+        return ctx.hoverAmount;
+    return ctx.leaveId == id && ctx.leaveOption == option ? ctx.leaveAmount : 0.0f;
+}
+
 D2D1_RECT_F sliderValueRect(const Row& row) {
     const float trackRight = row.controlRect.right - kSliderValueW;
     return D2D1::RectF(trackRight + kSliderValueGap, row.controlRect.top,
@@ -342,9 +379,9 @@ D2D1_RECT_F sliderNumberRect(const Row& row) {
 void drawButton(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
                 const Row& row) {
     const auto& p = painter.colors();
-    const bool hovered = ctx.hoverId == row.id;
     const bool pressed = ctx.pressedId == row.id;
-    D2D1_COLOR_F fill = pressed ? p.controlPressed : hovered ? p.controlHover : p.controlFill;
+    D2D1_COLOR_F fill = pressed ? p.controlPressed
+                                : mixColor(p.controlFill, p.controlHover, hoverWeight(ctx, row.id));
     D2D1_COLOR_F textColor = row.enabled ? p.text : p.disabled;
     if (!row.enabled)
         fill = p.listHover;
@@ -389,39 +426,10 @@ void drawButton(fluent::FluentDialogSurface::Painter& painter, const RowPaintCon
 }
 
 void drawToggle(fluent::FluentDialogSurface::Painter& painter, const Row& row,
-                bool hovered, bool focused) {
-    const auto& p = painter.colors();
-    const bool enabled = row.enabled;
-    const float trackH = std::min(20.0f, row.controlRect.bottom - row.controlRect.top);
-    const float centerY = (row.controlRect.top + row.controlRect.bottom) * 0.5f;
-    const D2D1_RECT_F track = D2D1::RectF(
-        row.controlRect.left + 0.5f, centerY - trackH * 0.5f,
-        row.controlRect.right - 0.5f, centerY + trackH * 0.5f);
-    const float radius = trackH * 0.5f;
-    const float knobR = trackH * 0.5f - 3.5f;
-    const float knobX = row.checked ? track.right - trackH * 0.5f
-                                    : track.left + trackH * 0.5f;
-    if (!enabled) {
-        painter.fillRoundRect(p.listHover, track, radius);
-        painter.strokeRoundRect(p.controlStroke, track, 1.0f, radius);
-    } else if (row.checked) {
-        painter.fillRoundRect(hovered ? p.accentHover : p.accent, track, radius);
-    } else {
-        painter.fillRoundRect(hovered ? p.controlHover : p.controlFill, track, radius);
-        painter.strokeRoundRect(p.textSecondary, track, 1.0f, radius);
-    }
-    if (auto* br = painter.brush(!enabled ? p.disabled
-                                           : row.checked ? p.textOnAccent : p.textSecondary)) {
-        painter.target()->FillEllipse(D2D1::Ellipse(D2D1::Point2F(knobX, centerY), knobR, knobR),
-                                      br);
-    }
-    if (focused && enabled) {
-        painter.strokeRoundRect(
-            p.accent,
-            D2D1::RectF(track.left + 1.5f, track.top + 1.5f,
-                        track.right - 1.5f, track.bottom - 1.5f),
-            1.5f, std::max(1.0f, radius - 1.5f));
-    }
+                float hover, bool focused, float position) {
+    const float on = position >= 0.0f ? std::clamp(position, 0.0f, 1.0f)
+                                      : (row.checked ? 1.0f : 0.0f);
+    fluent::drawToggleSwitch(painter, row.controlRect, on, row.enabled, hover, focused);
 }
 
 void drawSlider(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
@@ -521,48 +529,20 @@ void drawRadio(fluent::FluentDialogSurface::Painter& painter, const RowPaintCont
         return;
     }
 
-    const auto& p = painter.colors();
-    auto* format = painter.textFormat(fluent::font_sizes::label, 400, true, true);
-    if (!format)
-        return;
-    const float width = row.controlRect.right - row.controlRect.left;
-    const float optionWidth =
-        width / static_cast<float>(std::max<size_t>(1, row.options.size()));
-    painter.fillRoundRect(p.listHover, row.controlRect);
     row.optionRects.clear();
-    for (size_t i = 0; i < row.options.size(); ++i) {
-        const bool optionEnabled = row.enabled && isOptionEnabled(row, i);
-        const bool selected = static_cast<int>(i) == row.selected;
-        const bool hovered = optionEnabled && ctx.hoverId == row.id &&
-                             ctx.hoverOption == static_cast<int>(i);
-        const bool pressed = optionEnabled && ctx.pressedId == row.id &&
-                             ctx.pressedOption == static_cast<int>(i);
-        const float left = row.controlRect.left + static_cast<float>(i) * optionWidth;
-        const D2D1_RECT_F optionRect = D2D1::RectF(
-            left, row.controlRect.top, left + optionWidth, row.controlRect.bottom);
-        const D2D1_RECT_F face = D2D1::RectF(
-            optionRect.left + 2.0f, optionRect.top + 2.0f,
-            optionRect.right - 2.0f, optionRect.bottom - 2.0f);
-        if (selected) {
-            painter.fillRoundRect(
-                optionEnabled ? (pressed ? p.accentPressed : hovered ? p.accentHover : p.accent)
-                              : p.listSelected,
-                face);
-        } else if (hovered || pressed) {
-            painter.fillRoundRect(pressed ? p.controlPressed : p.controlHover, face);
-        }
-        if (selected && optionEnabled && ctx.focusedId == row.id && ctx.focusVisible)
-            painter.strokeRoundRect(
-                p.textOnAccent,
-                D2D1::RectF(face.left + 1.5f, face.top + 1.5f,
-                            face.right - 1.5f, face.bottom - 1.5f),
-                1.0f, fluent::metrics::controlRadius - 1.0f);
-        painter.drawText(row.options[i], format,
-                         D2D1::RectF(face.left + 4.0f, face.top,
-                                     face.right - 4.0f, face.bottom),
-                         optionEnabled ? (selected ? p.textOnAccent : p.text) : p.disabled);
-        row.optionRects.push_back(optionRect);
-    }
+    for (size_t i = 0; i < row.options.size(); ++i)
+        row.optionRects.push_back(
+            fluent::segmentedOptionRect(row.controlRect, row.options.size(), i));
+    fluent::SegmentedState state;
+    state.selected = row.selected;
+    state.position = ctx.segmentMotionId == row.id ? ctx.segmentPosition : -1.0f;
+    state.pressed = ctx.pressedId == row.id ? ctx.pressedOption : -1;
+    state.enabled = row.enabled;
+    state.focused = ctx.focusedId == row.id && ctx.focusVisible;
+    fluent::drawSegmented(
+        painter, row.controlRect, row.options, state,
+        [&](int option) { return hoverWeight(ctx, row.id, option); },
+        [&](int option) { return isOptionEnabled(row, static_cast<size_t>(option)); });
 }
 
 void drawModeGrid(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
@@ -587,34 +567,18 @@ void drawModeGrid(fluent::FluentDialogSurface::Painter& painter, const RowPaintC
         row.optionRects.push_back(card);
 
         const bool selected = static_cast<int>(i) == row.selected;
-        const bool hovered = row.enabled && ctx.hoverId == row.id &&
-                             ctx.hoverOption == static_cast<int>(i);
         const bool pressed = row.enabled && ctx.pressedId == row.id &&
                              ctx.pressedOption == static_cast<int>(i);
-        D2D1_COLOR_F fill = p.controlFill;
-        if (!row.enabled)
-            fill = p.listHover;
-        else if (pressed)
-            fill = p.controlPressed;
-        else if (selected)
-            fill = p.listSelected;
-        else if (hovered)
-            fill = p.controlHover;
-        painter.fillRoundRect(fill, card, fluent::metrics::controlRadius);
-
+        drawRadioCardBackground(painter, ctx, row, card, selected,
+                                row.enabled ? hoverWeight(ctx, row.id, static_cast<int>(i)) : 0.0f,
+                                pressed);
         if (selected) {
-            painter.strokeRoundRect(hovered ? p.accentHover : p.accent, card,
-                                    ctx.focusedId == row.id && ctx.focusVisible ? 2.0f : 1.5f,
-                                    fluent::metrics::controlRadius);
             if (auto* br = painter.brush(row.enabled ? p.accent : p.disabled)) {
                 painter.target()->FillEllipse(
                     D2D1::Ellipse(D2D1::Point2F(card.right - 14.0f, card.top + 14.0f),
                                   3.0f, 3.0f),
                     br);
             }
-        } else {
-            painter.strokeRoundRect(p.cardStroke, card, 1.0f,
-                                    fluent::metrics::controlRadius);
         }
 
         const D2D1_COLOR_F titleColor = row.enabled ? p.text : p.disabled;
@@ -654,9 +618,13 @@ void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintCo
         painter.drawText(text, actionFormat, rect, enabled ? p.text : p.disabled);
     };
 
-    if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers) {
-        const bool isCustomLocal = row.id == kIdCustomLocalLyricsPlayers;
-        const auto rules = isCustomLocal ? ctx.customLocalLyricsPlayers : ctx.genericSmtcRules;
+    if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers ||
+        row.id == kIdAiTrackMatchFirstPlayers) {
+        const bool isAiTrackMatch = row.id == kIdAiTrackMatchFirstPlayers;
+        const bool isPlayerList = isAiTrackMatch || row.id == kIdCustomLocalLyricsPlayers;
+        const auto rules = isAiTrackMatch                            ? ctx.aiTrackMatchFirstPlayers
+                           : row.id == kIdCustomLocalLyricsPlayers ? ctx.customLocalLyricsPlayers
+                                                                   : ctx.genericSmtcRules;
         const size_t count = rules.size();
         for (size_t i = 0; i < count && i < row.appItemRects.size() && i < row.appDeleteRects.size();
              ++i) {
@@ -729,7 +697,11 @@ void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintCo
 
         if (count == 0) {
             const wchar_t* emptyText =
-                isCustomLocal
+                isAiTrackMatch
+                    ? (row.enabled
+                           ? L"暂未添加播放器，可从内置播放器、已检测到的 SMTC 应用或本地 EXE 添加"
+                           : L"开启 AI 辅助识别歌曲后可管理播放器")
+                : isPlayerList
                     ? (row.enabled
                            ? L"暂未添加播放器，可从内置播放器、已检测到的 SMTC 应用或本地 EXE 添加"
                            : L"开启自定义本地歌词并选择“仅指定播放器”后可管理播放器")
@@ -750,7 +722,7 @@ void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintCo
                    : p.listHover,
             row.addAppRect, 7.0f);
         painter.strokeRoundRect(canAdd ? p.accent : p.disabled, row.addAppRect, 1.0f, 7.0f);
-        painter.drawText(isCustomLocal ? L"添加播放器…" : L"添加应用…",
+        painter.drawText(isPlayerList ? L"添加播放器…" : L"添加应用…",
                          painter.textFormat(fluent::font_sizes::label, 600, true, true),
                          row.addAppRect, canAdd ? p.textOnAccent : p.disabled);
         return;

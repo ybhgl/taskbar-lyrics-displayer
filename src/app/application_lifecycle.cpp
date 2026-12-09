@@ -2,45 +2,110 @@
 #include "app/application.h"
 #include "graphics/gdiplus_runtime.h"
 #include "logging/ui_timing.h"
+#include "media/smtc_host.h"
 #include "ui/dock_backdrop.h"
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
 namespace lyrics_app {
+namespace {
+// 同一进程在显示线程卡死自动重启后的这段时间内再次卡死时，不再继续重启。
+constexpr ULONGLONG kRepeatedUiHangWindowMs = 5 * 60 * 1000;
+// 卡死重启的新进程最多等待旧进程退出这么久，超时说明旧进程无法结束。
+constexpr DWORD kUiHangRestartParentWaitMs = 15000;
+
+std::wstring currentExecutablePath() {
+    std::wstring executable(32768, L'\0');
+    const DWORD length =
+        GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
+    if (length == 0 || length >= executable.size())
+        return {};
+    executable.resize(length);
+    return executable;
+}
+
+// 只负责拉起等待当前进程退出的新实例，不显示界面，可在看门狗线程调用。
+DWORD launchRestartProcess(const std::wstring& executable, bool afterUiHang) {
+    std::wstring commandLine =
+        L"\"" + executable + L"\" --restart-parent " + std::to_wstring(GetCurrentProcessId());
+    if (afterUiHang)
+        commandLine += L" --after-ui-hang";
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
+                        nullptr, &startup, &process))
+        return GetLastError();
+    CloseHandle(process.hThread);
+    CloseHandle(process.hProcess);
+    return ERROR_SUCCESS;
+}
+} // namespace
+
 App::~App() {
+    // 初始化失败时不会经过 requestQuit；析构阶段的卡死同样只结束进程、不重启。
+    shutdownRequested_ = true;
+    joinCacheThreads();
     startupUpdateCheck_.reset();
     // 显示线程可能仍读取频谱原子快照；必须在采样器等成员析构前停止宿主。
     destroyTaskbar();
+    if (appMessageHwnd_)
+        DestroyWindow(std::exchange(appMessageHwnd_, nullptr));
+    // 宿主销毁同样可能卡在显示线程上，看门狗需要覆盖到这一步之后再停止。
+    uiHangWatchdog_.stop();
 }
 
 void App::restartApplication() {
     if (shutdownRequested_)
         return;
-    std::wstring executable(32768, L'\0');
-    const DWORD length =
-        GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size()));
-    if (length == 0 || length >= executable.size()) {
+    const std::wstring executable = currentExecutablePath();
+    if (executable.empty()) {
         message_dialog::showModal(GetModuleHandleW(nullptr), trayHwnd, L"重启应用",
                                   L"无法获取应用路径，重启失败。", L"确定");
         return;
     }
-    executable.resize(length);
-    std::wstring commandLine =
-        L"\"" + executable + L"\" --restart-parent " + std::to_wstring(GetCurrentProcessId());
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION process{};
-    if (!CreateProcessW(executable.c_str(), commandLine.data(), nullptr, nullptr, FALSE, 0, nullptr,
-                        nullptr, &startup, &process)) {
-        runtime_log::writef(L"[lifecycle] restart failed error=%lu", GetLastError());
+    if (const DWORD error = launchRestartProcess(executable, false); error != ERROR_SUCCESS) {
+        runtime_log::writef(L"[lifecycle] restart failed error=%lu", error);
         message_dialog::showModal(GetModuleHandleW(nullptr), trayHwnd, L"重启应用",
                                   L"无法启动应用，重启失败。", L"确定");
         return;
     }
-    CloseHandle(process.hThread);
-    CloseHandle(process.hProcess);
     runtimeLogger_.write(L"[lifecycle] restart requested");
     requestQuit();
+}
+
+void App::onUiThreadHung(const ui_watchdog::UiHangInfo& info) {
+    // 运行在看门狗线程：卡死的显示线程无法在进程内恢复，主线程也可能正同步
+    // 等待它，因此只访问日志器和启动后不再变化的字段，直接结束进程，不走析构。
+    const bool quitting = shutdownRequested_.load();
+    runtimeLogger_.writef(
+        L"[watchdog] ui-thread-hung role=%s tid=%lu hwnd=%p hung=%llums quitting=%d "
+        L"after-hang=%d",
+        info.role, static_cast<unsigned long>(info.threadId), info.hwnd,
+        static_cast<unsigned long long>(info.hungMs), quitting ? 1 : 0,
+        startedAfterUiHang_ ? 1 : 0);
+    if (quitting) {
+        runtimeLogger_.flushSync();
+        TerminateProcess(GetCurrentProcess(), 1);
+        return;
+    }
+    if (startedAfterUiHang_ && GetTickCount64() - startedTickMs_ < kRepeatedUiHangWindowMs) {
+        runtimeLogger_.write(L"[watchdog] restart suppressed: repeated hang within 5m");
+        runtimeLogger_.flushSync();
+        TerminateProcess(GetCurrentProcess(), 1);
+        return;
+    }
+    const std::wstring executable = currentExecutablePath();
+    if (executable.empty()) {
+        runtimeLogger_.write(L"[watchdog] restart failed: executable path unavailable");
+    } else if (const DWORD error = launchRestartProcess(executable, true);
+               error != ERROR_SUCCESS) {
+        runtimeLogger_.writef(L"[watchdog] restart failed error=%lu", error);
+    } else {
+        runtimeLogger_.write(L"[watchdog] restart launched");
+    }
+    runtimeLogger_.flushSync();
+    TerminateProcess(GetCurrentProcess(), 1);
 }
 
 void App::requestQuit() {
@@ -66,7 +131,7 @@ void App::requestQuit() {
 } // namespace lyrics_app
 
 namespace lyrics_app {
-void App::dispatchThreadMessage(const MSG& msg) {
+void App::dispatchAppMessage(const MSG& msg) {
     if (msg.message == kMsgSmtcChanged) {
         onSmtcChanged();
     } else if (msg.message == kMsgAppVolumeChanged) {
@@ -74,6 +139,34 @@ void App::dispatchThreadMessage(const MSG& msg) {
     } else if (msg.message == kMsgLyricReady) {
         playback_.onLyricReady(
             std::unique_ptr<LyricPayload>(reinterpret_cast<LyricPayload*>(msg.lParam)));
+        syncAiSecondary();
+        syncAiSyllables();
+        syncAiEasterEggs();
+    } else if (msg.message == kMsgAiTrackMatchReady) {
+        playback_.onAiTrackMatchReady(std::unique_ptr<AiTrackMatchPayload>(
+            reinterpret_cast<AiTrackMatchPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgAiSecondaryReady) {
+        playback_.onAiSecondaryReady(std::unique_ptr<AiSecondaryPayload>(
+            reinterpret_cast<AiSecondaryPayload*>(msg.lParam)));
+        refreshMainMenu();
+    } else if (msg.message == kMsgAiSyllablesReady) {
+        playback_.onAiSyllablesReady(std::unique_ptr<AiSyllablePayload>(
+            reinterpret_cast<AiSyllablePayload*>(msg.lParam)));
+    } else if (msg.message == kMsgAiEasterEggsReady) {
+        playback_.onAiEasterEggsReady(std::unique_ptr<AiEasterEggPayload>(
+            reinterpret_cast<AiEasterEggPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgAiConnectionTestReady) {
+        onAiConnectionTestReady(std::unique_ptr<AiConnectionTestPayload>(
+            reinterpret_cast<AiConnectionTestPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgAiModelListReady) {
+        onAiModelListReady(
+            std::unique_ptr<AiModelListPayload>(reinterpret_cast<AiModelListPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgCacheUsageReady) {
+        onCacheUsageReady(
+            std::unique_ptr<CacheUsagePayload>(reinterpret_cast<CacheUsagePayload*>(msg.lParam)));
+    } else if (msg.message == kMsgCacheCleanupReady) {
+        onCacheCleanupReady(std::unique_ptr<CacheCleanupPayload>(
+            reinterpret_cast<CacheCleanupPayload*>(msg.lParam)));
     } else if (msg.message == kMsgCoverReady) {
         playback_.onCoverReady(
             std::unique_ptr<CoverPayload>(reinterpret_cast<CoverPayload*>(msg.lParam)));
@@ -92,12 +185,12 @@ void App::dispatchThreadMessage(const MSG& msg) {
         customLocalLyricsPickerOpen_ = false;
         if (payload)
             applyCustomLocalLyricsPath(payload->path);
-    } else if (msg.message == kMsgCustomLocalPlayerExeReady) {
+    } else if (msg.message == kMsgPlayerRuleExeReady) {
         auto payload =
             std::unique_ptr<IdleAppPayload>(reinterpret_cast<IdleAppPayload*>(msg.lParam));
-        customLocalPlayerExePickerOpen_ = false;
+        playerRuleExePickerOpen_ = false;
         if (payload && !payload->path.empty())
-            addCustomLocalPlayerFromExe(payload->path);
+            addPlayerRuleFromExe(playerRuleExePickerList_, payload->path);
     } else if (msg.message == kMsgIdleAppReady) {
         auto payload =
             std::unique_ptr<IdleAppPayload>(reinterpret_cast<IdleAppPayload*>(msg.lParam));
@@ -121,6 +214,7 @@ void App::dispatchThreadMessage(const MSG& msg) {
     } else if (msg.message == kMsgHolidayReady) {
         idle_.onHolidayReady(
             std::unique_ptr<HolidayPayload>(reinterpret_cast<HolidayPayload*>(msg.lParam)));
+        syncLyricEggFestival();
     } else if (msg.message == kMsgTickTickTasksReady) {
         idle_.onTickTickTasksReady(std::unique_ptr<TickTickTasksPayload>(
             reinterpret_cast<TickTickTasksPayload*>(msg.lParam)));
@@ -135,6 +229,9 @@ void App::dispatchThreadMessage(const MSG& msg) {
 bool App::translateDialogMessage(MSG& msg) {
     if (aboutDialog && aboutDialog->isOpen() && IsDialogMessageW(aboutDialog->hwnd(), &msg))
         return true;
+    if (onboardingDialog && onboardingDialog->isOpen() &&
+        IsDialogMessageW(onboardingDialog->hwnd(), &msg))
+        return true;
     if (updatePromptHwnd_ && IsDialogMessageW(updatePromptHwnd_, &msg))
         return true;
     if (idleAppNameDialog && idleAppNameDialog->isOpen() &&
@@ -142,6 +239,9 @@ bool App::translateDialogMessage(MSG& msg) {
         return true;
     if (tickTickApiTokenDialog && tickTickApiTokenDialog->isOpen() &&
         IsDialogMessageW(tickTickApiTokenDialog->hwnd(), &msg))
+        return true;
+    if (aiServiceFieldDialog_ && aiServiceFieldDialog_->isOpen() &&
+        IsDialogMessageW(aiServiceFieldDialog_->hwnd(), &msg))
         return true;
     // 设置、手动搜索和选择字体使用窗口级自绘输入框，字符输入必须经过
     // TranslateMessage 生成 WM_CHAR，再由各自窗口处理；不能交给
@@ -153,6 +253,7 @@ bool App::translateDialogMessage(MSG& msg) {
 }
 
 void App::finish() {
+    joinCacheThreads();
     closeUpdatePrompt();
     destroyTray();
     runtimeLogger_.write(L"[lifecycle] message loop ended");
@@ -198,7 +299,7 @@ int App::messageLoop() {
             }
         } timing(msg);
         if (msg.hwnd == nullptr) {
-            dispatchThreadMessage(msg);
+            dispatchAppMessage(msg);
             continue;
         }
         if (translateDialogMessage(msg))
@@ -210,22 +311,86 @@ int App::messageLoop() {
     return 0;
 }
 
-bool App::initialize(HINSTANCE inst, bool wantTaskbar) {
+bool App::createAppMessageWindow(HINSTANCE inst) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = App::appMessageWndProc;
+    wc.hInstance = inst;
+    wc.lpszClassName = L"QQMusicLyricAppMessages";
+    RegisterClassExW(&wc);
+
+    // 后台结果投递给窗口而非线程：模态框、窗口拖动和系统菜单的嵌套消息循环
+    // 只分发窗口消息，线程消息会被直接丢弃。
+    appMessageHwnd_ = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE,
+                                      nullptr, inst, this);
+    if (!appMessageHwnd_)
+        return false;
+    idle_.setMessageWindow(appMessageHwnd_);
+    playback_.setMessageWindow(appMessageHwnd_);
+    return true;
+}
+
+LRESULT CALLBACK App::appMessageWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lp);
+        SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(cs->lpCreateParams));
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    if (msg == WM_NCDESTROY) {
+        SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+        return DefWindowProcW(h, msg, wp, lp);
+    }
+    auto* app = reinterpret_cast<App*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+    if (app && msg >= WM_APP && msg <= 0xBFFF) {
+        app->dispatchAppMessage(MSG{h, msg, wp, lp});
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+bool App::initialize(HINSTANCE inst, bool wantTaskbar, bool startedAfterUiHang) {
+    startedAfterUiHang_ = startedAfterUiHang;
+    startedTickMs_ = GetTickCount64();
     loadSettings();
     applyUiFont();
     idle_.prepareIdleApps();
     initializeRuntimeLogger();
+    if (startedAfterUiHang_)
+        runtime_log::writef(L"[watchdog] started after ui-thread hang restart");
+    // 先于任何显示线程创建启动，宿主创建阶段的卡死同样纳入判定。
+    if (!uiHangWatchdog_.start(
+            [this](const ui_watchdog::UiHangInfo& info) { onUiThreadHung(info); }))
+        runtime_log::writef(L"[watchdog] start failed");
+    if (!createAppMessageWindow(inst)) {
+        runtime_log::writef(L"failed to create app message window");
+        return false;
+    }
     // 无命令行参数时始终开启任务栏歌词（沿用原"所有宿主都关闭则强制任务栏"的行为，
     // 避免用户关闭后找不到显示入口；运行中仍可通过托盘菜单随时关闭）
     if (!createTrayWindow(inst)) {
         runtime_log::writef(L"failed to create tray window");
         return false;
     }
-    // 对话框按需创建；启动检查通过主线程队列接收结果，不预创建关于界面。
-    if (settings_.autoCheckOnStartup_) {
-        startupUpdateCheck_ = std::make_unique<StartupUpdateCheck>(
-            [this](const std::wstring& version) { showUpdatePrompt(version); });
-    }
+    // 对话框按需创建；后台更新检查常驻运行，按启动延迟、冷却周期与唤醒事件调度。
+    StartupUpdateCheck::PersistedState updateState;
+    updateState.lastCheckUnixSec = settings_.updateLastCheckUnixSec_;
+    updateState.githubEtag = settings_.updateGithubEtag_;
+    updateState.githubEtagVersion = settings_.updateGithubEtagVersion_;
+    updateState.skippedVersion = settings_.skippedUpdateVersion_;
+    StartupUpdateCheck::Callbacks updateCallbacks;
+    updateCallbacks.onAvailable = [this](const std::wstring& version) {
+        notifyUpdateAvailable(version);
+    };
+    updateCallbacks.onPersistState = [this](const StartupUpdateCheck::PersistedState& state) {
+        applyUpdateCheckPersistedState(state);
+    };
+    updateCallbacks.isManualCheckBusy = [this]() {
+        return aboutDialog && aboutDialog->isUpdateBusy();
+    };
+    startupUpdateCheck_ = std::make_unique<StartupUpdateCheck>(
+        settings_.autoCheckOnStartup_, false, std::move(updateState),
+        std::move(updateCallbacks));
+    startupUpdateCheck_->setTimerWindow(trayHwnd, kTimerAutoUpdateCheck);
     if (wantTaskbar) {
         const TaskbarCreateResult result = createTaskbar(inst);
         if (result == TaskbarCreateResult::Failed) {
@@ -238,24 +403,28 @@ bool App::initialize(HINSTANCE inst, bool wantTaskbar) {
             runtime_log::writef(L"[taskbar] started tray-only reason=taskbar-not-ready");
     }
 
-    monitor.setSourceTargetResolver([](const std::wstring& sourceId) {
-        return platform_icon::resolveSourceAudioTarget(SmtcPlayerType::Generic, sourceId);
-    });
     playback_.lyricProvider().setSourceTargetResolver([](const std::wstring& sourceId) {
         return platform_icon::resolveSourceAudioTarget(SmtcPlayerType::Generic, sourceId);
     });
+    playback_.setAiTrackMatchSource([this](const SmtcSnapshot& snap, bool identifyFirst) {
+        return aiTrackMatchOptions(snap, identifyFirst);
+    });
     syncGenericSmtcFilterToMonitor();
-    monitor.start([this] { PostThreadMessageW(mainThread, kMsgSmtcChanged, 0, 0); });
+    monitor.start(
+        [window = appMessageHwnd_] { PostMessageW(window, kMsgSmtcChanged, 0, 0); });
     idle_.refreshHolidayCalendar(false);
+    syncLyricEggFestival();
     idle_.refreshIdleQuote(false);
     idle_.refreshTickTickTasks();
     refreshIdleWelcome();
     appVolume_.setChangedCallback(
-        [this] { PostThreadMessageW(mainThread, kMsgAppVolumeChanged, 0, 0); });
+        [window = appMessageHwnd_] { PostMessageW(window, kMsgAppVolumeChanged, 0, 0); });
 
     runtime_log::writef(L"%s started, waiting for QQ Music, NetEase Music, Soda Music, Spotify or "
                         L"Salt Player...",
                         app_info::kEnglishName);
+    if (std::exchange(onboardingPending_, false))
+        showOnboarding();
 
     return true;
 }
@@ -337,8 +506,27 @@ struct StartupOptions {
     bool valid = true;
     bool verifyRelease = false;
     bool wantTaskbar = true;
+    bool afterUiHang = false;
     DWORD restartParent = 0;
+    // SMTC 子进程：由主进程拉起，携带两条继承的匿名管道句柄。
+    bool smtcHost = false;
+    HANDLE smtcCommandPipe = nullptr;
+    HANDLE smtcEventPipe = nullptr;
 };
+
+bool parsePipeHandleArgument(const wchar_t* text, HANDLE& handle) {
+    try {
+        const std::wstring argument = text;
+        size_t parsed = 0;
+        const unsigned long long value = std::stoull(argument, &parsed);
+        if (parsed != argument.size() || value == 0)
+            return false;
+        handle = reinterpret_cast<HANDLE>(static_cast<uintptr_t>(value));
+        return GetFileType(handle) == FILE_TYPE_PIPE;
+    } catch (const std::exception&) {
+        return false;
+    }
+}
 
 StartupOptions parseStartupOptions() {
     StartupOptions options;
@@ -346,6 +534,13 @@ StartupOptions parseStartupOptions() {
     LPWSTR* verifyArgv = CommandLineToArgvW(GetCommandLineW(), &verifyArgc);
     if (verifyArgv) {
         for (int i = 1; i < verifyArgc; ++i) {
+            if (wcscmp(verifyArgv[i], L"--smtc-host") == 0) {
+                options.smtcHost = true;
+                options.valid = i + 2 < verifyArgc &&
+                                parsePipeHandleArgument(verifyArgv[i + 1], options.smtcCommandPipe) &&
+                                parsePipeHandleArgument(verifyArgv[i + 2], options.smtcEventPipe);
+                break;
+            }
             if (wcscmp(verifyArgv[i], L"--restart-parent") == 0 && i + 1 < verifyArgc) {
                 const std::wstring parentArgument = verifyArgv[++i];
                 try {
@@ -366,6 +561,8 @@ StartupOptions parseStartupOptions() {
             }
             if (wcscmp(verifyArgv[i], L"--taskbar") == 0)
                 options.wantTaskbar = true;
+            if (wcscmp(verifyArgv[i], L"--after-ui-hang") == 0)
+                options.afterUiHang = true;
             if (wcscmp(verifyArgv[i], L"--verify-release") == 0) {
                 options.verifyRelease = true;
                 break;
@@ -384,6 +581,13 @@ int runApplication() {
     const StartupOptions options = parseStartupOptions();
     if (!options.valid)
         return 1;
+    // SMTC 子进程不参与单实例检查，也不创建任何界面。
+    if (options.smtcHost) {
+        return smtc_host::run(options.smtcCommandPipe, options.smtcEventPipe,
+                              [](const std::wstring& sourceId) {
+            return platform_icon::resolveSourceAudioTarget(SmtcPlayerType::Generic, sourceId);
+        });
+    }
     if (options.verifyRelease) {
 #if defined(QQMUSICLYRIC_RELEASE_BUILD) && QQMUSICLYRIC_RELEASE_BUILD
         return 0;
@@ -395,7 +599,9 @@ int runApplication() {
     if (options.restartParent != 0) {
         HANDLE parentProcess = OpenProcess(SYNCHRONIZE, FALSE, options.restartParent);
         if (parentProcess) {
-            const DWORD result = WaitForSingleObject(parentProcess, INFINITE);
+            // 手动重启保持无限等待；卡死重启时旧进程可能无法结束，超时后静默放弃。
+            const DWORD result = WaitForSingleObject(
+                parentProcess, options.afterUiHang ? kUiHangRestartParentWaitMs : INFINITE);
             CloseHandle(parentProcess);
             if (result != WAIT_OBJECT_0)
                 return 1;
@@ -410,6 +616,11 @@ int runApplication() {
         CreateMutexW(nullptr, TRUE,
                      L"Local\\QQMusicLyric.SingleInstance.{7E3A9C41-2B5D-4F1E-9A6C-0D8B3E5F2A74}");
     if (singleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
+        // 卡死重启由程序自动发起，用户未主动启动，不弹出重复运行提示。
+        if (options.afterUiHang) {
+            CloseHandle(singleInstance);
+            return 1;
+        }
         message_dialog::showModal(GetModuleHandleW(nullptr), nullptr, L"QQ 音乐任务栏歌词",
                                   L"QQ 音乐任务栏歌词已在运行中，请勿重复启动。", L"确定");
         CloseHandle(singleInstance);
@@ -425,6 +636,8 @@ int runApplication() {
         ~TimerResolution() { timeEndPeriod(1); }
     } timerResolution;
     winrt::init_apartment();
+    // 必须在创建托盘图标和窗口前注册进程 AUMID，使 Windows 系统通知标题显示应用中文名。
+    registerProcessNotificationIdentity();
     // 主线程上的 WinRT 线程局部缓存（例如 UISettings）必须在 uninit_apartment() 前释放。
     struct WinrtThreadResourcesGuard {
         ~WinrtThreadResourcesGuard() {
@@ -436,7 +649,7 @@ int runApplication() {
 
     ConsoleCtrlGuard consoleCtrlGuard;
     App app;
-    if (!app.initialize(GetModuleHandleW(nullptr), options.wantTaskbar))
+    if (!app.initialize(GetModuleHandleW(nullptr), options.wantTaskbar, options.afterUiHang))
         return 1;
     consoleCtrlGuard.bind(app);
     const int exitCode = app.messageLoop();

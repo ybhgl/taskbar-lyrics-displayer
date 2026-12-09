@@ -2,8 +2,19 @@
 #include "ui/settings_dialog.h"
 #include "ui/settings_icons.h"
 #include "ui/settings/ids.h"
+#include <algorithm>
+#include <string>
 
 namespace settings_ui {
+// 显示器选择按钮同时带出该显示器的展示模式，便于在其他页面确认当前按哪种模式配置。
+inline std::wstring monitorScopeText(const SettingsState& state, bool monitorActive) {
+    static constexpr const wchar_t* kModeNames[] = {L"内嵌", L"沉浸", L"Dock 模式", L"悬浮"};
+    if (!state.multiMonitorConnected)
+        return state.taskbarMonitorLabel;
+    return state.taskbarMonitorLabel + L" · " +
+           (monitorActive ? kModeNames[std::clamp(state.taskbarViewMode, 0, 3)] : L"未启用");
+}
+
 inline fluent::ThemeMode themeModeFromIndex(int index) {
     switch (index) {
     case 1:
@@ -34,10 +45,10 @@ inline int themeModeIndex(fluent::ThemeMode mode) {
 
 inline const wchar_t* idleQuoteSourceHint(int source) {
     if (source == 1)
-        return L"今日诗词会根据客户端网络 IP、时间等信息进行推荐，并在本地保存接口 Token。";
+        return L"按网络 IP、时间等推荐，并在本地保存接口 Token。";
     if (source == 2)
-        return L"通过一言的网易云分类获取每日一句";
-    return L"默认使用一言获取每日一言。";
+        return L"取自一言的网易云分类。";
+    return L"";
 }
 
 inline const wchar_t* backgroundAdjustmentHint(bool supported) {
@@ -53,174 +64,264 @@ inline const wchar_t* backgroundAdjustmentLabel(bool immersive, int mode) {
 }
 
 inline constexpr const wchar_t* kFontSettingNotice =
-    L"用于任务栏歌词、每日一言、歌曲信息、沉浸模式时间/日期和 Dock、内嵌模式资源监视。";
+    L"用于任务栏中的歌词、每日一言、歌曲信息、时间日期和资源监视。";
+// 每个设置行一个语义明确的图标；同一页面内只在概念相同时复用（如不透明度滑块、
+// 两组背景调整、两个歌词目录），跨页面同一概念使用同一图标。
 inline settings_icon::Kind iconForRow(int id) {
+    using settings_icon::Kind;
     switch (id) {
+    // 显示
     case kIdTaskbarTheme:
+        return Kind::ThemeMode;
     case kIdWindowTheme:
-        return settings_icon::Kind::Theme;
+        return Kind::WindowTheme;
     case kIdPickFont:
-    case kIdPickUiFont:
-    case kIdDockResourceSmallFont:
-        return settings_icon::Kind::Font;
+        return Kind::Font;
     case kIdUiFontSource:
-        return settings_icon::Kind::Follow;
+        return Kind::Link;
+    case kIdPickUiFont:
+        return Kind::UiFont;
     case kIdSongInfo:
-        return settings_icon::Kind::SongInfo;
+        return Kind::SongInfo;
     case kIdAlbumCover:
-        return settings_icon::Kind::AlbumCover;
+        return Kind::AlbumCover;
     case kIdPlatformIcon:
-    case kIdGenericSmtcEnabled:
-        return settings_icon::Kind::Platform;
+        return Kind::AppBadge;
     case kIdCoverEffect:
-        return settings_icon::Kind::Vinyl;
+        return Kind::Vinyl;
+    case kIdTaskbarContextMenu:
+        return Kind::ContextMenu;
     case kIdProgressBackground:
-        return settings_icon::Kind::Progress;
+        return Kind::Progress;
+    case kIdTaskbarBackground:
+        return Kind::Layers;
+    case kIdIdleQuoteBackground:
+        return Kind::Particles;
+    case kIdIdleQuoteBackgroundScope:
+        return Kind::SelectArea;
     case kIdProgressBackgroundOpacity:
     case kIdCoverBackgroundOpacity:
-        return settings_icon::Kind::Opacity;
-    case kIdTaskbarBackground:
-        return settings_icon::Kind::Background;
-    case kIdIdleQuoteBackground:
-        return settings_icon::Kind::DynamicBackground;
-    case kIdIdleQuoteBackgroundScope:
-    case kIdGenericSmtcFilterMode:
-        return settings_icon::Kind::Scope;
-    case kIdRenderMode:
-    case kIdFullscreenRenderMode:
-        return settings_icon::Kind::RenderMode;
-    case kIdFrameRate:
-        return settings_icon::Kind::Refresh;
-    case kIdTaskbarContextMenu:
+    case kIdFloatingBackgroundOpacity:
+    case kIdSpectrumOpacity:
+        return Kind::Opacity;
+    // 展示模式与显示器作用域
     case kIdTaskbarViewMode:
-    case kIdSongTransitionEnabled:
-    case kIdTaskbarMonitor:
-    case kIdMonitorEnabled:
-    case kIdApplyMonitorToAll:
-    case kIdFullscreenRenderModeMonitor:
-        return settings_icon::Kind::Display;
+        return Kind::Layout;
     case kIdAppBarEdge:
+        return Kind::DockEdge;
     case kIdDockResourcePlacement:
-        return settings_icon::Kind::Position;
+        return Kind::Position;
     case kIdEmbeddedAutoWidth:
     case kIdEmbeddedMaxWidth:
-        return settings_icon::Kind::Width;
+    case kIdEmbeddedLength:
+        return Kind::Width;
     case kIdDockPetVisible:
-        return settings_icon::Kind::Pet;
+        return Kind::Pet;
     case kIdResourceDoubleClickLaunch:
-        return settings_icon::Kind::QuickLaunch;
+        return Kind::QuickLaunch;
     case kIdResourceLaunchApp:
-        return settings_icon::Kind::Apps;
-    case kIdImmersiveBackgroundBlur:
-    case kIdDockBackgroundBlur:
+        return Kind::Apps;
+    case kIdFloatingStyle:
+        return Kind::FloatingBar;
+    case kIdFloatingBarScale:
+        return Kind::Scale;
+    case kIdFloatingInvertBackground:
+        return Kind::Invert;
+    case kIdFloatingCapsuleOrientation:
+        return Kind::Orientation;
+    case kIdFloatingCapsuleAutoHide:
+        return Kind::Collapse;
+    case kIdFloatingTopmost:
+        return Kind::Pin;
+    case kIdFloatingIgnoreFullscreen:
+        return Kind::Shield;
+    case kIdFloatingLocked:
+        return Kind::Lock;
     case kIdImmersiveBackgroundAdjustment:
     case kIdDockBackgroundAdjustment:
-        return settings_icon::Kind::Background;
+        return Kind::Tune;
+    case kIdImmersiveBackgroundBlur:
+    case kIdDockBackgroundBlur:
+        return Kind::Blur;
     case kIdEmbeddedResourceMonitor:
+        return Kind::Chip;
+    case kIdDockResourcePlacement:
+        return Kind::SidePlacement;
     case kIdDockResourceMetrics:
+        return Kind::Checklist;
+    case kIdDockResourceSmallFont:
+        return Kind::Compact;
     case kIdDockResourceHideLabels:
-        return settings_icon::Kind::Performance;
-    case kIdHoverControls:
-        return settings_icon::Kind::Hover;
-    case kIdHoverControlStyle:
-        return settings_icon::Kind::Control;
-    case kIdInlineControlDisplayMode:
+        return Kind::TagOff;
+    case kIdTaskbarMonitor:
+    case kIdMonitorEnabled:
+        return Kind::Display;
+    case kIdApplyMonitorToAll:
+        return Kind::Sync;
+    // 悬浮卡片
     case kIdFloatingCardTrigger:
-        return settings_icon::Kind::Trigger;
+        return Kind::Hover;
     case kIdFloatingCardBackground:
-        return settings_icon::Kind::Background;
+        return Kind::Frosted;
     case kIdFloatingCardBackgroundColor:
-    case kIdSpectrumColorMode:
-    case kIdSpectrumColor:
-    case kIdLyricPlayedGradient:
-    case kIdFontColor:
-        return settings_icon::Kind::Color;
-    case kIdSimulateWordByWord:
-        return settings_icon::Kind::WordByWord;
+        return Kind::Swatch;
     case kIdFloatingCardFollowAlbum:
     case kIdFollowAlbum:
-        return settings_icon::Kind::Follow;
+        return Kind::AlbumColor;
     case kIdFloatingCardAutoTextContrast:
-        return settings_icon::Kind::Contrast;
-    case kIdSpectrum:
-    case kIdSpectrumStyle:
-        return settings_icon::Kind::Spectrum;
-    case kIdSpectrumEffectFirst:
-    case kIdSpectrumEffectFirst + 1:
-    case kIdSpectrumEffectFirst + 2:
-    case kIdSpectrumEffectFirst + 3:
-    case kIdSpectrumGradient:
-        return settings_icon::Kind::Gradient;
-    case kIdSpectrumBackground:
-        return settings_icon::Kind::Wave;
-    case kIdSpectrumOpacity:
-        return settings_icon::Kind::Opacity;
-    case kIdLyricEffectFirst:
-    case kIdLyricEffectFirst + 1:
-    case kIdLyricEffectFirst + 2:
-    case kIdLyricEffectFirst + 3:
-    case kIdLyricEffectFirst + 4:
-    case kIdLyricEffectFirst + 5:
-        return settings_icon::Kind::Lyrics;
-    case kIdSongToast:
-    case kIdSongToastPreview:
-        return settings_icon::Kind::Toast;
-    case kIdSongToastMonitor:
-        return settings_icon::Kind::Display;
-    case kIdSongToastDuration:
-        return settings_icon::Kind::Duration;
-    case kIdSongToastSkipFullscreen:
-    case kIdFullscreenRenderModeEnabled:
-        return settings_icon::Kind::Fullscreen;
-    case kIdSongToastPosition:
-        return settings_icon::Kind::Position;
-    case kIdIdleTextEnabled:
-        return settings_icon::Kind::Idle;
-    case kIdQuickStartEnabled:
-        return settings_icon::Kind::QuickLaunch;
-    case kIdIdleQuote:
-    case kIdIdleCustomWelcome:
-        return settings_icon::Kind::Quote;
-    case kIdIdleQuoteSource:
-        return settings_icon::Kind::Language;
-    case kIdIdleQuoteRefreshInterval:
-        return settings_icon::Kind::Refresh;
+        return Kind::TextContrast;
+    // 媒体控件
+    case kIdHoverControls:
+        return Kind::PlayCircle;
+    case kIdHoverControlStyle:
+        return Kind::Control;
+    case kIdInlineControlDisplayMode:
+        return Kind::Eye;
+    // 识别播放器
+    case kIdGenericSmtcEnabled:
+        return Kind::MediaSession;
+    case kIdGenericSmtcFilterMode:
+    case kIdCustomLocalLyricsScope:
+        return Kind::Filter;
     case kIdIdleApps:
     case kIdGenericSmtcApps:
     case kIdCustomLocalLyricsPlayers:
-        return settings_icon::Kind::Apps;
-    case kIdTickTickApiToken:
-        return settings_icon::Kind::Api;
-    case kIdTickTickConnect:
-        return settings_icon::Kind::Connect;
-    case kIdTickTickRefresh:
-        return settings_icon::Kind::Sync;
-    case kIdTickTickDisconnect:
-        return settings_icon::Kind::Disconnect;
-    case kIdTickTickEnabled:
-        return settings_icon::Kind::Apps;
+    case kIdAiTrackMatchFirstPlayers:
+        return Kind::Apps;
+    // 频谱
+    case kIdSpectrum:
+        return Kind::Spectrum;
+    case kIdSpectrumColorMode:
+        return Kind::Color;
+    case kIdSpectrumColor:
+        return Kind::Dropper;
+    case kIdSpectrumStyle:
+        return Kind::Shapes;
+    case kIdSpectrumEffectFirst:
+        return Kind::Glow;
+    case kIdSpectrumEffectFirst + 1:
+        return Kind::Afterimage;
+    case kIdSpectrumEffectFirst + 2:
+        return Kind::PeakDots;
+    case kIdSpectrumEffectFirst + 3:
+        return Kind::Shine;
+    case kIdSpectrumGradient:
+    case kIdLyricPlayedGradient:
+        return Kind::Gradient;
+    case kIdSpectrumBackground:
+        return Kind::Wave;
+    // 歌词
     case kIdDoubleLine:
-    case kIdSecondaryOn:
-        return settings_icon::Kind::DoubleLine;
+        return Kind::DoubleLine;
     case kIdAlignment:
     case kIdIdleQuoteAlignment:
-        return settings_icon::Kind::Alignment;
+        return Kind::Alignment;
+    case kIdFontColor:
+        return Kind::TextColor;
+    case kIdSimulateWordByWord:
+        return Kind::WordByWord;
+    case kIdLyricEffectFirst:
+        return Kind::Stardust;
+    case kIdLyricEffectFirst + 1:
+        return Kind::Streak;
+    case kIdLyricEffectFirst + 2:
+        return Kind::Underline;
+    case kIdLyricEffectFirst + 3:
+        return Kind::Ripple;
+    case kIdLyricEffectFirst + 4:
+        return Kind::FloatWave;
+    case kIdLyricEffectFirst + 6:
+        return Kind::LongGlow;
+    case kIdLyricEffectFirst + 7:
+        return Kind::Spotlight;
+    case kIdLyricEffectFirst + 8:
+        return Kind::PopIn;
+    case kIdSecondaryOn:
+    case kIdAiSecondaryEnabled:
+        return Kind::Translate;
     case kIdSecondaryType:
-        return settings_icon::Kind::Language;
-    case kIdQqLocalLyricsEnabled:
-    case kIdCustomLocalLyricsEnabled:
-        return settings_icon::Kind::LocalLyrics;
-    case kIdCustomLocalLyricsScope:
-        return settings_icon::Kind::Platform;
-    case kIdQqLocalLyricsPath:
-    case kIdCustomLocalLyricsPath:
-        return settings_icon::Kind::Folder;
-    case kIdQqLocalLyricsPersistOrder:
-        return settings_icon::Kind::Persist;
+        return Kind::Language;
     case kIdLyricSourceOrderPreview:
-        return settings_icon::Kind::Scope;
+        return Kind::Order;
+    case kIdCustomLocalLyricsEnabled:
+        return Kind::LocalLyrics;
+    case kIdQqLocalLyricsEnabled:
+        return Kind::MusicFolder;
+    case kIdCustomLocalLyricsPath:
+    case kIdQqLocalLyricsPath:
+        return Kind::Folder;
+    case kIdQqLocalLyricsPersistOrder:
+        return Kind::History;
+    // AI 辅助服务
+    case kIdAiServiceEnabled:
+        return Kind::Ai;
+    case kIdAiBaseUrl:
+        return Kind::Globe;
+    case kIdAiApiKey:
+    case kIdTickTickApiToken:
+        return Kind::Key;
+    case kIdAiModel:
+        return Kind::Cube;
+    case kIdAiTestConnection:
+    case kIdTickTickConnect:
+        return Kind::Connect;
+    case kIdAiAlwaysTranslate:
+        return Kind::Infinity;
+    case kIdAiTranslationStyle:
+        return Kind::Stack;
+    case kIdAiSyllableTimingEnabled:
+        return Kind::Metronome;
+    case kIdAiEasterEggsEnabled:
+        return Kind::Egg;
+    case kIdAiTrackMatchEnabled:
+        return Kind::Search;
+    // 切歌行为
+    case kIdSongTransitionEnabled:
+        return Kind::Transition;
+    case kIdSongToast:
+        return Kind::Toast;
+    case kIdSongToastDuration:
+        return Kind::Duration;
+    case kIdSongToastSkipFullscreen:
+    case kIdFullscreenRenderModeEnabled:
+        return Kind::Fullscreen;
+    case kIdSongToastMonitor:
+    case kIdFullscreenRenderModeMonitor:
+        return Kind::Display;
+    case kIdSongToastPosition:
+        return Kind::Position;
+    case kIdSongToastPreview:
+        return Kind::PlayWindow;
+    // 性能与存储
+    case kIdFrameRate:
+        return Kind::Film;
+    case kIdRenderMode:
+        return Kind::Bolt;
+    case kIdFullscreenRenderMode:
+        return Kind::Target;
+    case kIdCacheCleanup:
+        return Kind::Trash;
+    // 每日一言与更多
+    case kIdIdleTextEnabled:
+        return Kind::DailyQuote;
+    case kIdIdleQuote:
+        return Kind::Quote;
+    case kIdIdleCustomWelcome:
+        return Kind::Pencil;
+    case kIdIdleQuoteSource:
+        return Kind::Feed;
+    case kIdIdleQuoteRefreshInterval:
+        return Kind::Refresh;
+    case kIdQuickStartEnabled:
+        return Kind::QuickLaunch;
+    case kIdTickTickEnabled:
+        return Kind::CheckSquare;
+    case kIdTickTickRefresh:
+        return Kind::Sync;
+    case kIdTickTickDisconnect:
+        return Kind::Unplug;
     default:
-        return settings_icon::Kind::None;
+        return Kind::None;
     }
 }
 

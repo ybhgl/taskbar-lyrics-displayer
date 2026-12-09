@@ -14,11 +14,13 @@
 #include "ui/font_picker_dialog.h"
 #include "ui/font_color_dialog.h"
 #include "ui/idle_app_name_dialog.h"
+#include "ui/onboarding_dialog.h"
 #include "ui/settings_dialog.h"
 #include "ui/song_toast.h"
 #include "ui/runtime_log_dialog.h"
 #include "ui/dialog_notify.h"
 #include "ui/message_dialog.h"
+#include "ui/fluent_chrome.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_menu.h"
 #include "ui/fluent_theme.h"
@@ -30,12 +32,14 @@
 #include "media/playback_controller.h"
 #include "media/track_identity.h"
 #include "logging/runtime_logger.h"
+#include "monitor/ui_hang_watchdog.h"
 #include "settings/settings_store.h"
 #include "settings/app_settings.h"
 #include "model/taskbar_appearance.h"
 #include "idle/idle_controller.h"
 #include "app/messages.h"
 #include "app/presentation_model.h"
+#include "util/cache_cleanup.h"
 
 #include <windows.h>
 #include <windowsx.h>
@@ -50,6 +54,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <atomic>
+#include <array>
 #include <cstdio>
 #include <cwctype>
 #include <exception>
@@ -63,6 +69,7 @@
 #include <cmath>
 #include <ctime>
 #include <memory>
+#include <optional>
 #include <string>
 #include <system_error>
 #include <thread>
@@ -87,6 +94,7 @@ constexpr UINT_PTR kTimerBackgroundSettingsSave = 8;
 constexpr UINT_PTR kTimerTaskbarDisplayRebuildRetry = 9;
 constexpr UINT_PTR kTimerFullscreenCheck = 10;
 constexpr UINT_PTR kTimerTaskbarMissingMonitorCheck = 11;
+constexpr UINT_PTR kTimerAutoUpdateCheck = 12;
 constexpr UINT kTaskbarAutoRestoreMs = 1000;
 constexpr UINT kTaskbarDisplayRebuildRetryMs = 500;
 constexpr int kTaskbarDisplayRebuildMaxRetries = 6;
@@ -99,6 +107,7 @@ constexpr UINT kFullscreenCheckMs = 500;
 constexpr UINT kTrayMsg = WM_APP + 200;
 constexpr UINT kTrayIconId = 1;
 constexpr UINT kCmdToggleTaskbar = 101;
+constexpr UINT kCmdOnboarding = 102;
 constexpr UINT kCmdPickFont = 105;
 constexpr UINT kCmdExit = 106;
 constexpr UINT kCmdManualSearch = 107;
@@ -134,6 +143,16 @@ constexpr UINT kCmdAppBarTop = 138;
 constexpr UINT kCmdAppBarBottom = 139;
 constexpr UINT kCmdRestart = 140;
 constexpr UINT kCmdGenericSmtc = 141;
+constexpr UINT kCmdAiSecondaryRomanization = 143;
+constexpr UINT kCmdTaskbarModeFloating = 144;
+constexpr UINT kCmdFloatingStyleBar = 145;
+constexpr UINT kCmdFloatingStyleCapsule = 146;
+constexpr UINT kCmdFloatingCapsuleAutoHide = 147;
+constexpr UINT kCmdFloatingTopmost = 148;
+constexpr UINT kCmdFloatingLocked = 149;
+// 显示器菜单占用 kCmdTaskbarMonitorBase 起的连续编号，新增命令使用其前方空闲编号。
+constexpr UINT kCmdFloatingCapsuleHorizontal = 142;
+constexpr UINT kCmdFloatingCapsuleVertical = 104;
 constexpr int kCmdTaskbarMonitorAll = 150;
 constexpr int kCmdTaskbarMonitorBase = 151;
 constexpr int kDockQuickAppCommandBase = 21000;
@@ -141,9 +160,11 @@ constexpr int kCmdTaskbarAnchorBase = 22000;
 constexpr int kCmdTaskbarAnchorMax = 64;
 constexpr int kCmdPlaybackSourceAuto = 23000;
 constexpr int kCmdPlaybackSourceBase = kCmdPlaybackSourceAuto + 1;
+constexpr int kCmdAiTranslationStyleBase = 24000;
 constexpr int kUpdatePromptReleasePage = 1;
 constexpr int kUpdatePromptDownload = 2;
 constexpr int kUpdatePromptAbout = 3;
+constexpr int kUpdatePromptSkipVersion = 4;
 enum class TaskbarCreateResult {
     Created,
     NoSpace,
@@ -168,6 +189,7 @@ std::wstring normalizeIdleCustomWelcome(std::wstring text);
 bool validExePath(const std::wstring& path);
 std::wstring fallbackExeName(const std::wstring& path);
 std::wstring configDir();
+void registerProcessNotificationIdentity();
 bool autoStartEnabled();
 bool setAutoStart(bool enable);
 AudioSessionTarget audioTargetForSnapshot(const SmtcSnapshot& snap);
@@ -182,20 +204,47 @@ struct IdleAppPayload {
     std::wstring path;
 };
 
+struct AiConnectionTestPayload {
+    uint64_t revision = 0;
+    AiConnectionResult result;
+};
+
+struct AiModelListPayload {
+    uint64_t revision = 0;
+    AiModelListResult result;
+};
+
+// 设置页「清除缓存」可选的内容，顺序即菜单顺序。
+enum class CacheKind { OnlineLyrics, AiSecondary, AiTrackMatch, RuntimeLogs, IdleData, ManualLyrics };
+inline constexpr int kCacheKindCount = 6;
+
+struct CacheUsagePayload {
+    uint64_t revision = 0;
+    std::array<cache_cleanup::Usage, kCacheKindCount> usage{};
+};
+
+struct CacheCleanupPayload {
+    cache_cleanup::RemovalResult files;
+    size_t onlineLyrics = 0;
+    bool idleData = false;
+};
+
 class App {
 public:
     App() = default;
     ~App();
-    bool initialize(HINSTANCE inst, bool wantTaskbar);
+    bool initialize(HINSTANCE inst, bool wantTaskbar, bool startedAfterUiHang);
     int messageLoop();
     void finish();
     void requestQuitAsync() const noexcept;
 
 private:
-    void dispatchThreadMessage(const MSG& msg);
+    void onUiThreadHung(const ui_watchdog::UiHangInfo& info);
+    void dispatchAppMessage(const MSG& msg);
     bool translateDialogMessage(MSG& msg);
     AppSettings settings_;
     DWORD mainThread = GetCurrentThreadId();
+    HWND appMessageHwnd_ = nullptr;
     runtime_log::RuntimeLogger runtimeLogger_;
     SmtcMonitor monitor;
     PlaybackController playback_{[this] { return monitor.snapshot(); },
@@ -218,6 +267,9 @@ private:
     std::vector<std::wstring> activeTaskbarDisplayIds_;
     std::wstring settingsEditingMonitorId_; // 设置页「展示模式」当前正在编辑的显示器设备名
     std::wstring activeMenuMonitorId_;      // 当前弹出右键菜单对应的目标显示器设备名
+    // 托盘或任务栏右键菜单的序号与重建方式，异步状态变化时原地刷新仍打开的菜单。
+    uint64_t mainMenuSerial_ = 0;
+    std::function<std::vector<fluent::FluentMenuItem>()> mainMenuRebuild_;
     std::vector<std::pair<int, std::wstring>> taskbarMonitorMenuItems_;
     std::unordered_map<const TaskbarHost*, std::vector<TaskbarAnchorOption>> taskbarAnchorOptions_;
     std::vector<TaskbarAnchorSpec> activeTaskbarAnchorMenuSpecs_;
@@ -239,6 +291,9 @@ private:
     // 在退出后的重新探测期间保留该状态，窗口恢复显示后由实际显示状态接管。
     bool taskbarEnabledBeforeStopped_ = false;
     std::unique_ptr<AboutDialog> aboutDialog;
+    std::unique_ptr<OnboardingDialog> onboardingDialog;
+    // 启动时没有设置文件（首次安装）：初始化完成后自动打开新手引导。
+    bool onboardingPending_ = false;
     std::unique_ptr<StartupUpdateCheck> startupUpdateCheck_;
     std::unique_ptr<ManualSearchDialog> manualSearchDialog;
     std::wstring manualSearchTrackKey;
@@ -248,6 +303,7 @@ private:
     std::unique_ptr<IdleAppNameDialog> idleAppNameDialog;
     std::unique_ptr<IdleAppNameDialog> idleWelcomeDialog;
     std::unique_ptr<IdleAppNameDialog> tickTickApiTokenDialog;
+    std::unique_ptr<IdleAppNameDialog> aiServiceFieldDialog_;
     std::unique_ptr<SettingsDialog> settingsDialog;
     std::unique_ptr<RuntimeLogDialog> runtimeLogDialog;
     bool songToastCoverWaitArmed_ = false; // 切歌弹窗正在等待封面补齐
@@ -257,21 +313,52 @@ private:
     std::vector<std::wstring> dockQuickAppActions_;
     UINT taskbarCreatedMsg_ =
         0; // Explorer 重启广播（只有顶层窗口收得到，托盘窗口不能用 HWND_MESSAGE）
-    bool shutdownRequested_ = false;
+    // 主线程写入；卡死看门狗线程读取以区分退出过程中的卡死。
+    std::atomic<bool> shutdownRequested_{false};
+    // 由显示线程卡死自动重启拉起时置位，启动后只读，供看门狗判定短时间内重复卡死。
+    bool startedAfterUiHang_ = false;
+    ULONGLONG startedTickMs_ = 0;
+    ui_watchdog::UiHangWatchdog uiHangWatchdog_;
 
     // 滴答清单今日任务：普通用户 API 口令由 TickTickProvider 保存在 Windows
     // 凭据管理器；这里只保留连接状态和当前展示快照。
     bool tickTickEnableAfterTokenSave_ = false;
 
+    // AI 补全：API Key 只保存在凭据管理器，这里缓存是否已配置；连接测试结果仅本次运行有效。
+    bool aiApiKeyConfigured_ = false;
+    bool aiConnectionTesting_ = false;
+    uint64_t aiConnectionTestRevision_ = 0;
+    std::wstring aiConnectionStatus_;
+    bool aiModelsLoading_ = false;
+    uint64_t aiModelListRevision_ = 0;
+    std::wstring aiModelStatus_;
+    POINT aiModelMenuPoint_{};
+
+    // 清除缓存：勾选项只在本次菜单内有效；占用统计按版本接收；清除结果仅本次运行显示。
+    std::array<bool, kCacheKindCount> cacheCleanupSelection_{};
+    uint64_t cacheCleanupMenuSerial_ = 0;
+    uint64_t cacheUsageRevision_ = 0;
+    bool cacheUsageReady_ = false;
+    std::array<cache_cleanup::Usage, kCacheKindCount> cacheUsage_{};
+    bool cacheCleanupRunning_ = false;
+    std::wstring cacheCleanupStatus_;
+    std::atomic<bool> cacheTasksStopping_{false};
+    std::thread cacheUsageThread_;
+    std::thread cacheCleanupThread_;
+
     bool backgroundBlurSettingsSavePending_ = false;
     bool immersiveBackgroundBlurLogPending_ = false;
     bool dockBackgroundBlurLogPending_ = false;
+    bool floatingSliderLogPending_ = false;
+    bool embeddedLengthLogPending_ = false;
     // 切歌弹窗（灵动岛）：主屏幕中下方短暂弹出歌曲信息，固定鼠标穿透
     std::unique_ptr<SongToast> songToast_;
     // 渲染模式：0 正常；1 低渲染（~30fps，降低 GPU/CPU 占用）；2 完全停止；
     // 3 极简（不降低歌词刷新率，只关闭附加视觉与弹窗）
     int renderMode_ = 0;
     int userRenderMode_ = 0;
+    // 当天所在法定节假日，由 syncLyricEggFestival 唯一写入，用于歌词彩蛋外观；不保存。
+    LyricEggFestival lyricEggFestival_ = LyricEggFestival::None;
     bool fullscreenRenderModeActive_ = false;
     std::pair<HWND, HMONITOR> lastFullscreenDiagnosticCandidate_{};
     bool taskbarVertical_ = false; // 当前任务栏是否为左右侧的竖向布局
@@ -287,12 +374,14 @@ private:
     HWND updatePromptHwnd_ = nullptr;
     bool updatePromptBackdrop_ = false;
     fluent::FluentDialogSurface updatePromptSurface_;
+    fluent::CaptionBar updatePromptCaption_;
     std::wstring updatePromptLatestVersion_;
-    D2D1_RECT_F updatePromptTitleRect_{};
+    bool updatePromptPreview_ = false;
     D2D1_RECT_F updatePromptSubtitleRect_{};
     D2D1_RECT_F updatePromptVersionCardRect_{};
     D2D1_RECT_F updatePromptCurrentVersionRect_{};
     D2D1_RECT_F updatePromptLatestVersionRect_{};
+    D2D1_RECT_F updatePromptSkipRect_{};
     D2D1_RECT_F updatePromptReleasePageRect_{};
     D2D1_RECT_F updatePromptDownloadRect_{};
     D2D1_RECT_F updatePromptAboutRect_{};
@@ -303,7 +392,10 @@ private:
     std::wstring settingsPath_;
     bool qqLocalLyricsPickerOpen_ = false;
     bool customLocalLyricsPickerOpen_ = false;
-    bool customLocalPlayerExePickerOpen_ = false;
+    // 可在设置中增删的播放器规则列表，共用同一套添加菜单和 EXE 选择流程。
+    enum class PlayerRuleList { CustomLocalLyrics, AiTrackMatchFirst };
+    bool playerRuleExePickerOpen_ = false;
+    PlayerRuleList playerRuleExePickerList_ = PlayerRuleList::CustomLocalLyrics;
     bool idleAppPickerOpen_ = false;
     bool genericSmtcAppPickerOpen_ = false;
 
@@ -311,6 +403,15 @@ private:
         if (taskbarHost)
             fn(taskbarHost.get());
         for (auto& host : additionalTaskbarHosts_) {
+            if (host)
+                fn(host.get());
+        }
+    }
+
+    template <typename Fn> void forEachHost(Fn&& fn) const {
+        if (taskbarHost)
+            fn(taskbarHost.get());
+        for (const auto& host : additionalTaskbarHosts_) {
             if (host)
                 fn(host.get());
         }
@@ -332,6 +433,8 @@ private:
                                const std::function<void(MonitorTaskbarSettings&)>& mutator);
     bool anyEmbeddedHostConfigured() const;
     bool anyHorizontalEmbeddedHostConfigured() const;
+    bool anyAlignmentEditableHostConfigured() const;
+    bool editingMonitorAllowsSpectrum() const;
 
     std::wstring taskbarDisplayLabel(const TaskbarDisplayInfo& display) const;
 
@@ -373,7 +476,7 @@ private:
 
     void applyPlatformIconVisible(bool on);
 
-    void applyCoverEffect(bool vinyl);
+    void applyCoverEffect(AlbumCoverEffect effect);
 
     void applySpectrumOn(bool on);
 
@@ -426,6 +529,26 @@ private:
 
     void applyAppBarEdge(int edge);
     void applyAppBarEdgeForMonitor(const std::wstring& deviceName, int edge);
+
+    // 悬浮模式偏好按显示器保存；拖动回报只合并位置字段，锁定与样式以应用层为准。
+    void updateFloatingLayoutForMonitor(const std::wstring& deviceName,
+                                        const std::function<void(FloatingLayout&)>& mutator,
+                                        const wchar_t* logName, int logValue,
+                                        bool continuous = false);
+    // deviceName 为空时作用于设置窗口当前编辑的显示器。
+    void applyFloatingStyle(const std::wstring& deviceName, int style);
+    void applyFloatingCapsuleAutoHide(const std::wstring& deviceName, bool on);
+    void applyFloatingCapsuleVertical(const std::wstring& deviceName, bool vertical);
+    void applyFloatingInvertBackground(const std::wstring& deviceName, bool on);
+    void applyFloatingTopmost(const std::wstring& deviceName, bool on);
+    void applyFloatingIgnoreFullscreen(const std::wstring& deviceName, bool on);
+    void applyFloatingLocked(const std::wstring& deviceName, bool on);
+    // 滑块只作用于设置窗口当前编辑的显示器，拖动期间合并保存。
+    void applyFloatingBarScale(int percent);
+    // 按当前配置显示器的任务栏方向写入内嵌宽度或高度百分比；拖动期间合并保存。
+    void applyEmbeddedLength(int percent);
+    void applyFloatingBackgroundOpacity(int percent);
+    void onFloatingLayoutDragged(TaskbarHost* host, const FloatingLayout& layout);
 
     void applyImmersiveBackgroundBlur(int percent);
 
@@ -482,6 +605,8 @@ private:
     TaskbarAppearance appearanceForHost(bool vertical) const;
     TaskbarAppearance appearanceForHost(const TaskbarHost* host) const;
     void publishTaskbarAppearance();
+    // 按本地日期与节假日数据重新推导当天节日，变化时重新发布任务栏外观。
+    void syncLyricEggFestival();
     void applyEffectiveTaskbarSettings();
 
     // 频谱实际启停 = 用户开关 && 横向任务栏 && 正常渲染模式 && 宿主存在；
@@ -493,6 +618,8 @@ private:
     void syncTaskbarOrientation();
 
     RenderMode effectiveRenderModeForHost(const TaskbarHost* host) const;
+    // 悬浮宿主可以选择不受“全屏应用时自动切换模式”影响。
+    bool hostIgnoresFullscreenRenderMode(const TaskbarHost* host) const;
 
     int desiredRenderMode() const;
 
@@ -569,7 +696,68 @@ private:
 
     void applyPreferRomanization(bool on);
 
-    void applySecondaryChoice(bool romanization);
+    // userInitiated 为 true 时重试本首歌已失败的 AI 请求。
+    void applySecondaryChoice(bool romanization, bool userInitiated = false);
+    void applyAiSecondaryEnabled(bool on);
+    void applyAiServiceEnabled(bool on);
+    void applyAiTranslationStyle(int style);
+    void applyAiAlwaysTranslate(bool on);
+    void applyAiTrackMatchEnabled(bool on);
+    void applyAiSyllableTimingEnabled(bool on);
+    void applyAiEasterEggsEnabled(bool on);
+    // 返回含 API Key 的识别配置；未开启、未配置或读取凭据失败时返回空。
+    // identifyFirst 为 true 时仅对前置识别列表中的播放器返回配置。
+    std::optional<AiTrackMatchOptions> aiTrackMatchOptions(const SmtcSnapshot& snap,
+                                                           bool identifyFirst);
+    std::wstring aiSecondaryCacheDir() const;
+    std::wstring aiTrackMatchCacheDir() const;
+    std::wstring aiSyllableTimingCacheDir() const;
+    std::wstring aiEasterEggsCacheDir() const;
+    std::vector<cache_cleanup::FileRule> cacheFileRules(CacheKind kind);
+    void showCacheCleanupMenu();
+    std::vector<fluent::FluentMenuItem> cacheCleanupMenuItems() const;
+    void onCacheCleanupMenuCommand(int id);
+    void requestCacheUsage();
+    void onCacheUsageReady(std::unique_ptr<CacheUsagePayload> payload);
+    void confirmCacheCleanup();
+    void onCacheCleanupReady(std::unique_ptr<CacheCleanupPayload> payload);
+    void showAiTranslationStyleMenu();
+    std::vector<fluent::FluentMenuItem> aiTranslationStyleMenuItems(int idBase) const;
+    bool aiServiceConfigured() const;
+    // 总开关开启且服务已配置；所有运行期 AI 请求以此为准。
+    bool aiServiceActive() const;
+    ManualSearchAiSettings manualSearchAiSettings() const;
+    // 返回含 API Key 的服务配置；未配置或读取凭据失败时返回空。
+    std::optional<ManualSearchAiService> manualSearchAiService();
+    // AI 辅助歌词已开启且服务已配置。
+    bool aiSecondaryAvailable() const;
+    // 罗马音忽略 style。
+    SecondaryVersion aiSecondaryVersion(AiSecondaryKind kind,
+                                        AiTranslationStyle style = AiTranslationStyle::Standard) const;
+    // AI 可用且当前歌词正文含外文，菜单可提供该类的「AI 生成」版本。
+    bool aiSecondaryOffered(AiSecondaryKind kind) const;
+    // 自动获取的歌词（非手动搜索）在开启「始终使用 AI 翻译」时默认使用设置版本。
+    bool alwaysAiTranslationApplies() const;
+    // 当前歌曲该类辅助歌词应使用的版本：本首歌的选择优先，其次「始终使用 AI 翻译」，其余为接口内容。
+    SecondaryVersion effectiveSecondaryVersion(AiSecondaryKind kind) const;
+    // 让显示内容与 effectiveSecondaryVersion 一致：改回接口内容，或为正在显示的一类请求 AI 结果。
+    void syncAiSecondary(bool userInitiated = false);
+    // 模拟逐字与 AI 音节估算均开启且服务可用时为当前歌词请求估算，否则撤下已应用的结果。
+    void syncAiSyllables();
+    // AI 歌词彩蛋开启、服务可用、存在可显示彩蛋的活跃宿主且当前歌词有逐字或模拟逐字时间轴时请求判定；
+    // 功能关闭或服务不可用时撤下已应用的结果。
+    bool anyHostDisplaysLyricEasterEggs() const;
+    void syncAiEasterEggs();
+    // 菜单中选择版本：「始终」生效时 AI 翻译版本写入设置，其余记为本首歌的选择；同时显示该类。
+    void chooseSecondaryVersion(AiSecondaryKind kind, const SecondaryVersion& version);
+    std::optional<fluent::FluentMenuItem> secondaryLyricMenuItem() const;
+    std::wstring aiSecondaryStatusText() const;
+    void editAiServiceField(int field);
+    void fetchAiModels();
+    void onAiModelListReady(std::unique_ptr<AiModelListPayload> payload);
+    void resetAiServiceStatus();
+    void testAiConnection();
+    void onAiConnectionTestReady(std::unique_ptr<AiConnectionTestPayload> payload);
 
     void applyQqLocalLyricsEnabled(bool on);
 
@@ -581,17 +769,24 @@ private:
 
     void syncCustomLocalLyricsScopeToProvider();
 
-    void showAddCustomLocalLyricsPlayerMenu();
+    // 当前不可编辑时返回空（自定义本地歌词需选择“仅指定播放器”）。
+    std::vector<GenericSmtcAppRule>* editablePlayerRuleList(PlayerRuleList list);
 
-    void pickCustomLocalLyricsPlayerExe();
+    void onPlayerRuleListChanged(PlayerRuleList list);
 
-    void addCustomLocalPlayerBuiltin(SmtcPlayerType player);
+    void showAddPlayerRuleMenu(PlayerRuleList list);
 
-    void addCustomLocalPlayerFromSource(const std::wstring& sourceId);
+    void pickPlayerRuleExe(PlayerRuleList list);
 
-    void addCustomLocalPlayerFromExe(const std::wstring& exePath);
+    void addPlayerRuleBuiltin(PlayerRuleList list, SmtcPlayerType player);
 
-    void removeCustomLocalPlayer(int index);
+    void addPlayerRuleFromSource(PlayerRuleList list, const std::wstring& sourceId);
+
+    void addPlayerRuleFromExe(PlayerRuleList list, const std::wstring& exePath);
+
+    void removePlayerRule(PlayerRuleList list, int index);
+
+    bool aiTrackMatchIdentifiesFirst(const SmtcSnapshot& snap) const;
 
     void applyGenericSmtcEnabled(bool on);
 
@@ -681,7 +876,7 @@ private:
     // 发起一次歌词请求：网易云逻辑保持不变（事件完整、可直接请求）；
     // QQ 由防抖定时器在切歌事件合并完成后调用。
 
-    // 防抖到点：此时切歌事件批已处理完（线程消息优先于 WM_TIMER 派发），
+    // 防抖到点：此时切歌事件批已处理完（投递消息优先于 WM_TIMER 派发），
     // 快照身份必然已等于 playback_.state().currentKey；不等说明还有未处理事件，直接放弃本轮，
     // 由该事件的 onSmtcChanged 重新武装。
 
@@ -693,6 +888,7 @@ private:
 
     // 统一托盘图标
     bool createTrayWindow(HINSTANCE inst);
+    bool createAppMessageWindow(HINSTANCE inst);
     void destroyTray();
     void updateTrayIcon();
     std::vector<fluent::FluentMenuItem> buildMenuItems(bool fullTrayMenu,
@@ -701,6 +897,7 @@ private:
     void showTrayMenu();
     void showTrayMenu(POINT screenPt, bool includePlaybackSources = true);
     void showTaskbarMenu(POINT screenPt, const TaskbarHost* menuHost = nullptr);
+    void refreshMainMenu();
     void showDockQuickApps(POINT screenPt);
     std::vector<fluent::FluentMenuItem> buildDockQuickAppItems();
     void onDockQuickAppCommand(int command);
@@ -718,7 +915,18 @@ private:
     void applyUiFont();
     void showFontColorDialog();
     void showAbout(bool downloadUpdate = false);
-    void showUpdatePrompt(const std::wstring& latestVersion);
+    void showOnboarding();
+    // 新手引导打开时按当前播放会话和展示配置刷新显示内容。
+    void refreshOnboarding();
+    OnboardingState onboardingState() const;
+    // 新手引导的预设：0 简洁、1 标准、2 丰富特效、3 省资源。
+    void applyOnboardingPreset(int preset);
+    void openDocsPage() const;
+    void openOrFocusAbout();
+    void notifyUpdateAvailable(const std::wstring& latestVersion);
+    void previewUpdateNotification(bool useSystemNotification);
+    void showUpdateSystemNotification(const std::wstring& latestVersion, bool preview = false);
+    void showUpdatePrompt(const std::wstring& latestVersion, bool preview = false);
     void onTaskbarPlacementStatus(TaskbarPlacementStatus status);
     void handleTaskbarNoSpace();
     void showTaskbarSpacePrompt();
@@ -733,7 +941,10 @@ private:
     void onUpdatePromptCommand(int command);
     bool launchUpdateInstaller(const std::wstring& path);
     void onDialogClosed(DialogKind kind);
+    void joinCacheThreads();
     void setAutoCheckOnStartup(bool enabled);
+    void setUseSystemUpdateNotification(bool useSystem);
+    void applyUpdateCheckPersistedState(const StartupUpdateCheck::PersistedState& state);
     void pickQqLocalLyricsPath();
     void applyQqLocalLyricsPath(const std::wstring& path);
     void pickCustomLocalLyricsPath();
@@ -744,14 +955,18 @@ private:
     void applyFontAppearance();
     void applyFontColors();
     COLORREF effectivePlayedColor() const;
+    COLORREF effectivePlayedColor(const LyricAppearance& appearance) const;
     COLORREF effectiveFloatingCardBackgroundColor() const;
     void applyFloatingCardBackgroundColor(COLORREF color);
     const LyricAppearance& currentLyricAppearance() const;
+    // 指定深浅色下的歌词颜色与效果；全局配置时两种深浅色共用。
+    const LyricAppearance& lyricAppearanceForTheme(bool dark) const;
     void tryExtractAlbumColor();
     void loadSettings();
     void saveSettings();
     void showSettingsError(const wchar_t* operation, const std::wstring& message);
     static LRESULT CALLBACK trayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
+    static LRESULT CALLBACK appMessageWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK updatePromptWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
 };
 } // namespace lyrics_app
