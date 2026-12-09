@@ -109,8 +109,6 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Layout;
     case kIdAppBarEdge:
         return Kind::DockEdge;
-    case kIdDockResourcePlacement:
-        return Kind::Position;
     case kIdEmbeddedAutoWidth:
     case kIdEmbeddedMaxWidth:
     case kIdEmbeddedLength:
