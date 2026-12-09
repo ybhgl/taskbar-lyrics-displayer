@@ -528,6 +528,8 @@ TEST_CASE("dock_resource_order.reorder_persist_and_invalid_fallback") {
     EXPECT_EQ(fallback.dockResourceOrder_, defaultDockResourceOrder());
     EXPECT_EQ(fallback.monitorTaskbarSettingsFor(L"ORDER-DISPLAY", true).dockResourceOrder,
               monitor.dockResourceOrder);
+}
+
 TEST_CASE("app_settings.update_check_state_persistence_and_sanitization") {
     AppSettings original;
     original.autoCheckOnStartup_ = false;
