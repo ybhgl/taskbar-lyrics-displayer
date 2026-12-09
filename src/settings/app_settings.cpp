@@ -29,6 +29,26 @@ std::wstring wideOf(const std::string& s) {
     return w;
 }
 
+DockResourceOrder dockResourceOrderFromJson(const nlohmann::json& j, const char* key,
+                                             DockResourceOrder fallback) {
+    if (!j.contains(key) || !j[key].is_array() || j[key].size() != kDockResourceMetricCount)
+        return fallback;
+    DockResourceOrder order{};
+    for (size_t i = 0; i < kDockResourceMetricCount; ++i) {
+        if (!j[key][i].is_number_integer())
+            return fallback;
+        order[i] = j[key][i].get<int>();
+    }
+    return isValidDockResourceOrder(order) ? order : fallback;
+}
+
+nlohmann::json dockResourceOrderToJson(const DockResourceOrder& order) {
+    nlohmann::json result = nlohmann::json::array();
+    for (int metric : order)
+        result.push_back(metric);
+    return result;
+}
+
 COLORREF defaultFloatingCardBackgroundColor() {
     return fluent::isDarkMode(fluent::ThemeTarget::Window) ? RGB(0, 0, 0) : RGB(255, 255, 255);
 }
@@ -318,6 +338,7 @@ MonitorTaskbarSettings AppSettings::defaultMonitorTaskbarSettings(const std::wst
     profile.dockResourceSmallFont = dockResourceSmallFont_;
     profile.dockResourceHideLabels = dockResourceHideLabels_;
     profile.dockResourcePlacement = dockResourcePlacement_;
+    profile.dockResourceOrder = dockResourceOrder_;
     return profile;
 }
 
@@ -362,6 +383,7 @@ void AppSettings::syncLegacyTaskbarFieldsFromMonitor(const MonitorTaskbarSetting
     dockResourceSmallFont_ = profile.dockResourceSmallFont;
     dockResourceHideLabels_ = profile.dockResourceHideLabels;
     dockResourcePlacement_ = profile.dockResourcePlacement;
+    dockResourceOrder_ = profile.dockResourceOrder;
 }
 
 void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
@@ -388,6 +410,11 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
         fontFamily_ = fam;
     fontSize_ = (float)j.value("fontSize", 16.0);
     fontStyle_ = fontStyleOf(j.value("fontStyle", std::string("normal")));
+    // 旧配置没有 fontWeight：粗体样式迁移为 700 档，其余保持常规。
+    int storedWeight = legacyFontStyleWeight(fontStyle_);
+    if (const auto it = j.find("fontWeight"); it != j.end() && it->is_number())
+        storedWeight = it->get<int>();
+    fontWeight_ = clampFontWeight(storedWeight);
     uiFontSource_ = static_cast<UiFontSource>(std::clamp(j.value("uiFontSource", 0), 0, 2));
     const auto uiFamily = wideOf(j.value("uiFontFamily", std::string()));
     if (!uiFamily.empty())
@@ -461,6 +488,9 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     immersiveBackgroundAdjustment_ = std::clamp(j.value("immersiveBackgroundAdjustment", 0), 0, 1);
     dockBackgroundAdjustment_ = std::clamp(j.value("dockBackgroundAdjustment", 0), 0, 1);
     embeddedResourceMonitor_ = j.value("embeddedResourceMonitor", false);
+    embeddedAutoWidth_ = j.value("embeddedAutoWidth", true);
+    embeddedMaxWidth_ =
+        clampEmbeddedMaxWidth(j.value("embeddedMaxWidth", kEmbeddedMaxWidthDefault));
     dockResourceSmallFont_ = j.value("dockResourceSmallFont", false);
     dockResourceHideLabels_ = j.value("dockResourceHideLabels", false);
     dockResourcePlacement_ =
@@ -471,6 +501,7 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     dockResourceDownload_ = j.value("dockResourceDownload", true);
     dockResourceUpload_ = j.value("dockResourceUpload", true);
     dockResourceCpuFrequency_ = j.value("dockResourceCpuFrequency", false);
+    dockResourceOrder_ = dockResourceOrderFromJson(j, "dockResourceOrder", dockResourceOrder_);
     monitorTaskbarSettings_.clear();
     if (j.contains("monitorTaskbarSettings") && j["monitorTaskbarSettings"].is_array()) {
         for (const auto& entry : j["monitorTaskbarSettings"]) {
@@ -565,6 +596,8 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
             profile.dockResourceUpload = entry.value("dockResourceUpload", dockResourceUpload_);
             profile.dockResourceCpuFrequency =
                 entry.value("dockResourceCpuFrequency", dockResourceCpuFrequency_);
+            profile.dockResourceOrder =
+                dockResourceOrderFromJson(entry, "dockResourceOrder", dockResourceOrder_);
             monitorTaskbarSettings_.push_back(std::move(profile));
         }
     }
@@ -692,6 +725,11 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
         idleQuoteAlignment_ = LyricAlignment::Left;
     songInfoVisible_ = j.value("songInfoVisible", true);
     albumCoverVisible_ = j.value("albumCoverVisible", true);
+    dockPetVisible_ = j.value("dockPetVisible", false);
+    resourceDoubleClickLaunch_ = j.value("resourceDoubleClickLaunch", false);
+    const auto resourceLaunchApp = wideOf(j.value("resourceLaunchApp", std::string()));
+    if (!resourceLaunchApp.empty())
+        resourceLaunchApp_ = resourceLaunchApp;
     platformIconVisible_ = j.value("platformIconVisible", false);
     {
         const std::string effect = j.value("albumCoverEffect", std::string("default"));
@@ -809,6 +847,7 @@ nlohmann::json AppSettings::toJson() const {
     j["fontFamily"] = utf8Of(fontFamily_);
     j["fontSize"] = fontSize_;
     j["fontStyle"] = fontStyleName(fontStyle_);
+    j["fontWeight"] = clampFontWeight(fontWeight_);
     j["uiFontSource"] = static_cast<int>(uiFontSource_);
     j["uiFontFamily"] = utf8Of(uiFontFamily_);
     j["uiFontStyle"] = fontStyleName(uiFontStyle_);
@@ -879,6 +918,8 @@ nlohmann::json AppSettings::toJson() const {
     j.erase("dockMaskOpacity");
     j.erase("dockBackgroundBlur");
     j["embeddedResourceMonitor"] = embeddedResourceMonitor_;
+    j["embeddedAutoWidth"] = embeddedAutoWidth_;
+    j["embeddedMaxWidth"] = clampEmbeddedMaxWidth(embeddedMaxWidth_);
     j["dockResourceSmallFont"] = dockResourceSmallFont_;
     j["dockResourceHideLabels"] = dockResourceHideLabels_;
     j["dockResourcePlacement"] = dockResourcePlacement_ == ResourcePlacement::Start ? 0 : 1;
@@ -891,6 +932,7 @@ nlohmann::json AppSettings::toJson() const {
     j.erase("dockResourceBattery");
     j.erase("dockResourceTemperature");
     j["dockResourceCpuFrequency"] = dockResourceCpuFrequency_;
+    j["dockResourceOrder"] = dockResourceOrderToJson(dockResourceOrder_);
     if (!monitorTaskbarSettings_.empty()) {
         nlohmann::json monitors = nlohmann::json::array();
         for (const auto& profile : monitorTaskbarSettings_) {
@@ -933,6 +975,7 @@ nlohmann::json AppSettings::toJson() const {
                 {"dockResourceDownload", profile.dockResourceDownload},
                 {"dockResourceUpload", profile.dockResourceUpload},
                 {"dockResourceCpuFrequency", profile.dockResourceCpuFrequency},
+                {"dockResourceOrder", dockResourceOrderToJson(profile.dockResourceOrder)},
             };
             if (profile.taskbarPosition == 2) {
                 entry["taskbarAnchorRatio"] = profile.taskbarAnchorRatio;
@@ -1028,6 +1071,9 @@ nlohmann::json AppSettings::toJson() const {
                                                                              : "left";
     j["songInfoVisible"] = songInfoVisible_;
     j["albumCoverVisible"] = albumCoverVisible_;
+    j["dockPetVisible"] = dockPetVisible_;
+    j["resourceDoubleClickLaunch"] = resourceDoubleClickLaunch_;
+    j["resourceLaunchApp"] = utf8Of(resourceLaunchApp_);
     j["platformIconVisible"] = platformIconVisible_;
     j["albumCoverEffect"] = albumCoverEffect_ == AlbumCoverEffect::Vinyl   ? "vinyl"
                             : albumCoverEffect_ == AlbumCoverEffect::Glow  ? "glow"

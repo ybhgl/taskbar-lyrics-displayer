@@ -35,6 +35,7 @@ struct MonitorTaskbarSettings {
     bool dockResourceSmallFont = false;
     bool dockResourceHideLabels = false;
     ResourcePlacement dockResourcePlacement = ResourcePlacement::End;
+    DockResourceOrder dockResourceOrder = defaultDockResourceOrder();
 
     constexpr bool hasAnyResourceMetric() const noexcept {
         return dockResourceCpuUsage || dockResourceMemoryUsage || dockResourceDownload ||
@@ -56,6 +57,7 @@ struct AppSettings {
     std::wstring fontFamily_ = kDefaultUiFontFamily; // 与普通窗口默认字体族一致
     float fontSize_ = 16.0f;
     LyricFontStyle fontStyle_ = LyricFontStyle::Normal;
+    int fontWeight_ = kDefaultFontWeight; // 100-900，仅表达字重；斜体仍由 fontStyle_ 表达
     UiFontSource uiFontSource_ = UiFontSource::Independent;
     std::wstring uiFontFamily_ = kDefaultUiFontFamily;
     LyricFontStyle uiFontStyle_ = LyricFontStyle::Normal;
@@ -96,6 +98,9 @@ struct AppSettings {
     int immersiveBackgroundAdjustment_ = 0;
     int dockBackgroundAdjustment_ = 0;
     bool embeddedResourceMonitor_ = false;
+    // 内嵌模式内容长度：自动取任务栏最大空白区；关闭后使用 embeddedMaxWidth_（DIP）。
+    bool embeddedAutoWidth_ = true;
+    int embeddedMaxWidth_ = kEmbeddedMaxWidthDefault;
     bool dockResourceCpuUsage_ = true;
     bool dockResourceMemoryUsage_ = true;
     bool dockResourceGpuUsage_ = false;
@@ -105,6 +110,7 @@ struct AppSettings {
     bool dockResourceSmallFont_ = false; // 性能监测小字模式
     bool dockResourceHideLabels_ = false; // 性能监测隐藏标签，仅翻页或悬停时短暂提示
     ResourcePlacement dockResourcePlacement_ = ResourcePlacement::End; // 仅内嵌模式生效
+    DockResourceOrder dockResourceOrder_ = defaultDockResourceOrder(); // 指标显示顺序
     bool taskbarContextMenuEnabled_ = true;
     bool hoverPlaybackControls_ = true;
     HoverControlStyle hoverControlStyle_ = HoverControlStyle::Inline;
@@ -166,6 +172,11 @@ struct AppSettings {
     LyricAlignment idleQuoteAlignment_ = LyricAlignment::Left;
     bool songInfoVisible_ = true;
     bool albumCoverVisible_ = true;
+    // 桌宠：Dock/沉浸任务栏与媒体卡片里的小宠物是否显示，默认关闭。
+    bool dockPetVisible_ = false;
+    // 双击资源监视区域启动指定应用（默认关闭）。
+    bool resourceDoubleClickLaunch_ = false;
+    std::wstring resourceLaunchApp_;
     bool platformIconVisible_ = false;
     AlbumCoverEffect albumCoverEffect_ = AlbumCoverEffect::Default;
     bool qqLocalLyricsEnabled_ = false;
