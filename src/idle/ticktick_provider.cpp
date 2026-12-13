@@ -3,7 +3,9 @@
 #include "ticktick_provider.h"
 
 #include "logging/runtime_logger.h"
+#include "util/background_threads.h"
 #include "util/credential_store.h"
+#include "util/text_encoding.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -14,9 +16,7 @@
 #include <cstdlib>
 #include <ctime>
 #include <memory>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -28,32 +28,8 @@ using json = nlohmann::json;
 constexpr char kDidaApiBaseUrl[] = "https://api.dida365.com/open/v1";
 constexpr char kUserAgent[] = "QQMusicLyric/2.2.0";
 
-std::string toUtf8(const std::wstring& value) {
-    if (value.empty())
-        return {};
-    const int length = WideCharToMultiByte(CP_UTF8, 0, value.data(),
-                                           static_cast<int>(value.size()), nullptr, 0,
-                                           nullptr, nullptr);
-    if (length <= 0)
-        return {};
-    std::string result(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(),
-                        length, nullptr, nullptr);
-    return result;
-}
-
-std::wstring toWide(const std::string& value) {
-    if (value.empty())
-        return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, value.data(),
-                                           static_cast<int>(value.size()), nullptr, 0);
-    if (length <= 0)
-        return {};
-    std::wstring result(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(),
-                        length);
-    return result;
-}
+using text_encoding::toUtf8;
+using text_encoding::toWide;
 
 size_t curlWrite(char* data, size_t size, size_t count, void* userdata) {
     auto* output = static_cast<std::string*>(userdata);
@@ -369,7 +345,9 @@ IdleTaskInfo makeTask(const json& task, const std::string& today) {
 
     std::tm local{};
     bool hasTime = false;
-    if (parseIsoLocal(due, local, hasTime) && hasTime && localDate(due) == today) {
+    // 全天任务的截止时间为当天 00:00，全天有效，当天不算逾期。
+    if (!boolField(task, "isAllDay") && parseIsoLocal(due, local, hasTime) && hasTime &&
+        localDate(due) == today) {
         const std::time_t dueTime = std::mktime(&local);
         result.overdue = dueTime != static_cast<std::time_t>(-1) &&
                          dueTime < std::time(nullptr) && !result.completed;
@@ -476,31 +454,12 @@ TickTickTasksResult fetchTodayTasks(TickTickService service, const std::wstring&
 } // namespace
 
 struct TickTickProvider::Impl {
-    struct Worker {
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
-    };
-
     std::atomic<bool> shutdown{false};
-    std::mutex mutex;
-    std::vector<Worker> workers;
+    BackgroundThreads threads;
 
     ~Impl() {
         shutdown.store(true);
-        for (auto& worker : workers) {
-            if (worker.thread.joinable())
-                worker.thread.join();
-        }
-    }
-
-    void sweepFinished() {
-        std::erase_if(workers, [](Worker& worker) {
-            if (!worker.done->load())
-                return false;
-            if (worker.thread.joinable())
-                worker.thread.join();
-            return true;
-        });
+        threads.stopAndJoin();
     }
 };
 
@@ -514,14 +473,8 @@ void TickTickProvider::requestTodayTasksAsync(TickTickService service,
                                               const std::wstring& apiToken,
                                               TasksReadyCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, service, apiToken, cb = std::move(cb), done]() mutable {
-        struct DoneFlag {
-            std::shared_ptr<std::atomic<bool>> value;
-            ~DoneFlag() { value->store(true); }
-        } doneFlag{done};
-
+    impl->threads.start([impl, service, apiToken, cb = std::move(cb)](
+                            const std::atomic<bool>&) mutable {
         TickTickTasksResult result;
         try {
             result = fetchTodayTasks(service, apiToken, impl->shutdown);
@@ -534,10 +487,6 @@ void TickTickProvider::requestTodayTasksAsync(TickTickService service,
         if (!impl->shutdown.load() && cb)
             cb(std::move(result));
     });
-
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 void TickTickProvider::completeTaskAsync(TickTickService service,
@@ -546,15 +495,8 @@ void TickTickProvider::completeTaskAsync(TickTickService service,
                                          const std::wstring& taskId,
                                          TaskMutationCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, service, apiToken, projectId, taskId,
-                                 cb = std::move(cb), done]() mutable {
-        struct DoneFlag {
-            std::shared_ptr<std::atomic<bool>> value;
-            ~DoneFlag() { value->store(true); }
-        } doneFlag{done};
-
+    impl->threads.start([impl, service, apiToken, projectId, taskId, cb = std::move(cb)](
+                            const std::atomic<bool>&) mutable {
         TickTickTaskMutationResult result;
         bool authRequired = false;
         try {
@@ -571,10 +513,6 @@ void TickTickProvider::completeTaskAsync(TickTickService service,
         if (!impl->shutdown.load() && cb)
             cb(std::move(result));
     });
-
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 bool TickTickProvider::loadApiToken(TickTickService service, std::wstring& apiToken) const {

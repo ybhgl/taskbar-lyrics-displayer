@@ -6,12 +6,16 @@
 
 namespace settings_ui {
 namespace {
-constexpr fluent::TextEditOptions kSliderEditOptions{
-    .digitsOnly = true,
-    .printableOnly = false,
-    .maxLength = 3,
-    .allowUndo = true,
-};
+// 取值范围含负数的滑块（如歌词面板倾斜角度）允许输入前导负号。
+fluent::TextEditOptions sliderEditOptions(const Row* row) {
+    return {
+        .digitsOnly = true,
+        .allowLeadingMinus = row && row->minValue < 0,
+        .printableOnly = false,
+        .maxLength = 3,
+        .allowUndo = true,
+    };
+}
 
 bool parseBoundedInteger(const std::wstring& text, int minValue, int maxValue, int& value) {
     size_t begin = 0;
@@ -21,6 +25,9 @@ bool parseBoundedInteger(const std::wstring& text, int minValue, int maxValue, i
     while (end > begin && std::iswspace(text[end - 1]))
         --end;
     if (begin == end)
+        return false;
+    const bool negative = text[begin] == L'-';
+    if (negative && ++begin == end)
         return false;
 
     int parsed = 0;
@@ -34,7 +41,7 @@ bool parseBoundedInteger(const std::wstring& text, int minValue, int maxValue, i
         else
             parsed = parsed * 10 + digit;
     }
-    value = std::clamp(parsed, minValue, maxValue);
+    value = std::clamp(negative ? -parsed : parsed, minValue, maxValue);
     return true;
 }
 
@@ -105,7 +112,7 @@ void SliderEditor::open(Row& row) {
 }
 
 void SliderEditor::replaceSelection(const std::wstring& inserted) {
-    state_.buffer.replaceSelection(inserted, kSliderEditOptions);
+    state_.buffer.replaceSelection(inserted, sliderEditOptions(owner_.findRow(state_.rowId)));
     resetCaret();
 }
 
@@ -128,7 +135,8 @@ bool SliderEditor::handleKey(WPARAM key) {
         cancel();
         return true;
     }
-    state_.buffer.handleKey(owner_.hwnd, key, ctrl, shift, kSliderEditOptions);
+    state_.buffer.handleKey(owner_.hwnd, key, ctrl, shift,
+                            sliderEditOptions(owner_.findRow(state_.rowId)));
     resetCaret();
     return true;
 }

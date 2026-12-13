@@ -11,6 +11,8 @@
 #include "lyric/sources/netease_lyric_source.h"
 #include "lyric/sources/qq_lyric_source.h"
 #include "lyric/sources/soda_lyric_source.h"
+#include "media/player_source.h"
+#include "util/background_threads.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -34,12 +36,6 @@
 namespace {
 
 constexpr size_t kCacheCapacity = 32;
-
-// 线程退出置位守卫：保证工作线程任何 return 路径都能被 sweepFinished 回收
-struct DoneFlag {
-    std::shared_ptr<std::atomic<bool>> done;
-    ~DoneFlag() { done->store(true); }
-};
 
 struct CacheEntry {
     std::vector<LyricLine> lines;
@@ -86,7 +82,7 @@ std::wstring manualFileName(const std::wstring& title, const std::wstring& artis
                   static_cast<unsigned long long>(fnv1a64(lyric_detail::toUtf8(key))));
     const wchar_t* prefix = player == SmtcPlayerType::Spotify    ? L"spotify-"
                             : player == SmtcPlayerType::SaltPlayer ? L"saltplayer-"
-                            : player == SmtcPlayerType::Generic    ? L"generic-"
+                            : player_source::usesGenericLyricIdentity(player) ? L"generic-"
                             : player == SmtcPlayerType::Soda       ? L"soda-"
                             : player == SmtcPlayerType::NetEase    ? L"netease-"
                                                                    : L"qq-";
@@ -132,12 +128,7 @@ struct LyricProvider::Impl {
     std::list<std::wstring> lru; // 前 = 最近使用
     std::unordered_map<std::wstring, std::list<std::wstring>::iterator> lruIt;
     std::atomic<uint64_t> generation{0};
-
-    struct Worker {
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
-    };
-    std::vector<Worker> workers;
+    BackgroundThreads threads;
 
     ~Impl() {
         // 先置退出标志：在途 curl 请求经进度回调立即中断，候选循环提前退出
@@ -149,21 +140,7 @@ struct LyricProvider::Impl {
             customLocalIndexBuilding = false;
             customLocalIndexCv.notify_all();
         }
-        for (auto& w : workers) {
-            if (w.thread.joinable())
-                w.thread.join();
-        }
-    }
-
-    // 回收已结束的线程：在每次新请求入口顺手清理，向量规模稳定在并发中的请求数
-    void sweepFinished() {
-        std::erase_if(workers, [](Worker& w) {
-            if (w.done->load()) {
-                w.thread.join();
-                return true;
-            }
-            return false;
-        });
+        threads.stopAndJoin();
     }
 
     // 调用方需已持有 mtx；目录变化或开关变化时丢弃旧索引并异步重建。
@@ -181,11 +158,8 @@ struct LyricProvider::Impl {
         const std::wstring root = qqLocalLyricsDir;
         const std::wstring orderDir = qqLocalLyricOrderDir;
         qqLocalIndexBuilding = true;
-        Worker worker;
-        auto done = worker.done;
         Impl* impl = this;
-        worker.thread = std::thread([impl, root, orderDir, configGeneration, done]() {
-            DoneFlag flag{done};
+        threads.start([impl, root, orderDir, configGeneration](const std::atomic<bool>&) {
             auto index = lyric_detail::buildLocalLyricIndex(root, orderDir);
             std::lock_guard<std::mutex> lk(impl->mtx);
             if (impl->qqLocalConfigGeneration != configGeneration)
@@ -197,7 +171,6 @@ struct LyricProvider::Impl {
                                 root.c_str(), impl->qqLocalIndex->bundles.size());
             impl->qqLocalIndexCv.notify_all();
         });
-        workers.push_back(std::move(worker));
     }
 
     bool acquireLocalIndex(std::shared_ptr<const lyric_detail::LocalLyricIndex>& index) {
@@ -303,11 +276,8 @@ struct LyricProvider::Impl {
         const uint64_t configGeneration = customLocalConfigGeneration;
         const std::wstring root = customLocalLyricsDir;
         customLocalIndexBuilding = true;
-        Worker worker;
-        auto done = worker.done;
         Impl* impl = this;
-        worker.thread = std::thread([impl, root, configGeneration, done]() {
-            DoneFlag flag{done};
+        threads.start([impl, root, configGeneration](const std::atomic<bool>&) {
             auto index = lyric_detail::buildCustomLocalLyricIndex(root);
             std::lock_guard<std::mutex> lk(impl->mtx);
             if (impl->customLocalConfigGeneration != configGeneration)
@@ -319,7 +289,6 @@ struct LyricProvider::Impl {
                                 root.c_str(), impl->customLocalIndex->entries.size());
             impl->customLocalIndexCv.notify_all();
         });
-        workers.push_back(std::move(worker));
     }
 
     bool acquireCustomLocalIndex(
@@ -561,10 +530,11 @@ struct LyricProvider::Impl {
             return false;
         CacheEntry entry;
         if (!loadOverrideFile(path, entry)) {
-            // 只有早期 QQ／网易云保存过无平台前缀的文件；汽水、Spotify、椒盐音乐与 Generic
-            // 从一开始就带前缀，不需要回退到旧命名。
+            // 只有早期 QQ／网易云保存过无平台前缀的文件；汽水、Spotify、椒盐音乐、酷狗音乐与
+            // Generic 从一开始就带前缀，不需要回退到旧命名。
             if (player == SmtcPlayerType::Soda || player == SmtcPlayerType::Spotify ||
-                player == SmtcPlayerType::SaltPlayer || player == SmtcPlayerType::Generic)
+                player == SmtcPlayerType::SaltPlayer ||
+                player_source::usesGenericLyricIdentity(player))
                 return false;
             // 兼容改名前已经存在的无前缀文件；新保存的文件只使用带前缀路径。
             const std::wstring legacyPath = overrideFilePath(key, title, artist, player, true);
@@ -776,10 +746,11 @@ void LyricProvider::requestAsync(const std::wstring& title, const std::wstring& 
                                  OrderPreference order,
                                  const std::wstring& sourceAppUserModelId,
                                  const LyricQueryHint& hint) {
-    // Spotify、椒盐音乐与 Generic 使用带专辑的曲目键走通用多源路径；其它来源沿用 QQ 键。
+    // Spotify、椒盐音乐、酷狗音乐与 Generic 使用带专辑的曲目键走通用多源路径；其它来源沿用
+    // QQ 键。酷狗音乐沿用 Generic 曲目键，只在播放器规则匹配时按酷狗音乐识别。
     const bool sampled = source == RequestSource::Spotify ||
                          source == RequestSource::SaltPlayer ||
-                         source == RequestSource::Generic;
+                         source == RequestSource::KuGou || source == RequestSource::Generic;
     const OrderPreference effectiveOrder =
         order != OrderPreference::Default       ? order
         : source == RequestSource::PreferOnline ? OrderPreference::PreferOnline
@@ -788,6 +759,7 @@ void LyricProvider::requestAsync(const std::wstring& title, const std::wstring& 
     const SmtcPlayerType requestPlayer =
         source == RequestSource::SaltPlayer ? SmtcPlayerType::SaltPlayer
         : source == RequestSource::Spotify  ? SmtcPlayerType::Spotify
+        : source == RequestSource::KuGou    ? SmtcPlayerType::KuGou
         : source == RequestSource::Generic  ? SmtcPlayerType::Generic
                                             : SmtcPlayerType::QQMusic;
     const std::wstring key =
@@ -795,21 +767,19 @@ void LyricProvider::requestAsync(const std::wstring& title, const std::wstring& 
             ? makeSaltPlayerKey(title, artist, album, durationMs)
             : source == RequestSource::Spotify
                   ? makeSpotifyKey(title, artist, album, durationMs)
-                  : source == RequestSource::Generic
+                  : source == RequestSource::KuGou || source == RequestSource::Generic
                         ? makeGenericKey(title, artist, album, durationMs)
                         : makeKey(title, artist, durationMs);
     const uint64_t gen = ++impl_->generation;
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, gen, key, title, artist, album, durationMs,
-                                 cb = std::move(cb), sampled, effectiveOrder, persistOrder, done,
-                                 requestPlayer, sourceAppUserModelId, hint]() mutable {
-        DoneFlag flag{done};
+    impl->threads.start([impl, gen, key, title, artist, album, durationMs, cb = std::move(cb),
+                         sampled, effectiveOrder, persistOrder, requestPlayer,
+                         sourceAppUserModelId, hint](const std::atomic<bool>&) mutable {
         const lyric_detail::LyricRequest request{impl->generation, gen};
         lyric_detail::RequestDiagnosticsScope diagnostics(cb);
         const wchar_t* requestSource = requestPlayer == SmtcPlayerType::SaltPlayer ? L"SaltPlayer"
                                       : requestPlayer == SmtcPlayerType::Spotify   ? L"Spotify"
+                                      : requestPlayer == SmtcPlayerType::KuGou     ? L"KuGou"
                                       : requestPlayer == SmtcPlayerType::Generic   ? L"Generic"
                                                                                    : L"QQ";
         const auto player = requestPlayer;
@@ -952,9 +922,6 @@ void LyricProvider::requestAsync(const std::wstring& title, const std::wstring& 
         if (cb)
             cb(LyricResult{ok, std::move(result), std::move(info), localHit, false, fromCache});
     });
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 void LyricProvider::requestNeteaseAsync(const std::wstring& songId,
@@ -974,12 +941,9 @@ void LyricProvider::requestNeteaseAsync(const std::wstring& songId,
                                             : L"netease|" + songId;
     const uint64_t gen = ++impl_->generation;
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, gen, key, songId, title, artist, album, durationMs,
-                                 cb = std::move(cb), order, persistOrder, done,
-                                 sourceAppUserModelId, hint]() mutable {
-        DoneFlag flag{done};
+    impl->threads.start([impl, gen, key, songId, title, artist, album, durationMs,
+                         cb = std::move(cb), order, persistOrder, sourceAppUserModelId,
+                         hint](const std::atomic<bool>&) mutable {
         const lyric_detail::LyricRequest request{impl->generation, gen};
         lyric_detail::RequestDiagnosticsScope diagnostics(cb);
         const bool customLocalConfigured =
@@ -1099,9 +1063,6 @@ void LyricProvider::requestNeteaseAsync(const std::wstring& songId,
         if (cb)
             cb(LyricResult{ok, std::move(result), std::move(info), localHit, false, fromCache});
     });
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 void LyricProvider::requestOnlineQueryAsync(SmtcPlayerType player, const std::wstring& title,
@@ -1114,7 +1075,8 @@ void LyricProvider::requestOnlineQueryAsync(SmtcPlayerType player, const std::ws
     const std::wstring key =
         player == SmtcPlayerType::SaltPlayer ? makeSaltPlayerKey(title, artist, album, durationMs)
         : player == SmtcPlayerType::Spotify  ? makeSpotifyKey(title, artist, album, durationMs)
-        : player == SmtcPlayerType::Generic  ? makeGenericKey(title, artist, album, durationMs)
+        : player_source::usesGenericLyricIdentity(player)
+            ? makeGenericKey(title, artist, album, durationMs)
         : player == SmtcPlayerType::NetEase
             ? (neteaseSongId.empty()
                    ? L"netease|" + makeKey(title, artist, durationMs) + L'|' + album
@@ -1127,11 +1089,8 @@ void LyricProvider::requestOnlineQueryAsync(SmtcPlayerType player, const std::ws
                         static_cast<long long>(durationMs));
     const uint64_t gen = ++impl_->generation;
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, gen, key, player, album, durationMs, queryTitle,
-                                 queryArtist, cb = std::move(cb), done]() mutable {
-        DoneFlag flag{done};
+    impl->threads.start([impl, gen, key, player, album, durationMs, queryTitle, queryArtist,
+                         cb = std::move(cb)](const std::atomic<bool>&) mutable {
         const lyric_detail::LyricRequest request{impl->generation, gen};
         lyric_detail::RequestDiagnosticsScope diagnostics(cb);
         std::vector<LyricLine> result;
@@ -1154,9 +1113,6 @@ void LyricProvider::requestOnlineQueryAsync(SmtcPlayerType player, const std::ws
         if (cb)
             cb(LyricResult{ok, std::move(result), std::move(info)});
     });
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 std::wstring LyricProvider::makeKey(const std::wstring& title, const std::wstring& artist,
@@ -1205,11 +1161,8 @@ void LyricProvider::searchCandidatesAsync(const std::wstring& title, const std::
     runtime_log::writef(L"[action][manual-search] request title=\"%ls\" artist=\"%ls\"",
                         title.c_str(), artist.c_str());
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, title, artist, cb = std::move(cb), done, player,
-                                 sourceAppUserModelId]() mutable {
-        DoneFlag flag{done};
+    impl->threads.start([impl, title, artist, cb = std::move(cb), player,
+                         sourceAppUserModelId](const std::atomic<bool>&) mutable {
         std::vector<SearchCandidate> result;
         if (impl->isCustomLocalAllowed(player, sourceAppUserModelId))
             result = impl->searchCustomLocalLyrics(title, artist);
@@ -1339,9 +1292,6 @@ void LyricProvider::searchCandidatesAsync(const std::wstring& title, const std::
         if (cb)
             cb(std::move(result));
     });
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 void LyricProvider::requestQqSongInfoAsync(const std::wstring& title,
@@ -1351,27 +1301,21 @@ void LyricProvider::requestQqSongInfoAsync(const std::wstring& title,
     runtime_log::writef(L"[cover][QQ] song-info request title=\"%ls\" artist=\"%ls\" "
                         L"duration=%lldms",
                         title.c_str(), artist.c_str(), static_cast<long long>(durationMs));
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread(
-        [title, artist, durationMs, cb = std::move(cb), done]() mutable {
-            DoneFlag flag{done};
-            SongInfo info;
-            CURL* curl = curl_easy_init();
-            if (curl) {
-                lyric_detail::fillQqSongInfo(curl, title, artist, durationMs, info);
-                curl_easy_cleanup(curl);
-            }
-            runtime_log::writef(L"[cover][QQ] song-info result title=\"%ls\" artist=\"%ls\" "
-                                L"albummid=%ls",
-                                title.c_str(), artist.c_str(),
-                                info.albummid.empty() ? L"(empty)" : info.albummid.c_str());
-            if (cb)
-                cb(info);
-        });
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
+    impl_->threads.start([title, artist, durationMs, cb = std::move(cb)](
+                             const std::atomic<bool>&) mutable {
+        SongInfo info;
+        CURL* curl = curl_easy_init();
+        if (curl) {
+            lyric_detail::fillQqSongInfo(curl, title, artist, durationMs, info);
+            curl_easy_cleanup(curl);
+        }
+        runtime_log::writef(L"[cover][QQ] song-info result title=\"%ls\" artist=\"%ls\" "
+                            L"albummid=%ls",
+                            title.c_str(), artist.c_str(),
+                            info.albummid.empty() ? L"(empty)" : info.albummid.c_str());
+        if (cb)
+            cb(info);
+    });
 }
 
 void LyricProvider::fetchLyricAsync(const SearchCandidate& cand, FetchCallback cb,
@@ -1379,10 +1323,8 @@ void LyricProvider::fetchLyricAsync(const SearchCandidate& cand, FetchCallback c
     runtime_log::writef(L"[action][manual-search] preview name=\"%ls\" artist=\"%ls\" "
                         L"source=%d",
                         cand.name.c_str(), cand.singer.c_str(), static_cast<int>(cand.source));
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([cand, cb = std::move(cb), done, playbackDurationMs]() mutable {
-        DoneFlag flag{done};
+    impl_->threads.start([cand, cb = std::move(cb), playbackDurationMs](
+                             const std::atomic<bool>&) mutable {
         if (cand.source == LyricSource::LocalLrc || cand.source == LyricSource::LocalAudio) {
             std::vector<LyricLine> lines;
             SongInfo info;
@@ -1471,9 +1413,6 @@ void LyricProvider::fetchLyricAsync(const SearchCandidate& cand, FetchCallback c
         if (cb)
             cb(ok, std::move(lines), info);
     });
-    std::lock_guard<std::mutex> lk(impl_->mtx);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 void LyricProvider::requestSodaAsync(const std::wstring& title, const std::wstring& artist,
@@ -1484,12 +1423,9 @@ void LyricProvider::requestSodaAsync(const std::wstring& title, const std::wstri
     const std::wstring key = L"soda|" + makeKey(title, artist, durationMs);
     const uint64_t gen = ++impl_->generation;
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, gen, key, title, artist, album, durationMs,
-                                 cb = std::move(cb), order, persistOrder, done,
-                                 sourceAppUserModelId, hint]() mutable {
-        DoneFlag flag{done};
+    impl->threads.start([impl, gen, key, title, artist, album, durationMs, cb = std::move(cb),
+                         order, persistOrder, sourceAppUserModelId,
+                         hint](const std::atomic<bool>&) mutable {
         const lyric_detail::LyricRequest request{impl->generation, gen};
         lyric_detail::RequestDiagnosticsScope diagnostics(cb);
         const bool customLocalConfigured =
@@ -1587,9 +1523,6 @@ void LyricProvider::requestSodaAsync(const std::wstring& title, const std::wstri
         if (!request.cancelled() && cb)
             cb(std::move(ready));
     });
-    std::lock_guard<std::mutex> lock(impl_->mtx);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 void LyricProvider::setManualOverride(const std::wstring& title, const std::wstring& artist,
@@ -1601,7 +1534,8 @@ void LyricProvider::setManualOverride(const std::wstring& title, const std::wstr
         player == SmtcPlayerType::SaltPlayer
             ? makeSaltPlayerKey(title, artist, album, durationMs)
             : player == SmtcPlayerType::Spotify ? makeSpotifyKey(title, artist, album, durationMs)
-            : player == SmtcPlayerType::Generic ? makeGenericKey(title, artist, album, durationMs)
+            : player_source::usesGenericLyricIdentity(player)
+                ? makeGenericKey(title, artist, album, durationMs)
             : player == SmtcPlayerType::NetEase ? L"netease|" + info.neteaseSongId
             : (player == SmtcPlayerType::Soda ? L"soda|" : L"") + makeKey(title, artist, durationMs);
     auto& stored = impl_->manualOverrides[key]; // 同一首歌重复手动选择时覆盖旧记录
@@ -1654,7 +1588,6 @@ void LyricProvider::setQqLocalLyricsConfig(bool enabled, const std::wstring& dir
     impl_->qqLocalLyricsEnabled = enabled;
     impl_->qqLocalLyricsDir = dir;
     ++impl_->generation;
-    impl_->sweepFinished();
     impl_->rebuildLocalIndexLocked();
 }
 
@@ -1673,7 +1606,6 @@ void LyricProvider::setCustomLocalLyricsConfig(bool enabled, const std::wstring&
     impl_->customLocalLyricsEnabled = enabled;
     impl_->customLocalLyricsDir = dir;
     ++impl_->generation;
-    impl_->sweepFinished();
     impl_->rebuildCustomLocalIndexLocked();
 }
 

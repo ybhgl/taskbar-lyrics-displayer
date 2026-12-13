@@ -1,4 +1,5 @@
 #include "graphics/bitmap_renderer.h"
+#include "graphics/text_rendering.h"
 
 #pragma comment(lib, "msimg32.lib") // AlphaBlend（compositeTo）
 
@@ -12,10 +13,17 @@ bool BitmapRenderer::initialize() {
     return createFactories();
 }
 
-void BitmapRenderer::setDpi(UINT dpi) {
+void BitmapRenderer::setWindowDpi(HWND hwnd, UINT dpi) {
     dpi_ = dpi;
     if (rt_)
         rt_->SetDpi(static_cast<float>(dpi), static_cast<float>(dpi));
+    // 内存 DC 无法反推出目标显示器，同 DPI 跨屏时也要更新文字参数。
+    const HMONITOR monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    if (monitor != textMonitor_) {
+        textMonitor_ = monitor;
+        if (rt_)
+            graphics::configureTextRendering(rt_, dwrite_, monitor);
+    }
 }
 
 bool BitmapRenderer::createFactories() {
@@ -62,6 +70,8 @@ bool BitmapRenderer::createRenderTarget() {
         return false;
     }
     rt_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+    if (textMonitor_)
+        graphics::configureTextRendering(rt_, dwrite_, textMonitor_);
     rtBound_ = false;
     return true;
 }

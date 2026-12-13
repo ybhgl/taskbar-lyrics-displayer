@@ -1968,6 +1968,22 @@ void ManualSearchDialog::setAiServices(ManualSearchAiServices services) {
     impl_->ai = std::move(services);
 }
 
+void ManualSearchDialog::syncAiSettings() {
+    if (!impl_->hwnd)
+        return;
+    impl_->layout();
+    impl_->surface.invalidate();
+}
+
+void ManualSearchDialog::cancelAiRequests(bool secondary, bool trackMatch) {
+    if (secondary)
+        impl_->cancelAiSecondary();
+    if (trackMatch)
+        impl_->cancelAiFill();
+    if (impl_->hwnd)
+        impl_->surface.invalidate();
+}
+
 void ManualSearchDialog::setPlaybackPosition(int64_t positionMs) {
     impl_->playbackPositionMs = positionMs;
     if (impl_->preview.setPosition(positionMs) && impl_->hwnd)

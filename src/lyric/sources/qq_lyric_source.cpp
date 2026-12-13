@@ -44,36 +44,41 @@ bool searchQqSongs(CURL* curl, const std::wstring& query, std::vector<QqCandidat
     std::string body;
     if (!httpGet(curl, url, "https://y.qq.com/", body))
         return false;
-    auto j = nlohmann::json::parse(body, nullptr, false);
-    if (j.is_discarded())
-        return false;
-    auto& list = j["data"]["song"]["list"];
-    if (!list.is_array())
-        return false;
-    for (auto& s : list) {
-        QqCandidate c;
-        c.songmid = s.value("mid", s.value("songmid", ""));
-        if (s.contains("id"))
-            c.songid = jsonString(s["id"]);
-        if (c.songid.empty() && s.contains("songid"))
-            c.songid = jsonString(s["songid"]);
-        c.albummid = s.value("album", nlohmann::json::object())
-                         .value("mid", s.value("albummid", ""));
-        c.name = toWide(s.value("name", s.value("songname", "")));
-        std::wstring singers;
-        if (s["singer"].is_array()) {
-            for (auto& sg : s["singer"]) {
-                if (!singers.empty())
-                    singers += L'/';
-                singers += toWide(sg.value("name", ""));
+    try {
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (j.is_discarded())
+            return false;
+        auto& list = j["data"]["song"]["list"];
+        if (!list.is_array())
+            return false;
+        for (auto& s : list) {
+            QqCandidate c;
+            c.songmid = s.value("mid", s.value("songmid", ""));
+            if (s.contains("id"))
+                c.songid = jsonString(s["id"]);
+            if (c.songid.empty() && s.contains("songid"))
+                c.songid = jsonString(s["songid"]);
+            c.albummid = s.value("album", nlohmann::json::object())
+                             .value("mid", s.value("albummid", ""));
+            c.name = toWide(s.value("name", s.value("songname", "")));
+            std::wstring singers;
+            if (s["singer"].is_array()) {
+                for (auto& sg : s["singer"]) {
+                    if (!singers.empty())
+                        singers += L'/';
+                    singers += toWide(sg.value("name", ""));
+                }
             }
+            c.singer = singers;
+            c.intervalMs = static_cast<int64_t>(s.value("interval", 0)) * 1000;
+            if (!c.songmid.empty() || !c.songid.empty())
+                out.push_back(std::move(c));
         }
-        c.singer = singers;
-        c.intervalMs = static_cast<int64_t>(s.value("interval", 0)) * 1000;
-        if (!c.songmid.empty() || !c.songid.empty())
-            out.push_back(std::move(c));
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        out.clear();
+        return false;
     }
-    return true;
 }
 
 std::vector<std::pair<int, const QqCandidate*>> rankQqCandidates(
@@ -112,15 +117,22 @@ bool downloadQqLrc(CURL* curl, const std::string& songmid, std::vector<LyricLine
     if (!httpGet(curl, url, "https://y.qq.com/portal/player.html", body))
         return false;
 
-    auto j = nlohmann::json::parse(body, nullptr, false);
-    if (j.is_discarded() || j.value("retcode", -1) != 0)
+    std::string lrc;
+    std::string trans;
+    std::string roma;
+    try {
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (j.is_discarded() || j.value("retcode", -1) != 0)
+            return false;
+        lrc = base64Decode(j.value("lyric", std::string()));
+        trans = base64Decode(j.value("trans", std::string()));
+        roma = base64Decode(j.value("roma", std::string()));
+    } catch (const nlohmann::json::exception&) {
         return false;
-    const std::string lrc = base64Decode(j.value("lyric", std::string()));
+    }
     if (lrc.empty())
         return false;
     out = parseLrcText(lrc);
-    const std::string trans = base64Decode(j.value("trans", std::string()));
-    const std::string roma = base64Decode(j.value("roma", std::string()));
     if (!trans.empty())
         attachSecondary(out, parseLrcText(trans), true);
     if (!roma.empty())

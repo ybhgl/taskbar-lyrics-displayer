@@ -161,7 +161,14 @@ TEST_CASE("media_popup_layout.idle_and_media_geometry_and_scroll_bounds") {
     EXPECT_TRUE(media.buttons[0].left < media.buttons[1].left);
     EXPECT_TRUE(media.buttons[1].left < media.buttons[2].left);
     EXPECT_TRUE(media.buttons[2].left < media.buttons[3].left);
+    // 歌词面板按钮在上一首左侧，与播放模式键以播放键为轴对称。
+    EXPECT_TRUE(media.lyricButton.right < media.buttons[0].left);
+    EXPECT_NEAR(160.0f - media.lyricButton.right, media.buttons[3].left - 160.0f, 1e-4);
     EXPECT_TRUE(media.track.right > media.track.left);
+    // 关闭伴听宠物后标题与歌手延伸到宠物座位。
+    const auto noPet = mediaPageLayout(320.0f, 0.0f, true, true, false);
+    EXPECT_TRUE(noPet.title.right > media.title.right);
+    EXPECT_NEAR(noPet.artist.right, noPet.title.right, 1e-4);
 }
 
 TEST_CASE("settings_sections.resource_monitor_toggle_preserves_idle_text_preferences") {
@@ -255,6 +262,7 @@ TEST_CASE("settings_sections.search_and_interdependent_row_states") {
     sections.state.doubleLineLyrics = true;
     sections.state.secondaryEnabled = true;
     sections.state.compactTaskbar = true;
+    sections.state.editingMonitorDoubleLineEditable = false; // 由应用层按小任务栏推导
     sections.create();
 
     // 背景波浪激活时，播放进度背景被禁用
@@ -262,14 +270,17 @@ TEST_CASE("settings_sections.search_and_interdependent_row_states") {
     EXPECT_TRUE(progressBg != nullptr);
     EXPECT_FALSE(progressBg->enabled);
 
-    // 小任务栏下临时停用双行歌词与辅助歌词开关，但保留其勾选偏好
+    // 小任务栏下双行歌词显示为关闭并置灰，保存的偏好不变；翻译与罗马音为全局配置，
+    // 仍可调整，只提示暂停
     const auto* doubleLine = sections.findRow(settings_ui::kIdDoubleLine);
     const auto* secondaryOn = sections.findRow(settings_ui::kIdSecondaryOn);
     EXPECT_TRUE(doubleLine != nullptr && secondaryOn != nullptr);
-    EXPECT_TRUE(doubleLine->checked);
+    EXPECT_FALSE(doubleLine->checked);
     EXPECT_FALSE(doubleLine->enabled);
+    EXPECT_TRUE(sections.state.doubleLineLyrics);
     EXPECT_TRUE(secondaryOn->checked);
-    EXPECT_FALSE(secondaryOn->enabled);
+    EXPECT_TRUE(secondaryOn->enabled);
+    EXPECT_TRUE(secondaryOn->showHint);
 
     // 未配置滴答清单 API 口令时点击开启开关，保持未勾选状态并将请求转发给回调
     bool tickTickRequested = false;
@@ -377,6 +388,9 @@ TEST_CASE("settings_sections.disabled_row_reasons") {
     const auto cardTrigger = reasons.disabledReason(settings_ui::kIdFloatingCardTrigger);
     EXPECT_TRUE(cardTrigger.size() > 2u);
     EXPECT_EQ(cardTrigger[1].rowId, settings_ui::kIdHoverControlStyle);
+    EXPECT_FALSE(reasons.findRow(settings_ui::kIdFloatingCardLyricPanel)->enabled);
+    EXPECT_EQ(reasons.disabledReason(settings_ui::kIdFloatingCardLyricPanel)[1].rowId,
+              settings_ui::kIdHoverControls);
     EXPECT_TRUE(reasons.disabledReason(settings_ui::kIdSongInfo).empty());
 
     auto minimalState = reasons.state;
@@ -386,6 +400,8 @@ TEST_CASE("settings_sections.disabled_row_reasons") {
     EXPECT_EQ(simulate.size(), 3u);
     EXPECT_EQ(simulate[1].rowId, settings_ui::kIdRenderMode);
     EXPECT_EQ(reasons.disabledReason(settings_ui::kIdFloatingCardTrigger)[1].rowId,
+              settings_ui::kIdRenderMode);
+    EXPECT_EQ(reasons.disabledReason(settings_ui::kIdFloatingCardLyricPanel)[1].rowId,
               settings_ui::kIdRenderMode);
 }
 
@@ -508,15 +524,16 @@ TEST_CASE("lyric_section.dynamic_source_order_preview") {
     const auto* preview = sections.findRow(settings_ui::kIdLyricSourceOrderPreview);
     EXPECT_TRUE(preview != nullptr);
     EXPECT_EQ(preview->kind, settings_ui::ControlKind::Info);
-    EXPECT_EQ(preview->infoLines.size(), 6u);
+    EXPECT_EQ(preview->infoLines.size(), 7u);
 
     // 默认状态：QQ 音乐为 手动搜索 -> 在线歌词；其他通用播放器呈弱化未开启状态
     EXPECT_EQ(preview->infoLines[0].label, L"QQ 音乐");
     EXPECT_EQ(preview->infoLines[0].steps.size(), 2u);
     EXPECT_EQ(preview->infoLines[0].steps[0].text, L"手动搜索");
     EXPECT_EQ(preview->infoLines[0].steps[1].text, L"在线歌词");
-    EXPECT_TRUE(preview->infoLines[5].muted);
-    EXPECT_TRUE(preview->infoLines[5].label.find(L"未开启") != std::wstring::npos);
+    EXPECT_EQ(preview->infoLines[5].label, L"酷狗音乐");
+    EXPECT_TRUE(preview->infoLines[6].muted);
+    EXPECT_TRUE(preview->infoLines[6].label.find(L"未开启") != std::wstring::npos);
 
     // 开启 QQ 音乐本地歌词（未选目录）：立即出现弱化态“QQ 本地（未选目录）”
     sections.onCommand(settings_ui::kIdQqLocalLyricsEnabled);
@@ -538,8 +555,9 @@ TEST_CASE("lyric_section.dynamic_source_order_preview") {
     EXPECT_EQ(preview->infoLines[0].steps[2].text, L"QQ 本地歌词");
     EXPECT_EQ(preview->infoLines[0].steps[2].tone, settings_ui::InfoBadgeTone::AccentSoft);
     EXPECT_EQ(preview->infoLines[1].steps.size(), 3u); // 网易云：手动 -> 自定义本地 -> 在线（网易云优先）
-    EXPECT_FALSE(preview->infoLines[5].muted);
-    EXPECT_EQ(preview->infoLines[5].steps.size(), 3u);
+    EXPECT_EQ(preview->infoLines[5].steps.size(), 3u); // 酷狗：手动 -> 自定义本地 -> 在线
+    EXPECT_FALSE(preview->infoLines[6].muted);
+    EXPECT_EQ(preview->infoLines[6].steps.size(), 3u);
 
     // 切换为“仅指定播放器”（仅指定椒盐音乐与 foobar2000）：仅对应条目保留自定义本地节点
     s.customLocalLyricsScope = 1;
@@ -556,8 +574,9 @@ TEST_CASE("lyric_section.dynamic_source_order_preview") {
     EXPECT_EQ(preview->infoLines[1].steps.size(), 2u); // 网易云：手动 -> 在线（网易云优先）
     EXPECT_EQ(preview->infoLines[4].steps.size(), 3u); // 椒盐：手动 -> 自定义本地 -> 在线
     EXPECT_EQ(preview->infoLines[4].steps[1].text, L"自定义本地");
-    EXPECT_EQ(preview->infoLines[5].steps.size(), 3u); // 通用：手动 -> 自定义本地（已指定） -> 在线
-    EXPECT_EQ(preview->infoLines[5].steps[1].text, L"自定义本地（已指定）");
+    EXPECT_EQ(preview->infoLines[5].steps.size(), 2u); // 酷狗：手动 -> 在线
+    EXPECT_EQ(preview->infoLines[6].steps.size(), 3u); // 通用：手动 -> 自定义本地（已指定） -> 在线
+    EXPECT_EQ(preview->infoLines[6].steps[1].text, L"自定义本地（已指定）");
 }
 
 TEST_CASE("settings_sections.monitor_scope_and_ai_easter_eggs_sync") {
@@ -610,6 +629,10 @@ TEST_CASE("settings_sections.monitor_scope_and_ai_easter_eggs_sync") {
     EXPECT_TRUE(easterEggs->enabled);
     floatingStyle->selected = 1;
     sections.onCommand(settings_ui::kIdFloatingStyle);
+    // 可用态由应用层统一计算后推回设置页：模拟切到胶囊后的同步。
+    auto capsule = sections.state;
+    capsule.editingMonitorEasterEggsAvailable = false;
+    sections.update(capsule);
     EXPECT_FALSE(easterEggs->enabled);
     EXPECT_TRUE(easterEggs->checked);
     EXPECT_FALSE(stardust->enabled);
@@ -627,6 +650,9 @@ TEST_CASE("settings_sections.monitor_scope_and_ai_easter_eggs_sync") {
 
     floatingStyle->selected = 0;
     sections.onCommand(settings_ui::kIdFloatingStyle);
+    auto lyricBar = sections.state;
+    lyricBar.editingMonitorEasterEggsAvailable = true;
+    sections.update(lyricBar);
     EXPECT_TRUE(easterEggs->enabled);
 
     // 关闭 AI 总开关时禁用原因指向总开关行

@@ -130,7 +130,7 @@ ID2D1DCRenderTarget* LayeredChild::beginFrame(float* wDip, float* hDip) {
     if (!renderer_.initialize())
         return nullptr;
     UINT dpi = GetDpiForWindow(hwnd_);
-    renderer_.setDpi(dpi);
+    renderer_.setWindowDpi(hwnd_, dpi);
     if (!renderer_.bindDC(w, h))
         return nullptr;
     auto* rt = renderer_.renderTarget();

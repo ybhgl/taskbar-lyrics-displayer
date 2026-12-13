@@ -34,6 +34,7 @@ struct TaskbarAppearance {
     IdleQuoteBackgroundScope idleQuoteBackgroundScope{};
     bool floatingCardFollowAlbum{};
     bool floatingCardAutoTextContrast{};
+    bool floatingCardLyricPanel{};
     AlbumCoverEffect albumCoverEffect{};
     SpectrumStyle spectrumStyle{};
     struct SpectrumColor {
@@ -64,15 +65,17 @@ struct TaskbarAppearance {
     int embeddedWidthPercent = kEmbeddedLengthPercentDefault;
     int embeddedVerticalLengthPercent = kEmbeddedLengthPercentDefault;
     bool albumCoverVisible{};
-    // Dock/沉浸任务栏与媒体卡片是否显示桌宠。
-    bool dockPetVisible{};
     bool songTransitionEnabled = true;
+    SongTransitionStyle songTransitionStyle = SongTransitionStyle::Slide;
     bool platformIconVisible{};
     bool contextMenuEnabled{};
+    bool petVisible = false;
     struct FontColors {
         COLORREF played{};
         COLORREF unplayed{};
         int unplayedAlphaPct{};
+        COLORREF secondary{};
+        bool secondaryCustomized{};
         bool operator==(const FontColors&) const = default;
     } fontColors;
     bool fontGlow{};

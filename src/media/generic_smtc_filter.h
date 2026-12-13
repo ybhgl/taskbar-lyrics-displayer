@@ -31,6 +31,12 @@ struct GenericSmtcAppRule {
     unsigned int iconHeight = 0;
 };
 
+// 点击专辑封面时改为运行指定程序的播放器规则；player 沿用播放器规则的匹配方式。
+struct PlayerOpenRule {
+    GenericSmtcAppRule player;
+    std::wstring programPath;
+};
+
 struct GenericSmtcFilterConfig {
     bool enabled = false;
     GenericSmtcFilterMode mode = GenericSmtcFilterMode::All;

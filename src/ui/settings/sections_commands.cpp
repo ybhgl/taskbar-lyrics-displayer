@@ -92,7 +92,7 @@ bool SettingsSections::onIdleCommand(int id, Row* row, int option) {
         state.idleQuoteBackground = row->selected;
         if (actions.onIdleQuoteBackground)
             actions.onIdleQuoteBackground(row->selected);
-        updateIdleRowsEnabled();
+        updateCoverBackgroundRowsEnabled();
         break;
     case kIdIdleQuoteBackgroundScope:
         state.idleQuoteBackgroundScope = row->selected;
@@ -149,7 +149,7 @@ bool SettingsSections::onSpectrumCommand(int id, Row* row) {
                                findRow(kIdSpectrumBackground)->checked;
         if (actions.onSpectrum)
             actions.onSpectrum(row->checked);
-        updateProgressBackgroundRowsEnabled();
+        updateCoverBackgroundRowsEnabled();
         break;
     case kIdSpectrumColorMode:
         row->selected = std::clamp(row->selected, 0, 2);
@@ -169,7 +169,7 @@ bool SettingsSections::onSpectrumCommand(int id, Row* row) {
                                findRow(kIdSpectrumBackground)->checked;
         if (actions.onSpectrumStyle)
             actions.onSpectrumStyle(row->selected);
-        updateProgressBackgroundRowsEnabled();
+        updateCoverBackgroundRowsEnabled();
         break;
     case kIdSpectrumEffectFirst:
     case kIdSpectrumEffectFirst + 1:
@@ -190,9 +190,10 @@ bool SettingsSections::onSpectrumCommand(int id, Row* row) {
             opacity->enabled = row->checked && spectrumBackgroundAvailable();
         if (actions.onSpectrumBackground)
             actions.onSpectrumBackground(row->checked);
-        updateProgressBackgroundRowsEnabled();
+        updateCoverBackgroundRowsEnabled();
         break;
     case kIdSpectrumOpacity:
+        state.spectrumOpacity = row->value;
         if (actions.onSpectrumOpacity)
             actions.onSpectrumOpacity(row->value);
         break;
@@ -252,6 +253,7 @@ bool SettingsSections::onSongToastCommand(int id, Row* row) {
             actions.onSongToastEnabled(row->checked);
         break;
     case kIdSongToastDuration:
+        state.songToastDurationSec = row->value;
         if (actions.onSongToastDuration)
             actions.onSongToastDuration(row->value);
         break;
@@ -366,10 +368,7 @@ void SettingsSections::handleCommand(int id, int option) {
         row->checked = !row->checked;
         if (actions.onAlbumCoverVisible)
             actions.onAlbumCoverVisible(row->checked);
-        if (auto* effect = findRow(kIdCoverEffect))
-            effect->enabled = row->checked && !minimalModeActive();
-        if (auto* platformIcon = findRow(kIdPlatformIcon))
-            platformIcon->enabled = row->checked;
+        updateCoverBackgroundRowsEnabled();
         break;
     case kIdPlatformIcon:
         row->checked = !row->checked;
@@ -400,20 +399,51 @@ void SettingsSections::handleCommand(int id, int option) {
             actions.onAddGenericSmtcApp();
         }
         break;
+    case kIdPlayerOpenRules:
+        if (option >= 0) {
+            if (static_cast<size_t>(option) < state.playerOpenRules.size() &&
+                actions.onRemovePlayerOpenRule)
+                actions.onRemovePlayerOpenRule(option);
+        } else if (state.playerOpenRules.size() < kMaxGenericSmtcRules &&
+                   actions.onAddPlayerOpenRule) {
+            actions.onAddPlayerOpenRule();
+        }
+        break;
+    case kIdPlugins: {
+        const bool toggle = option >= kPluginToggleOptionBase;
+        const int index = toggle ? option - kPluginToggleOptionBase : option;
+        if (index < 0 || static_cast<size_t>(index) >= state.plugins.size())
+            break;
+        auto& plugin = state.plugins[static_cast<size_t>(index)];
+        if (toggle) {
+            if (!pluginToggleEnabled(plugin))
+                break;
+            plugin.enabled = !plugin.enabled;
+            if (actions.onPluginEnabled)
+                actions.onPluginEnabled(plugin.id, plugin.enabled);
+        } else if (pluginActionEnabled(plugin)) {
+            const auto& action = plugin.installed ? actions.onUninstallPlugin
+                                                  : actions.onInstallPlugin;
+            if (action)
+                action(plugin.id);
+        }
+        break;
+    }
     case kIdCoverEffect:
         if (actions.onCoverEffect)
             actions.onCoverEffect(static_cast<AlbumCoverEffect>(
-                std::clamp(row->selected, 0, static_cast<int>(AlbumCoverEffect::Stack))));
-        break;
-    case kIdDockPetVisible:
-        row->checked = !row->checked;
-        if (actions.onDockPetVisible)
-            actions.onDockPetVisible(row->checked);
+                std::clamp(row->selected, 0, static_cast<int>(AlbumCoverEffect::Progress))));
         break;
     case kIdTaskbarContextMenu:
         row->checked = !row->checked;
         if (actions.onTaskbarContextMenu)
             actions.onTaskbarContextMenu(row->checked);
+        break;
+    case kIdPetVisible:
+        row->checked = !row->checked;
+        state.petVisible = row->checked;
+        if (actions.onPetVisible)
+            actions.onPetVisible(row->checked);
         break;
     case kIdTaskbarViewMode:
         if ((row->selected == 0 && !state.editingMonitorHasTaskbar) ||
@@ -432,8 +462,15 @@ void SettingsSections::handleCommand(int id, int option) {
     case kIdSongTransitionEnabled:
         row->checked = !row->checked;
         state.songTransitionEnabled = row->checked;
+        if (auto* style = findRow(kIdSongTransitionStyle))
+            style->enabled = row->checked;
         if (actions.onSongTransitionEnabled)
             actions.onSongTransitionEnabled(row->checked);
+        break;
+    case kIdSongTransitionStyle:
+        state.songTransitionStyle = std::clamp(row->selected, 0, 4);
+        if (actions.onSongTransitionStyle)
+            actions.onSongTransitionStyle(state.songTransitionStyle);
         break;
     case kIdTaskbarMonitor:
         if (state.multiMonitorConnected && actions.onChooseTaskbarMonitor)
@@ -462,7 +499,7 @@ void SettingsSections::handleCommand(int id, int option) {
             actions.onAppBarEdge(state.appBarEdge);
         break;
     case kIdFloatingStyle:
-        state.floatingStyle = std::clamp(row->selected, 0, 1);
+        state.floatingStyle = std::clamp(row->selected, 0, 2);
         updateImmersiveRowsEnabled();
         settings_ui::updateLyricRows(rows[kLyricsPage], state);
         settings_ui::updateAiRows(rows[kAiPage], state);
@@ -473,6 +510,72 @@ void SettingsSections::handleCommand(int id, int option) {
         state.floatingBarScale = row->value;
         if (actions.onFloatingBarScale)
             actions.onFloatingBarScale(row->value);
+        break;
+    case kIdFloatingBarSecondaryScale:
+        state.floatingBarSecondaryScale = row->value;
+        if (actions.onFloatingBarSecondaryScale)
+            actions.onFloatingBarSecondaryScale(row->value);
+        break;
+    case kIdFloatingBarSecondaryEffects:
+        row->checked = !row->checked;
+        state.floatingBarSecondaryEffects = row->checked;
+        if (actions.onFloatingBarSecondaryEffects)
+            actions.onFloatingBarSecondaryEffects(row->checked);
+        break;
+    case kIdFloatingPanelScale:
+        state.floatingPanelScale = row->value;
+        if (actions.onFloatingPanelScale)
+            actions.onFloatingPanelScale(row->value);
+        break;
+    case kIdFloatingPanelLines:
+        state.floatingPanelLines = row->value;
+        if (actions.onFloatingPanelLines)
+            actions.onFloatingPanelLines(row->value);
+        break;
+    case kIdFloatingPanelArrangement:
+        state.floatingPanelArrangement = std::clamp(row->selected, 0, 1);
+        updateImmersiveRowsEnabled();
+        settings_ui::updateLyricRows(rows[kLyricsPage], state);
+        if (actions.onFloatingPanelArrangement)
+            actions.onFloatingPanelArrangement(state.floatingPanelArrangement);
+        break;
+    case kIdFloatingPanelControls:
+        row->checked = !row->checked;
+        state.floatingPanelControls = row->checked;
+        if (actions.onFloatingPanelControls)
+            actions.onFloatingPanelControls(row->checked);
+        break;
+    case kIdFloatingPanelFanCurvature:
+        state.floatingPanelFanCurvature = row->value;
+        if (actions.onFloatingPanelFanCurvature)
+            actions.onFloatingPanelFanCurvature(row->value);
+        break;
+    case kIdFloatingPanelTiltPreset: {
+        // 预设只是一次性套用角度，不保留选中态；实际角度以下方滑块为准。
+        const int preset = row->selected;
+        row->selected = -1;
+        if (preset < 0 || static_cast<size_t>(preset) >= kFloatingPanelTiltPresets.size())
+            break;
+        const auto tilt = kFloatingPanelTiltPresets[static_cast<size_t>(preset)];
+        state.floatingPanelPitch = tilt.pitch;
+        state.floatingPanelYaw = tilt.yaw;
+        if (auto* yaw = findRow(kIdFloatingPanelYaw))
+            yaw->value = tilt.yaw;
+        if (auto* pitch = findRow(kIdFloatingPanelPitch))
+            pitch->value = tilt.pitch;
+        if (actions.onFloatingPanelTiltPreset)
+            actions.onFloatingPanelTiltPreset(preset);
+        break;
+    }
+    case kIdFloatingPanelYaw:
+        state.floatingPanelYaw = row->value;
+        if (actions.onFloatingPanelYaw)
+            actions.onFloatingPanelYaw(row->value);
+        break;
+    case kIdFloatingPanelPitch:
+        state.floatingPanelPitch = row->value;
+        if (actions.onFloatingPanelPitch)
+            actions.onFloatingPanelPitch(row->value);
         break;
     case kIdEmbeddedLength:
         (state.editingMonitorVertical ? state.embeddedVerticalLengthPercent
@@ -533,10 +636,12 @@ void SettingsSections::handleCommand(int id, int option) {
             actions.onDockBackgroundAdjustment(state.dockBackgroundAdjustment);
         break;
     case kIdImmersiveBackgroundBlur:
+        state.immersiveBackgroundBlur = row->value;
         if (actions.onImmersiveBackgroundBlur)
             actions.onImmersiveBackgroundBlur(row->value);
         break;
     case kIdDockBackgroundBlur:
+        state.dockBackgroundBlur = row->value;
         if (actions.onDockBackgroundBlur)
             actions.onDockBackgroundBlur(row->value);
         break;
@@ -611,22 +716,25 @@ void SettingsSections::handleCommand(int id, int option) {
             actions.onDockResourceHideLabels(row->checked);
         break;
     case kIdTaskbarBackground:
-        if (auto* opacity = findRow(kIdCoverBackgroundOpacity))
-            opacity->enabled = row->selected == 1;
+        state.taskbarBackground = row->selected;
+        updateCoverBackgroundRowsEnabled();
+        updateImmersiveRowsEnabled();
         if (actions.onTaskbarBackground)
             actions.onTaskbarBackground(row->selected);
         break;
     case kIdCoverBackgroundOpacity:
+        state.coverBackgroundOpacity = row->value;
         if (actions.onCoverBackgroundOpacity)
             actions.onCoverBackgroundOpacity(row->value);
         break;
     case kIdProgressBackground:
         row->checked = !row->checked;
-        updateProgressBackgroundRowsEnabled();
+        updateCoverBackgroundRowsEnabled();
         if (actions.onProgressBackground)
             actions.onProgressBackground(row->checked);
         break;
     case kIdProgressBackgroundOpacity:
+        state.progressBackgroundOpacity = row->value;
         if (actions.onProgressBackgroundOpacity)
             actions.onProgressBackgroundOpacity(row->value);
         break;
@@ -650,6 +758,18 @@ void SettingsSections::handleCommand(int id, int option) {
         state.inlineControlDisplayMode = std::clamp(row->selected, 0, 1);
         if (actions.onInlineControlDisplayMode)
             actions.onInlineControlDisplayMode(state.inlineControlDisplayMode);
+        break;
+    case kIdShowOtherAppVolumes:
+        row->checked = !row->checked;
+        state.showOtherAppVolumes = row->checked;
+        if (actions.onShowOtherAppVolumes)
+            actions.onShowOtherAppVolumes(row->checked);
+        break;
+    case kIdFloatingCardLyricPanel:
+        row->checked = !row->checked;
+        state.floatingCardLyricPanel = row->checked;
+        if (actions.onFloatingCardLyricPanel)
+            actions.onFloatingCardLyricPanel(row->checked);
         break;
     case kIdTaskbarTheme:
         if (actions.onTaskbarTheme)

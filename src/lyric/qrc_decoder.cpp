@@ -1,5 +1,6 @@
 #include "qrc_decoder.h"
 #include "qrc_des.h"
+#include "util/text_encoding.h"
 
 #include <algorithm>
 #include <cctype>
@@ -12,14 +13,7 @@
 
 namespace {
 
-std::wstring toWide(const std::string& s) {
-    if (s.empty()) return {};
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0) return {};
-    std::wstring result(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), result.data(), n);
-    return result;
-}
+using text_encoding::toWide;
 
 int hexValue(char ch) {
     if (ch >= '0' && ch <= '9') return ch - '0';
@@ -192,9 +186,11 @@ bool parseQrc(const std::string& content, std::vector<LyricLine>& out) {
 
         std::vector<LyricChar> chars;
         std::wstring lineText;
+        // pos 是当前逐字文本的起点；search 用于跳过正文里不是时间戳的半角括号。
         size_t pos = close + 1;
-        while (pos < raw.size()) {
-            size_t open = raw.find('(', pos);
+        size_t search = pos;
+        while (search < raw.size()) {
+            size_t open = raw.find('(', search);
             if (open == std::string::npos)
                 break;
             size_t tokenComma = raw.find(',', open + 1);
@@ -204,14 +200,17 @@ bool parseQrc(const std::string& content, std::vector<LyricLine>& out) {
             int64_t start = 0;
             int64_t duration = 0;
             if (!parseNumber(raw, open + 1, tokenComma, start) ||
-                !parseNumber(raw, tokenComma + 1, end, duration))
-                break;
+                !parseNumber(raw, tokenComma + 1, end, duration)) {
+                search = open + 1;
+                continue;
+            }
             std::wstring token = toWide(raw.substr(pos, open - pos));
             if (!token.empty()) {
                 lineText += token;
                 chars.push_back({start, start + std::max<int64_t>(duration, 1), token});
             }
             pos = end + 1;
+            search = pos;
         }
         if (chars.empty() || lineText.empty())
             continue;

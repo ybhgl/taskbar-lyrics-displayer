@@ -1,15 +1,20 @@
 #include "graphics/composition_renderer.h"
+#include "graphics/text_rendering.h"
 
 #include "logging/runtime_logger.h"
 #include "logging/ui_timing.h"
+
+#include <dxgi1_3.h>
 
 #include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <iterator>
 #include <memory>
+#include <utility>
 
 namespace {
 std::atomic<uint64_t> nextSharedDeviceId{0};
@@ -155,6 +160,18 @@ HRESULT configureRectangleClip(IDCompositionRectangleClip* clip, float left, flo
     return hr;
 }
 
+// 从 0 时刻开始的单段 ease-out cubic，与 animateRoot 的 EaseOutCubic 曲线一致。
+HRESULT addEaseOutCubic(IDCompositionAnimation* animation, double duration, float from,
+                        float to) {
+    const double delta = static_cast<double>(to) - from;
+    HRESULT hr = animation->AddCubic(0.0, from, static_cast<float>(3.0 * delta / duration),
+                                     static_cast<float>(-3.0 * delta / (duration * duration)),
+                                     static_cast<float>(delta / (duration * duration * duration)));
+    if (SUCCEEDED(hr))
+        hr = animation->End(duration, to);
+    return hr;
+}
+
 } // namespace
 
 CompositionRenderer::CompositionRenderer(bool contentAboveChildren)
@@ -295,6 +312,7 @@ bool CompositionRenderer::ensureSwapchain(HWND hwnd, int width, int height) {
             return fail(L"ResizeBuffers", hr);
         width_ = width;
         height_ = height;
+        framePresented_ = false;
     }
     if (swapchain_ && hwnd != hwnd_) {
         // 窗口重建（Explorer 重启后 createWindow）：DComp 目标绑在原 HWND 上，必须重建
@@ -312,7 +330,8 @@ bool CompositionRenderer::ensureSwapchain(HWND hwnd, int width, int height) {
         desc.Height = static_cast<UINT>(height);
         desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
         desc.SampleDesc = {1, 0};
-        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+        // 切歌覆盖层需要把最近上屏的缓冲作为位图读取，因此缓冲同时允许着色器输入。
+        desc.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT | DXGI_USAGE_SHADER_INPUT;
         desc.BufferCount = 2;
         desc.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
         desc.AlphaMode = DXGI_ALPHA_MODE_PREMULTIPLIED;
@@ -357,6 +376,8 @@ bool CompositionRenderer::ensureSwapchain(HWND hwnd, int width, int height) {
         hwnd_ = hwnd;
         width_ = width;
         height_ = height;
+        framePresented_ = false;
+        applyRootTransform3D();
     }
     if (!backBmp_) {
         IDXGISurface* surface = nullptr;
@@ -386,7 +407,20 @@ void CompositionRenderer::releaseBackBuffer() {
     }
 }
 
-bool CompositionRenderer::bind(HWND hwnd, int width, int height, BindTimings* timings) {
+void CompositionRenderer::syncTextRendering(HMONITOR monitor) {
+    if (monitor == textMonitor_)
+        return;
+    graphics::configureTextRendering(dc_, dwrite_, monitor);
+    textMonitor_ = monitor;
+}
+
+void CompositionRenderer::prepareSurfaceContext(ID2D1DeviceContext* dc) const {
+    dc->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+    graphics::inheritTextRendering(dc_, dc);
+}
+
+bool CompositionRenderer::bind(HWND hwnd, int width, int height, BindTimings* timings,
+                               HMONITOR monitor) {
     const auto started = timings ? runtime_log::uiTimeMs() : 0;
     if (timings)
         *timings = {};
@@ -403,6 +437,7 @@ bool CompositionRenderer::bind(HWND hwnd, int width, int height, BindTimings* ti
     if (!ensureSwapchain(hwnd, width, height)) {
         return false;
     }
+    syncTextRendering(monitor ? monitor : MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
     if (timings) {
         timings->factoriesMs = factoriesReady - started;
         timings->deviceMs = deviceReady - factoriesReady;
@@ -445,6 +480,7 @@ bool CompositionRenderer::bindSurface(HWND hwnd, int width, int height, BindTimi
         if (FAILED(hr))
             return fail(hr);
         hwnd_ = hwnd;
+        applyRootTransform3D();
     }
     if (!surface_ || width_ != width || height_ != height) {
         IDCompositionSurface* replacement = nullptr;
@@ -460,6 +496,7 @@ bool CompositionRenderer::bindSurface(HWND hwnd, int width, int height, BindTimi
         width_ = width;
         height_ = height;
     }
+    syncTextRendering(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
     if (timings) {
         timings->factoriesMs = factoriesReady - started;
         timings->deviceMs = deviceReady - factoriesReady;
@@ -468,12 +505,26 @@ bool CompositionRenderer::bindSurface(HWND hwnd, int width, int height, BindTimi
     return true;
 }
 
-ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, int height) {
+ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, int height,
+                                                          const RECT* updateRect) {
+    const IDCompositionSurface* previous = surface_;
     if (!bindSurface(hwnd, width, height))
         return nullptr;
+    RECT update{0, 0, width, height};
+    if (updateRect) {
+        if (surface_ != previous)
+            return nullptr;
+        update = {std::clamp<LONG>(updateRect->left, 0, width),
+                  std::clamp<LONG>(updateRect->top, 0, height),
+                  std::clamp<LONG>(updateRect->right, 0, width),
+                  std::clamp<LONG>(updateRect->bottom, 0, height)};
+        if (update.right <= update.left || update.bottom <= update.top)
+            return nullptr;
+    }
     POINT offset{};
     ID2D1DeviceContext* dc = nullptr;
-    const HRESULT hr = surface_->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext),
+    const HRESULT hr = surface_->BeginDraw(updateRect ? &update : nullptr,
+                                          __uuidof(ID2D1DeviceContext),
                                           reinterpret_cast<void**>(&dc), &offset);
     if (FAILED(hr)) {
         if (dc)
@@ -483,8 +534,17 @@ ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, 
         return nullptr;
     }
     const float scale = static_cast<float>(dpi_) / 96.0f;
-    dc->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
-    dc->SetTransform(D2D1::Matrix3x2F::Translation(offset.x / scale, offset.y / scale));
+    prepareSurfaceContext(dc);
+    // 偏移对应更新区域左上角；平移后调用方仍按整面表面坐标绘制。
+    dc->SetTransform(D2D1::Matrix3x2F::Translation((offset.x - update.left) / scale,
+                                                   (offset.y - update.top) / scale));
+    surfaceClipPushed_ = false;
+    if (updateRect) {
+        dc->PushAxisAlignedClip(D2D1::RectF(update.left / scale, update.top / scale,
+                                            update.right / scale, update.bottom / scale),
+                                D2D1_ANTIALIAS_MODE_ALIASED);
+        surfaceClipPushed_ = true;
+    }
     dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     return dc;
 }
@@ -492,6 +552,8 @@ ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, 
 bool CompositionRenderer::endSurfaceDraw(ID2D1DeviceContext* dc) {
     if (!dc)
         return false;
+    if (std::exchange(surfaceClipPushed_, false))
+        dc->PopAxisAlignedClip();
     const HRESULT hr = surface_ ? surface_->EndDraw() : E_UNEXPECTED;
     dc->Release();
     if (FAILED(hr)) {
@@ -529,6 +591,7 @@ bool CompositionRenderer::present() {
         }
         return false;
     }
+    framePresented_ = true;
     if (dcomp_)
         dcomp_->Commit();
     return true;
@@ -620,6 +683,7 @@ bool CompositionRenderer::ensureTransitionLayers(int width0, int height0, int wi
                 return false;
             if (FAILED(layer.visual->SetOffsetX(0.0f)) ||
                 FAILED(layer.visual->SetOffsetY(0.0f)) ||
+                FAILED(layer.visual->SetTransform(D2D1::Matrix3x2F::Identity())) ||
                 FAILED(layer.opacity->SetOpacity(0.0f)))
                 return false;
         }
@@ -777,7 +841,7 @@ ID2D1DeviceContext* CompositionRenderer::beginTransitionBackdropDraw() {
     }
     const float dipX = static_cast<float>(offset.x) * 96.0f / static_cast<float>(dpi_);
     const float dipY = static_cast<float>(offset.y) * 96.0f / static_cast<float>(dpi_);
-    dc->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+    prepareSurfaceContext(dc);
     dc->SetTransform(D2D1::Matrix3x2F::Translation(dipX, dipY));
     dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     return dc;
@@ -805,7 +869,7 @@ ID2D1DeviceContext* CompositionRenderer::beginTransitionLayerDraw(int index) {
     }
     const float dipX = static_cast<float>(offset.x) * 96.0f / static_cast<float>(dpi_);
     const float dipY = static_cast<float>(offset.y) * 96.0f / static_cast<float>(dpi_);
-    dc->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+    prepareSurfaceContext(dc);
     dc->SetTransform(D2D1::Matrix3x2F::Translation(dipX, dipY));
     dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
     return dc;
@@ -887,6 +951,48 @@ bool CompositionRenderer::animateTransitionLayer(int index, float fromY, float t
 
 void CompositionRenderer::clearTransitionLayers() {
     releaseTransitionLayers();
+}
+
+bool CompositionRenderer::animateTransitionLayerScale(int index, float fromScale, float centerX,
+                                                      float centerY, float fromOpacity,
+                                                      float durationSec, float clipRight) {
+    if (index < 0 || index >= 4 || !dcomp_ || !transitionLayers_[index].visual ||
+        !transitionLayers_[index].opacity || !transitionLayers_[index].clip || durationSec <= 0.0f)
+        return false;
+
+    auto& layer = transitionLayers_[index];
+    const double duration = static_cast<double>(durationSec);
+    Microsoft::WRL::ComPtr<IDCompositionScaleTransform> transform;
+    Microsoft::WRL::ComPtr<IDCompositionAnimation> scaleAnim;
+    Microsoft::WRL::ComPtr<IDCompositionAnimation> opacityAnim;
+    HRESULT hr = dcomp_->CreateScaleTransform(&transform);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateAnimation(&scaleAnim);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateAnimation(&opacityAnim);
+    if (SUCCEEDED(hr))
+        hr = addEaseOutCubic(scaleAnim.Get(), duration, fromScale, 1.0f);
+    if (SUCCEEDED(hr))
+        hr = addEaseOutCubic(opacityAnim.Get(), duration, fromOpacity, 1.0f);
+    if (SUCCEEDED(hr))
+        hr = transform->SetCenterX(centerX);
+    if (SUCCEEDED(hr))
+        hr = transform->SetCenterY(centerY);
+    if (SUCCEEDED(hr))
+        hr = transform->SetScaleX(scaleAnim.Get());
+    if (SUCCEEDED(hr))
+        hr = transform->SetScaleY(scaleAnim.Get());
+    if (SUCCEEDED(hr))
+        hr = layer.visual->SetOffsetX(0.0f);
+    if (SUCCEEDED(hr))
+        hr = layer.visual->SetOffsetY(0.0f);
+    if (SUCCEEDED(hr) && clipRight > 0.0f)
+        hr = layer.clip->SetRight(clipRight);
+    if (SUCCEEDED(hr))
+        hr = layer.visual->SetTransform(transform.Get());
+    if (SUCCEEDED(hr))
+        hr = layer.opacity->SetOpacity(opacityAnim.Get());
+    return SUCCEEDED(hr);
 }
 
 bool CompositionRenderer::animateTransitionLayerX(int index, float fromX, float toX, float baseY,
@@ -1077,8 +1183,42 @@ void CompositionRenderer::resetRoot() {
         return;
     animatedRoot()->SetOffsetX(0.0f);
     animatedRoot()->SetOffsetY(0.0f);
+    animatedRoot()->SetTransform(D2D1::Matrix3x2F::Identity());
     if (rootOpacity_)
         rootOpacity_->SetOpacity(1.0f);
+}
+
+bool CompositionRenderer::animateRootScale(float fromScale, float centerX, float centerY,
+                                           float fromOpacity, float durationSec) {
+    if (!dcomp_ || !visual_ || !rootOpacity_ || durationSec <= 0.0f)
+        return false;
+
+    const double duration = static_cast<double>(durationSec);
+    Microsoft::WRL::ComPtr<IDCompositionScaleTransform> transform;
+    Microsoft::WRL::ComPtr<IDCompositionAnimation> scaleAnim;
+    Microsoft::WRL::ComPtr<IDCompositionAnimation> opacityAnim;
+    HRESULT hr = dcomp_->CreateScaleTransform(&transform);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateAnimation(&scaleAnim);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateAnimation(&opacityAnim);
+    if (SUCCEEDED(hr))
+        hr = addEaseOutCubic(scaleAnim.Get(), duration, fromScale, 1.0f);
+    if (SUCCEEDED(hr))
+        hr = addEaseOutCubic(opacityAnim.Get(), duration, fromOpacity, 1.0f);
+    if (SUCCEEDED(hr))
+        hr = transform->SetCenterX(centerX);
+    if (SUCCEEDED(hr))
+        hr = transform->SetCenterY(centerY);
+    if (SUCCEEDED(hr))
+        hr = transform->SetScaleX(scaleAnim.Get());
+    if (SUCCEEDED(hr))
+        hr = transform->SetScaleY(scaleAnim.Get());
+    if (SUCCEEDED(hr))
+        hr = animatedRoot()->SetTransform(transform.Get());
+    if (SUCCEEDED(hr))
+        hr = rootOpacity_->SetOpacity(opacityAnim.Get());
+    return SUCCEEDED(hr);
 }
 
 void CompositionRenderer::setRootOpacity(float opacity) {
@@ -1133,6 +1273,382 @@ bool CompositionRenderer::animateRootScroll(float from, float to, float velocity
 
 bool CompositionRenderer::commit() {
     return dcomp_ && SUCCEEDED(dcomp_->Commit());
+}
+
+bool CompositionRenderer::captureOutgoingFrame(bool keepFlipInCover) {
+    Microsoft::WRL::ComPtr<IDCompositionSurface> coverPatch;
+    if (keepFlipInCover)
+        coverPatch = outgoing_.flipInSurface;
+    clearOutgoingFrame();
+    if (!dcomp_ || !visual_ || width_ <= 0 || height_ <= 0)
+        return false;
+    if (!swapchain_) {
+        // 合成表面模式：根视觉在新表面提交前仍显示旧表面，覆盖层直接接管它，
+        // 下一次 bindSurface() 因 surface_ 为空而创建新表面。
+        if (!surface_)
+            return false;
+        outgoing_.surface.Attach(surface_);
+        surface_ = nullptr;
+        outgoing_.coverPatch = coverPatch;
+        outgoing_.width = width_;
+        outgoing_.height = height_;
+        return true;
+    }
+    if (!framePresented_ || !dc_)
+        return false;
+
+    // 顺序翻转交换链每次 Present 后轮转缓冲，最近上屏的一张位于最后一个索引，只读。
+    DXGI_SWAP_CHAIN_DESC1 desc{};
+    HRESULT hr = swapchain_->GetDesc1(&desc);
+    if (SUCCEEDED(hr) && desc.BufferCount < 2)
+        hr = E_UNEXPECTED;
+    Microsoft::WRL::ComPtr<IDXGISurface> presented;
+    if (SUCCEEDED(hr))
+        hr = swapchain_->GetBuffer(desc.BufferCount - 1, IID_PPV_ARGS(&presented));
+    Microsoft::WRL::ComPtr<ID2D1Bitmap1> source;
+    if (SUCCEEDED(hr)) {
+        const auto props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED), 96.0f,
+            96.0f);
+        hr = dc_->CreateBitmapFromDxgiSurface(presented.Get(), &props, &source);
+    }
+    Microsoft::WRL::ComPtr<IDCompositionSurface> surface;
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateSurface(static_cast<UINT>(width_), static_cast<UINT>(height_),
+                                   DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED,
+                                   &surface);
+    ID2D1DeviceContext* dc = nullptr;
+    POINT offset{};
+    if (SUCCEEDED(hr))
+        hr = surface->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext),
+                                reinterpret_cast<void**>(&dc), &offset);
+    if (SUCCEEDED(hr) && dc) {
+        // 旧画面按物理像素原样复制，不经过 DPI 缩放。
+        dc->SetDpi(96.0f, 96.0f);
+        dc->SetTransform(D2D1::Matrix3x2F::Translation(static_cast<float>(offset.x),
+                                                       static_cast<float>(offset.y)));
+        dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        dc->DrawBitmap(source.Get(),
+                       D2D1::RectF(0.0f, 0.0f, static_cast<float>(width_),
+                                   static_cast<float>(height_)),
+                       1.0f, D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        hr = surface->EndDraw();
+    } else if (SUCCEEDED(hr)) {
+        hr = E_FAIL;
+    }
+    if (dc)
+        dc->Release();
+    if (FAILED(hr)) {
+        runtime_log::writef(L"[dcomp] outgoing frame capture failed hr=0x%08X",
+                            static_cast<unsigned>(hr));
+        return false;
+    }
+    outgoing_.surface = surface;
+    outgoing_.coverPatch = coverPatch;
+    outgoing_.width = width_;
+    outgoing_.height = height_;
+    return true;
+}
+
+ID2D1DeviceContext* CompositionRenderer::beginOutgoingFlipInDraw() {
+    outgoing_.flipInSurface.Reset();
+    if (!dcomp_ || !outgoing_.surface || outgoing_.width <= 0 || outgoing_.height <= 0)
+        return nullptr;
+    Microsoft::WRL::ComPtr<IDCompositionSurface> surface;
+    if (FAILED(dcomp_->CreateSurface(static_cast<UINT>(outgoing_.width),
+                                     static_cast<UINT>(outgoing_.height),
+                                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_ALPHA_MODE_PREMULTIPLIED,
+                                     &surface)))
+        return nullptr;
+    POINT offset{};
+    ID2D1DeviceContext* dc = nullptr;
+    const HRESULT hr = surface->BeginDraw(nullptr, __uuidof(ID2D1DeviceContext),
+                                          reinterpret_cast<void**>(&dc), &offset);
+    if (FAILED(hr) || !dc) {
+        if (dc)
+            dc->Release();
+        return nullptr;
+    }
+    const float dipX = static_cast<float>(offset.x) * 96.0f / static_cast<float>(dpi_);
+    const float dipY = static_cast<float>(offset.y) * 96.0f / static_cast<float>(dpi_);
+    prepareSurfaceContext(dc);
+    dc->SetTransform(D2D1::Matrix3x2F::Translation(dipX, dipY));
+    dc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+    outgoing_.flipInSurface = surface;
+    return dc;
+}
+
+bool CompositionRenderer::endOutgoingFlipInDraw(ID2D1DeviceContext* dc) {
+    if (!dc)
+        return false;
+    const HRESULT hr =
+        outgoing_.flipInSurface ? outgoing_.flipInSurface->EndDraw() : E_UNEXPECTED;
+    dc->Release();
+    if (FAILED(hr)) {
+        outgoing_.flipInSurface.Reset();
+        return false;
+    }
+    return true;
+}
+
+HRESULT CompositionRenderer::createFlipVisual(IDCompositionSurface* content, const RECT* clipRect,
+                                              const D2D1_RECT_F& pivot, float fromAngle,
+                                              float toAngle, bool visibleFirstHalf,
+                                              double duration,
+                                              Microsoft::WRL::ComPtr<IDCompositionVisual>& out) {
+    using Microsoft::WRL::ComPtr;
+    ComPtr<IDCompositionVisual> visual;
+    HRESULT hr = dcomp_->CreateVisual(&visual);
+    if (SUCCEEDED(hr))
+        hr = visual->SetContent(content);
+    if (SUCCEEDED(hr) && clipRect) {
+        ComPtr<IDCompositionRectangleClip> clip;
+        hr = dcomp_->CreateRectangleClip(&clip);
+        if (SUCCEEDED(hr))
+            hr = configureRectangleClip(clip.Get(), static_cast<float>(clipRect->left),
+                                        static_cast<float>(clipRect->top),
+                                        static_cast<float>(clipRect->right),
+                                        static_cast<float>(clipRect->bottom), 0.0f);
+        if (SUCCEEDED(hr))
+            hr = visual->SetClip(clip.Get());
+    }
+
+    // 视觉偏移为 0，变换中心直接使用根视觉坐标；透视按中心点构造，近大远小。
+    const float centerX = (pivot.left + pivot.right) * 0.5f;
+    const float centerY = (pivot.top + pivot.bottom) * 0.5f;
+    const float depth =
+        std::max(1.0f, std::max(pivot.right - pivot.left, pivot.bottom - pivot.top) * 3.0f);
+    ComPtr<IDCompositionRotateTransform3D> rotate;
+    ComPtr<IDCompositionAnimation> angle;
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateRotateTransform3D(&rotate);
+    if (SUCCEEDED(hr))
+        hr = rotate->SetAxisX(0.0f);
+    if (SUCCEEDED(hr))
+        hr = rotate->SetAxisY(1.0f);
+    if (SUCCEEDED(hr))
+        hr = rotate->SetAxisZ(0.0f);
+    if (SUCCEEDED(hr))
+        hr = rotate->SetCenterX(centerX);
+    if (SUCCEEDED(hr))
+        hr = rotate->SetCenterY(centerY);
+    if (SUCCEEDED(hr))
+        hr = rotate->SetCenterZ(0.0f);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateAnimation(&angle);
+    if (SUCCEEDED(hr))
+        hr = addSmoothStep(angle.Get(), 0.0, duration, fromAngle, toAngle) ? S_OK : E_FAIL;
+    if (SUCCEEDED(hr))
+        hr = angle->End(duration, toAngle);
+    if (SUCCEEDED(hr))
+        hr = rotate->SetAngle(angle.Get());
+
+    ComPtr<IDCompositionMatrixTransform3D> perspective;
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateMatrixTransform3D(&perspective);
+    if (SUCCEEDED(hr)) {
+        const float p = -1.0f / depth;
+        D3DMATRIX matrix{};
+        matrix._11 = 1.0f;
+        matrix._22 = 1.0f;
+        matrix._33 = 1.0f;
+        matrix._44 = 1.0f;
+        matrix._31 = p * centerX;
+        matrix._32 = p * centerY;
+        matrix._34 = p;
+        hr = perspective->SetMatrix(matrix);
+    }
+    ComPtr<IDCompositionTransform3D> transform;
+    if (SUCCEEDED(hr)) {
+        IDCompositionTransform3D* parts[] = {rotate.Get(), perspective.Get()};
+        hr = dcomp_->CreateTransform3DGroup(parts, 2, &transform);
+    }
+
+    // 越过 90° 后平面背向观察者，按半程切换可见性，避免露出镜像内容。
+    ComPtr<IDCompositionEffectGroup> effect;
+    ComPtr<IDCompositionAnimation> opacity;
+    const float firstHalf = visibleFirstHalf ? 1.0f : 0.0f;
+    const float secondHalf = 1.0f - firstHalf;
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateEffectGroup(&effect);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateAnimation(&opacity);
+    if (SUCCEEDED(hr))
+        hr = opacity->AddCubic(0.0, firstHalf, 0.0f, 0.0f, 0.0f);
+    if (SUCCEEDED(hr))
+        hr = opacity->AddCubic(duration * 0.5, secondHalf, 0.0f, 0.0f, 0.0f);
+    if (SUCCEEDED(hr))
+        hr = opacity->End(duration, secondHalf);
+    if (SUCCEEDED(hr))
+        hr = effect->SetOpacity(opacity.Get());
+    if (SUCCEEDED(hr))
+        hr = effect->SetTransform3D(transform.Get());
+    if (SUCCEEDED(hr))
+        hr = visual->SetEffect(effect.Get());
+    if (SUCCEEDED(hr))
+        out = visual;
+    return hr;
+}
+
+bool CompositionRenderer::animateOutgoingFrame(const OutgoingFrameAnimation& animation) {
+    if (!dcomp_ || !visual_ || !outgoing_.surface || outgoing_.container ||
+        animation.durationSec <= 0.0f)
+        return false;
+
+    using Microsoft::WRL::ComPtr;
+    const double duration = static_cast<double>(animation.durationSec);
+    const LONG width = outgoing_.width;
+    const LONG height = outgoing_.height;
+    const RECT flipRect{std::clamp<LONG>(animation.flipRect.left, 0, width),
+                        std::clamp<LONG>(animation.flipRect.top, 0, height),
+                        std::clamp<LONG>(animation.flipRect.right, 0, width),
+                        std::clamp<LONG>(animation.flipRect.bottom, 0, height)};
+    const bool flip = animation.effect == OutgoingFrameEffect::Flip &&
+                      flipRect.right > flipRect.left && flipRect.bottom > flipRect.top;
+
+    // 容器承载旧画面的整体透明度与擦除裁剪；翻转区域从旧画面中挖出，由翻转层接管。
+    ComPtr<IDCompositionVisual> container;
+    ComPtr<IDCompositionEffectGroup> effect;
+    ComPtr<IDCompositionRectangleClip> clip;
+    ComPtr<IDCompositionAnimation> progress;
+    HRESULT hr = dcomp_->CreateVisual(&container);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateEffectGroup(&effect);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateRectangleClip(&clip);
+    if (SUCCEEDED(hr))
+        hr = configureRectangleClip(clip.Get(), 0.0f, 0.0f, static_cast<float>(width),
+                                    static_cast<float>(height), 0.0f);
+    if (SUCCEEDED(hr))
+        hr = dcomp_->CreateAnimation(&progress);
+    if (SUCCEEDED(hr)) {
+        switch (animation.effect) {
+        case OutgoingFrameEffect::WipeHorizontal:
+        case OutgoingFrameEffect::WipeVertical: {
+            const bool horizontal = animation.effect == OutgoingFrameEffect::WipeHorizontal;
+            const float extent = static_cast<float>(horizontal ? width : height);
+            hr = addSmoothStep(progress.Get(), 0.0, duration, 0.0f, extent) ? S_OK : E_FAIL;
+            if (SUCCEEDED(hr))
+                hr = progress->End(duration, extent);
+            if (SUCCEEDED(hr))
+                hr = horizontal ? clip->SetLeft(progress.Get()) : clip->SetTop(progress.Get());
+            if (SUCCEEDED(hr))
+                hr = effect->SetOpacity(1.0f);
+            break;
+        }
+        case OutgoingFrameEffect::Fade:
+        case OutgoingFrameEffect::Flip:
+            hr = addSmoothStep(progress.Get(), 0.0, duration, 1.0f, 0.0f) ? S_OK : E_FAIL;
+            if (SUCCEEDED(hr))
+                hr = progress->End(duration, 0.0f);
+            if (SUCCEEDED(hr))
+                hr = effect->SetOpacity(progress.Get());
+            break;
+        }
+    }
+    if (SUCCEEDED(hr))
+        hr = container->SetEffect(effect.Get());
+    if (SUCCEEDED(hr))
+        hr = container->SetClip(clip.Get());
+
+    // 旧画面由根内容和上一段入场封面两层组成时，封面层作为子视觉随各片段一同裁剪与翻转。
+    const auto addCoverPatch = [&](IDCompositionVisual* parent) {
+        if (!outgoing_.coverPatch)
+            return S_OK;
+        ComPtr<IDCompositionVisual> patch;
+        HRESULT patchHr = dcomp_->CreateVisual(&patch);
+        if (SUCCEEDED(patchHr))
+            patchHr = patch->SetContent(outgoing_.coverPatch.Get());
+        if (SUCCEEDED(patchHr))
+            patchHr = parent->AddVisual(patch.Get(), FALSE, nullptr);
+        return patchHr;
+    };
+
+    RECT strips[4]{};
+    int stripCount = 0;
+    if (flip) {
+        const RECT candidates[4] = {{0, 0, flipRect.left, height},
+                                    {flipRect.right, 0, width, height},
+                                    {flipRect.left, 0, flipRect.right, flipRect.top},
+                                    {flipRect.left, flipRect.bottom, flipRect.right, height}};
+        for (const RECT& candidate : candidates) {
+            if (candidate.right > candidate.left && candidate.bottom > candidate.top)
+                strips[stripCount++] = candidate;
+        }
+    } else {
+        strips[stripCount++] = {0, 0, width, height};
+    }
+    for (int i = 0; i < stripCount && SUCCEEDED(hr); ++i) {
+        ComPtr<IDCompositionVisual> piece;
+        ComPtr<IDCompositionRectangleClip> pieceClip;
+        hr = dcomp_->CreateVisual(&piece);
+        if (SUCCEEDED(hr))
+            hr = piece->SetContent(outgoing_.surface.Get());
+        if (SUCCEEDED(hr))
+            hr = dcomp_->CreateRectangleClip(&pieceClip);
+        if (SUCCEEDED(hr))
+            hr = configureRectangleClip(pieceClip.Get(), static_cast<float>(strips[i].left),
+                                        static_cast<float>(strips[i].top),
+                                        static_cast<float>(strips[i].right),
+                                        static_cast<float>(strips[i].bottom), 0.0f);
+        if (SUCCEEDED(hr))
+            hr = piece->SetClip(pieceClip.Get());
+        if (SUCCEEDED(hr))
+            hr = addCoverPatch(piece.Get());
+        if (SUCCEEDED(hr))
+            hr = container->AddVisual(piece.Get(), FALSE, nullptr);
+    }
+
+    ComPtr<IDCompositionVisual> flipOut;
+    ComPtr<IDCompositionVisual> flipIn;
+    if (SUCCEEDED(hr) && flip) {
+        const D2D1_RECT_F pivot = D2D1::RectF(
+            static_cast<float>(flipRect.left), static_cast<float>(flipRect.top),
+            static_cast<float>(flipRect.right), static_cast<float>(flipRect.bottom));
+        hr = createFlipVisual(outgoing_.surface.Get(), &flipRect, pivot, 0.0f, 180.0f, true,
+                              duration, flipOut);
+        if (SUCCEEDED(hr))
+            hr = addCoverPatch(flipOut.Get());
+        if (SUCCEEDED(hr) && outgoing_.flipInSurface)
+            hr = createFlipVisual(outgoing_.flipInSurface.Get(), nullptr, pivot, -180.0f, 0.0f,
+                                  false, duration, flipIn);
+    }
+
+    // 与转场层的插入约定一致，AddVisual(FALSE, nullptr) 放到所有兄弟层最上方，
+    // 覆盖根内容与歌词转场层；翻转层再按显式参考依次叠在容器之上。
+    if (SUCCEEDED(hr))
+        hr = visual_->AddVisual(container.Get(), FALSE, nullptr);
+    if (SUCCEEDED(hr))
+        outgoing_.container = container;
+    if (SUCCEEDED(hr) && flipOut)
+        hr = visual_->AddVisual(flipOut.Get(), TRUE, container.Get());
+    if (SUCCEEDED(hr) && flipOut)
+        outgoing_.flipOut = flipOut;
+    if (SUCCEEDED(hr) && flipIn)
+        hr = visual_->AddVisual(flipIn.Get(), TRUE, flipOut.Get());
+    if (SUCCEEDED(hr) && flipIn)
+        outgoing_.flipIn = flipIn;
+    if (FAILED(hr)) {
+        runtime_log::writef(L"[dcomp] outgoing frame animation failed hr=0x%08X",
+                            static_cast<unsigned>(hr));
+        clearOutgoingFrame();
+        return false;
+    }
+    return true;
+}
+
+void CompositionRenderer::clearOutgoingFrame() {
+    if (visual_) {
+        for (IDCompositionVisual* layer :
+             {outgoing_.flipIn.Get(), outgoing_.flipOut.Get(), outgoing_.container.Get()}) {
+            if (layer)
+                visual_->RemoveVisual(layer);
+        }
+    }
+    if (outgoing_.container)
+        outgoing_.container->RemoveAllVisuals();
+    outgoing_ = {};
 }
 
 void CompositionRenderer::waitForCommitCompletion() {
@@ -1268,9 +1784,49 @@ bool CompositionRenderer::setRootRoundedClip(float top, float bottom, float corn
     return SUCCEEDED(visual_->SetClip(rootClip_));
 }
 
+bool CompositionRenderer::setRootTransform3D(const D2D1_MATRIX_4X4_F* matrix) {
+    if (!matrix) {
+        if (!rootTransform3DSet_)
+            return true;
+        rootTransform3DSet_ = false;
+        return applyRootTransform3D();
+    }
+    if (rootTransform3DSet_ && std::memcmp(&rootTransform3D_, matrix, sizeof(*matrix)) == 0)
+        return true;
+    rootTransform3D_ = *matrix;
+    rootTransform3DSet_ = true;
+    return applyRootTransform3D();
+}
+
+bool CompositionRenderer::applyRootTransform3D() {
+    // 根效果组尚未创建时只记录目标值，创建后由 ensureSwapchain()/bindSurface() 补上。
+    if (!dcomp_ || !rootOpacity_)
+        return false;
+    if (!rootTransform3DSet_)
+        return SUCCEEDED(rootOpacity_->SetTransform3D(nullptr));
+    IDCompositionMatrixTransform3D* transform = nullptr;
+    HRESULT hr = dcomp_->CreateMatrixTransform3D(&transform);
+    if (SUCCEEDED(hr)) {
+        D3DMATRIX value{};
+        static_assert(sizeof(value) == sizeof(rootTransform3D_));
+        std::memcpy(&value, &rootTransform3D_, sizeof(value));
+        hr = transform->SetMatrix(value);
+    }
+    if (SUCCEEDED(hr))
+        hr = rootOpacity_->SetTransform3D(transform);
+    if (transform)
+        transform->Release();
+    if (FAILED(hr))
+        runtime_log::writef(L"[dcomp] root transform3d failed hr=0x%08X",
+                            static_cast<unsigned>(hr));
+    return SUCCEEDED(hr);
+}
+
 void CompositionRenderer::releaseWindowResources() {
     releaseBackBuffer();
     releaseTransitionLayers();
+    clearOutgoingFrame();
+    framePresented_ = false;
     auto release = [](auto*& p) {
         if (p) {
             p->Release();
@@ -1302,6 +1858,7 @@ void CompositionRenderer::releaseWindowResources() {
     hwnd_ = nullptr;
     width_ = 0;
     height_ = 0;
+    surfaceClipPushed_ = false;
 }
 
 void CompositionRenderer::discard() {
@@ -1338,10 +1895,22 @@ void CompositionRenderer::discard() {
     if (dc_) {
         dc_->Release();
         dc_ = nullptr;
+        textMonitor_ = nullptr;
     }
     if (d2dDevice_) {
         d2dDevice_->Release();
         d2dDevice_ = nullptr;
+    }
+    // 同线程仍有其他绘制器持有共享设备时，让驱动交还本窗口释放后留下的临时分配；
+    // 最后一个持有者退出时设备整体销毁，无需裁剪。
+    if (sharedDevice_ && !sharedDevice_->invalid && sharedDevice_.use_count() > 1 &&
+        sharedDevice_->dxgi) {
+        IDXGIDevice3* trimmable = nullptr;
+        if (SUCCEEDED(sharedDevice_->dxgi->QueryInterface(__uuidof(IDXGIDevice3),
+                                                          reinterpret_cast<void**>(&trimmable)))) {
+            trimmable->Trim();
+            trimmable->Release();
+        }
     }
     dxgiDevice_ = nullptr;
     d3d_ = nullptr;

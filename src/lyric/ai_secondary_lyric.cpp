@@ -3,6 +3,7 @@
 #include "logging/runtime_logger.h"
 #include "lyric/ai_chat_client.h"
 #include "lyric/lyric_http.h"
+#include "util/background_threads.h"
 #include "util/credential_store.h"
 
 #include <curl/curl.h>
@@ -16,8 +17,6 @@
 #include <cwctype>
 #include <filesystem>
 #include <fstream>
-#include <mutex>
-#include <thread>
 #include <utility>
 
 namespace {
@@ -116,17 +115,6 @@ LyricScript detectScript(const std::vector<LyricLine>& lines) {
     return latin >= other ? LyricScript::Latin : LyricScript::Other;
 }
 
-uint64_t fnv1a(uint64_t hash, const std::wstring& text) {
-    for (const wchar_t c : text) {
-        hash ^= static_cast<uint16_t>(c);
-        hash *= 1099511628211ull;
-    }
-    hash ^= 0x0A;
-    hash *= 1099511628211ull;
-    return hash;
-}
-
-constexpr uint64_t kFnvOffset = 14695981039346656037ull;
 // AI 翻译固定输出简体中文；缓存文件名沿用原「zh-Hans」目标语言标识，保持已有缓存可用。
 constexpr char kTranslationLanguageCode[] = "zh-Hans";
 
@@ -168,22 +156,19 @@ std::string dialectInstruction(AiTranslationStyle style) {
 }
 
 std::wstring cachePath(const AiSecondaryRequest& request, uint64_t contentHash) {
-    if (request.cacheDir.empty())
-        return {};
+    // 模型名按码元直接续接在内容哈希后，不追加字段分隔；改动会使已有缓存失效。
     uint64_t hash = contentHash;
     for (const wchar_t c : request.service.model) {
         hash ^= static_cast<uint16_t>(c);
         hash *= 1099511628211ull;
     }
-    wchar_t hex[17] = {};
-    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
-    std::wstring name = hex;
+    std::wstring suffix;
     if (request.kind == AiSecondaryKind::Translation)
-        name += L"-translation-" + lyric_detail::toWide(kTranslationLanguageCode) + L"-" +
-                lyric_detail::toWide(aiTranslationStyleCode(request.style));
+        suffix = L"-translation-" + lyric_detail::toWide(kTranslationLanguageCode) + L"-" +
+                 lyric_detail::toWide(aiTranslationStyleCode(request.style));
     else
-        name += L"-romanization";
-    return request.cacheDir + L"\\" + name + L".json";
+        suffix = L"-romanization";
+    return ai_chat::cacheFilePath(request.cacheDir, hash, suffix);
 }
 
 bool loadCache(const std::wstring& path, const std::wstring& expectedModel, size_t lineCount,
@@ -304,11 +289,6 @@ void fetchFromService(const AiSecondaryRequest& request, const std::vector<size_
     result.ok = true;
 }
 
-struct DoneFlag {
-    std::shared_ptr<std::atomic<bool>> value;
-    ~DoneFlag() { value->store(true); }
-};
-
 } // namespace
 
 namespace ai_secondary {
@@ -321,16 +301,16 @@ bool eligible(const std::vector<LyricLine>& lines, AiSecondaryKind kind) {
 }
 
 uint64_t contentHash(const std::vector<LyricLine>& lines) {
-    uint64_t hash = kFnvOffset;
+    uint64_t hash = ai_chat::kCacheHashSeed;
     for (const auto& line : lines)
-        hash = fnv1a(hash, line.text);
+        hash = ai_chat::hashCacheField(hash, line.text);
     return hash;
 }
 
 uint64_t contentHash(const std::vector<std::wstring>& lines) {
-    uint64_t hash = kFnvOffset;
+    uint64_t hash = ai_chat::kCacheHashSeed;
     for (const auto& line : lines)
-        hash = fnv1a(hash, line);
+        hash = ai_chat::hashCacheField(hash, line);
     return hash;
 }
 
@@ -436,55 +416,12 @@ bool saveApiKey(const std::wstring& apiKey) {
 } // namespace ai_secondary
 
 struct AiSecondaryLyricProvider::Impl {
-    struct Worker {
-        uint64_t id = 0;
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
-        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
-    };
-
     std::atomic<bool> shutdown{false};
-    std::atomic<uint64_t> nextId{0};
-    std::mutex mutex;
-    std::vector<Worker> workers;
+    BackgroundThreads threads;
 
     ~Impl() {
         shutdown.store(true);
-        std::vector<Worker> toJoin;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (auto& worker : workers)
-                worker.cancel->store(true);
-            toJoin = std::move(workers);
-        }
-        for (auto& worker : toJoin) {
-            if (worker.thread.joinable())
-                worker.thread.join();
-        }
-    }
-
-    void push(Worker worker) {
-        std::lock_guard<std::mutex> lock(mutex);
-        std::erase_if(workers, [](Worker& value) {
-            if (!value.done->load())
-                return false;
-            if (value.thread.joinable())
-                value.thread.join();
-            return true;
-        });
-        workers.push_back(std::move(worker));
-    }
-
-    void cancel(uint64_t id) {
-        if (id == 0)
-            return;
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto& worker : workers) {
-            if (worker.id == id) {
-                worker.cancel->store(true);
-                break;
-            }
-        }
+        threads.stopAndJoin();
     }
 };
 
@@ -496,19 +433,13 @@ AiSecondaryLyricProvider::~AiSecondaryLyricProvider() = default;
 
 void AiSecondaryLyricProvider::cancelRequest(uint64_t id) {
     if (impl_)
-        impl_->cancel(id);
+        impl_->threads.cancel(id);
 }
 
 uint64_t AiSecondaryLyricProvider::requestAsync(AiSecondaryRequest request, ResultCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    worker.id = ++impl->nextId;
-    const uint64_t requestId = worker.id;
-    auto done = worker.done;
-    auto cancel = worker.cancel;
-    worker.thread = std::thread([impl, request = std::move(request), cb = std::move(cb),
-                                 done, cancel]() mutable {
-        DoneFlag doneFlag{done};
+    return impl->threads.start([impl, request = std::move(request), cb = std::move(cb)](
+                                   const std::atomic<bool>& cancel) mutable {
         const auto started = std::chrono::steady_clock::now();
         AiSecondaryResult result;
         try {
@@ -525,8 +456,8 @@ uint64_t AiSecondaryLyricProvider::requestAsync(AiSecondaryRequest request, Resu
                 result.ok = true;
                 result.fromCache = true;
             } else {
-                fetchFromService(request, requested, impl->shutdown, *cancel, result);
-                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel->load())
+                fetchFromService(request, requested, impl->shutdown, cancel, result);
+                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel.load())
                     saveCache(path, request, result.lines);
             }
         } catch (...) {
@@ -545,20 +476,15 @@ uint64_t AiSecondaryLyricProvider::requestAsync(AiSecondaryRequest request, Resu
                             request.lines.size(),
                             static_cast<long long>(result.elapsedMs), result.httpStatus,
                             result.networkError, result.error.c_str());
-        if (!impl->shutdown.load() && !cancel->load() && cb)
+        if (!impl->shutdown.load() && !cancel.load() && cb)
             cb(std::move(result));
     });
-    impl_->push(std::move(worker));
-    return requestId;
 }
 
 void AiSecondaryLyricProvider::listModelsAsync(AiServiceConfig service, ModelListCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, service = std::move(service), cb = std::move(cb),
-                                 done]() mutable {
-        DoneFlag doneFlag{done};
+    impl->threads.start([impl, service = std::move(service), cb = std::move(cb)](
+                            const std::atomic<bool>&) mutable {
         AiModelListResult result;
         try {
             const HttpResponse response = ai_chat::performRequest(
@@ -582,17 +508,13 @@ void AiSecondaryLyricProvider::listModelsAsync(AiServiceConfig service, ModelLis
         if (!impl->shutdown.load() && cb)
             cb(std::move(result));
     });
-    impl_->push(std::move(worker));
 }
 
 void AiSecondaryLyricProvider::testConnectionAsync(AiServiceConfig service,
                                                    ConnectionCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, service = std::move(service), cb = std::move(cb),
-                                 done]() mutable {
-        DoneFlag doneFlag{done};
+    impl->threads.start([impl, service = std::move(service), cb = std::move(cb)](
+                            const std::atomic<bool>&) mutable {
         AiConnectionResult result;
         try {
             json message;
@@ -616,5 +538,4 @@ void AiSecondaryLyricProvider::testConnectionAsync(AiServiceConfig service,
         if (!impl->shutdown.load() && cb)
             cb(std::move(result));
     });
-    impl_->push(std::move(worker));
 }

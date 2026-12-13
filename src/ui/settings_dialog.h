@@ -4,6 +4,7 @@
 #include "media/generic_smtc_filter.h"
 #include "model/display_types.h"
 #include "ui/fluent_theme.h"
+#include "ui/settings/plugin_info.h"
 #include "ui/spectrum_effects.h"
 #include "ui/lyric_effects.h"
 
@@ -38,23 +39,44 @@ struct SettingsState {
     AlbumCoverEffect coverEffect = AlbumCoverEffect::Default;
     int taskbarViewMode = 0; // 0 内嵌 1 沉浸 2 AppBar 3 悬浮
     bool songTransitionEnabled = true;
+    int songTransitionStyle = 0; // 0 滑入 1 缩放 2 淡化 3 擦除 4 封面翻转
     std::wstring taskbarMonitorLabel;
     bool multiMonitorConnected = false;        // 当前连接了多台显示器
     bool monitorEnabled = true;                // 当前编辑的显示器是否启用显示
     bool monitorDisableAllowed = false;        // 是否允许关闭当前编辑的显示器（至少保留一台）
     bool editingMonitorHasTaskbar = true;      // 当前编辑的显示器是否开启系统任务栏
     bool editingMonitorVertical = false;       // 当前编辑的显示器是否为竖向任务栏
-    bool anyEmbeddedHostActive = true;         // 是否有任意已启用显示器处于内嵌模式
-    bool anyHorizontalEmbeddedHostActive = true; // 是否有任意已启用显示器处于横向内嵌或横向悬浮模式
-    bool anyAlignmentEditableHostActive = true;  // 是否有任意已启用显示器支持调整歌词对齐
+    bool editingMonitorLayoutVertical = false; // 当前配置的显示器为竖排布局（含竖向胶囊）
+    // 以下各项均要求当前配置的显示器已启用显示，由应用层统一计算并与保存入口共用。
+    // 处于内嵌或悬浮模式：可用内嵌控件、悬浮卡片与封面模糊、纯色、进度背景
+    bool editingMonitorInlineLayout = true;
+    bool editingMonitorQuickStartEditable = true; // 处于内嵌、悬浮或 Dock 模式，可调整快捷启动
+    bool editingMonitorHoverControlsEditable = true; // 可调整媒体控件页的播放控件（歌词面板除外）
+    bool editingMonitorHorizontalInline = true;  // 处于横向内嵌或横向悬浮模式
+    bool editingMonitorAlignmentEditable = true; // 所用模式支持调整歌词对齐
+    bool editingMonitorSongInfoEditable = true;  // 不是透明歌词条，显示封面与歌曲信息
+    bool editingMonitorDoubleLineEditable = true; // 横排、非歌词面板且不是小任务栏
+    bool editingMonitorIdleQuoteAlignmentEditable = true; // 横排、非透明歌词条与歌词面板
+    bool editingMonitorEasterEggsAvailable = true;   // 可显示 AI 歌词彩蛋
+    bool editingMonitorSongTransitionAvailable = true; // 可播放切歌动画（悬浮模式仅媒体卡片）
+    bool editingMonitorSpectrumAvailable = true;     // 可显示频谱
     bool spectrumHostAvailable = true; // 当前配置的显示器不是悬浮模式（悬浮窗口不显示频谱）
     bool mediaSessionAlive = false; // 当前是否存在活动媒体会话
     int appBarEdge = 0; // 0 顶部 1 底部
-    int floatingStyle = 0;       // 0 透明歌词条 1 胶囊
+    int floatingStyle = 0;       // 0 透明歌词条 1 胶囊 2 歌词面板
     bool floatingCapsuleAutoHide = false;
     bool floatingCapsuleVertical = false; // 胶囊竖向布局
     bool floatingInvertBackground = false; // 悬浮窗口背景颜色反转
     int floatingBarScale = 100;          // 歌词条等比例缩放百分比
+    int floatingBarSecondaryScale = 100; // 歌词条第二行相对默认字号的百分比
+    bool floatingBarSecondaryEffects = false; // 歌词条第二行沿用光晕与描边
+    int floatingPanelScale = 100;   // 歌词面板等比例缩放百分比
+    int floatingPanelLines = 5;     // 歌词面板显示行数
+    int floatingPanelPitch = 0;     // 歌词面板上下仰俯角（度）
+    int floatingPanelYaw = 0;       // 歌词面板左右转向角（度）
+    int floatingPanelArrangement = 0; // 歌词面板行排列：0 平行 1 扇形
+    bool floatingPanelControls = false; // 歌词面板悬停歌曲信息时显示内嵌播放控件
+    int floatingPanelFanCurvature = 50; // 扇形弯曲程度百分比
     // 当前配置显示器的内嵌长度百分比；滑块按该显示器的任务栏方向显示其中一项。
     int embeddedWidthPercent = 100;
     int embeddedVerticalLengthPercent = 100;
@@ -89,7 +111,7 @@ struct SettingsState {
     int spectrumOpacity = 40; // 背景波浪不透明度（0~100）
     bool progressBackground = false; // 播放进度背景（与背景波浪互斥）
     int progressBackgroundOpacity = 25; // 播放进度背景不透明度（0~100）
-    int taskbarBackground = 0; // 任务栏歌词背景：0 无 1 封面模糊 2 纯色（画在最底层，可与其他背景叠加）
+    int taskbarBackground = 0; // 任务栏歌词背景：0 无 1 封面模糊 2 纯色 3 动态凝光（画在最底层，可与其他背景叠加）
     int coverBackgroundOpacity = 60; // 封面模糊背景不透明度（0~100）
     int renderMode = 0; // 0 正常 1 低渲染 2 完全停止 3 极简
     int frameRate = 1;
@@ -99,14 +121,17 @@ struct SettingsState {
     bool cacheCleanupRunning = false;
     std::wstring cacheCleanupStatus; // 最近一次清除结果，非空时替代默认提示
     bool taskbarContextMenu = true;
+    bool petVisible = false; // 伴听宠物默认关闭（本分支偏好）
     bool hoverControls = true;
     int hoverControlStyle = 0; // 0 内嵌控件 1 媒体卡片
     int inlineControlDisplayMode = 0; // 0 悬浮显示 1 常驻显示
+    bool showOtherAppVolumes = false; // 音量控制同时列出其他正在播放的应用
     int floatingCardTrigger = 0; // 0 悬浮展开 1 点击展开
-    int floatingCardBackground = 0; // 0 纯色 1 磨砂玻璃
+    int floatingCardBackground = 0; // 0 纯色 1 磨砂玻璃 2 动态凝光
     COLORREF floatingCardBackgroundColor = RGB(255, 255, 255);
     bool floatingCardFollowAlbum = false; // 播放时磨砂背景颜色跟随当前专辑
     bool floatingCardAutoTextContrast = true; // 磨砂卡片自动适配文字颜色
+    bool floatingCardLyricPanel = false; // 媒体卡片控制行显示歌词面板按钮
     bool songToastEnabled = false;    // 切歌时在屏幕中下方弹出歌曲信息
     int songToastDurationSec = 4;     // 切歌弹窗停留秒数（1~10）
     bool songToastSkipFullscreen = true; // 前台有全屏应用时不弹出
@@ -116,10 +141,11 @@ struct SettingsState {
     fluent::ThemeMode taskbarThemeMode = fluent::ThemeMode::FollowSystem;
     fluent::ThemeMode windowThemeMode = fluent::ThemeMode::FollowApp;
     bool verticalTaskbar = false; // 侧边任务栏：禁用不适合窄栏的设置项
-    bool compactTaskbar = false; // 小任务栏仅临时限制显示，保留用户偏好。
+    bool compactTaskbar = false; // 当前配置的显示器为小任务栏；仅临时限制显示，保留用户偏好。
     bool followAlbum = false;
     bool lyricPlayedGradient = false;
     bool simulateWordByWordLyrics = false;
+    bool convertTraditionalChinese = false;
     bool doubleLineLyrics = false;
     uint32_t lyricEffects = 0;
     int lyricAlignment = 0; // 0 左对齐 1 居中 2 右对齐
@@ -152,8 +178,9 @@ struct SettingsState {
     bool genericSmtcEnabled = false;
     int genericSmtcFilterMode = 0; // 0 全部应用 1 仅白名单 2 排除黑名单
     std::vector<GenericSmtcAppRule> genericSmtcRules;
+    std::vector<PlayerOpenRule> playerOpenRules;
+    std::vector<SettingsPluginInfo> plugins;
     std::wstring fontDesc;         // 字体设置提示文字（如 "Microsoft YaHei UI, 16px, 常规"）
-    bool dockPetVisible = false;   // 是否显示桌宠（Dock/沉浸任务栏与媒体卡片）
     bool resourceDoubleClickLaunch = false; // 双击资源监视区域启动指定应用
     std::wstring resourceLaunchAppName;     // 已选启动应用的文件名，空表示未选
     bool resourceMonitorActive = false;     // 任一显示器启用资源监视，用于开关联动
@@ -194,6 +221,7 @@ struct SettingsActions {
     std::function<void(AlbumCoverEffect)> onCoverEffect;
     std::function<void(int)> onTaskbarViewMode;
     std::function<void(bool)> onSongTransitionEnabled;
+    std::function<void(int)> onSongTransitionStyle;
     std::function<void()> onChooseTaskbarMonitor;
     std::function<void(bool)> onMonitorEnabled;
     std::function<void()> onApplyMonitorSettingsToAll;
@@ -205,6 +233,16 @@ struct SettingsActions {
     std::function<void(bool)> onFloatingTopmost;
     std::function<void(bool)> onFloatingIgnoreFullscreen;
     std::function<void(int)> onFloatingBarScale;
+    std::function<void(int)> onFloatingBarSecondaryScale;
+    std::function<void(bool)> onFloatingBarSecondaryEffects;
+    std::function<void(int)> onFloatingPanelScale;
+    std::function<void(int)> onFloatingPanelLines;
+    std::function<void(int)> onFloatingPanelPitch;
+    std::function<void(int)> onFloatingPanelYaw;
+    std::function<void(int)> onFloatingPanelTiltPreset; // kFloatingPanelTiltPresets 下标
+    std::function<void(int)> onFloatingPanelArrangement; // 0 平行 1 扇形
+    std::function<void(bool)> onFloatingPanelControls;
+    std::function<void(int)> onFloatingPanelFanCurvature;
     std::function<void(int)> onEmbeddedLength;
     std::function<void(int)> onFloatingBackgroundOpacity;
     std::function<void(bool)> onFloatingLocked;
@@ -215,7 +253,6 @@ struct SettingsActions {
     std::function<void(bool)> onEmbeddedResourceMonitor;
     std::function<void(bool)> onEmbeddedAutoWidth;
     std::function<void(int)> onEmbeddedMaxWidth;
-    std::function<void(bool)> onDockPetVisible;
     std::function<void(bool)> onResourceDoubleClickLaunch;
     std::function<void()> onPickResourceLaunchApp;
     std::function<void(bool)> onDockResourceCpuUsage;
@@ -248,14 +285,17 @@ struct SettingsActions {
     std::function<void()> onChooseFullscreenRenderModeMonitor;
     std::function<void()> onClearCache; // 弹出缓存选择菜单
     std::function<void(bool)> onTaskbarContextMenu;
+    std::function<void(bool)> onPetVisible;
     std::function<void(bool)> onHoverControls;
     std::function<void(int)> onHoverControlStyle;
     std::function<void(int)> onInlineControlDisplayMode;
+    std::function<void(bool)> onShowOtherAppVolumes;
     std::function<void(int)> onFloatingCardTrigger;
     std::function<void(int)> onFloatingCardBackground;
     std::function<void(COLORREF)> onFloatingCardBackgroundColor;
     std::function<void(bool)> onFloatingCardFollowAlbum;
     std::function<void(bool)> onFloatingCardAutoTextContrast;
+    std::function<void(bool)> onFloatingCardLyricPanel;
     std::function<void(bool)> onSongToastEnabled;
     std::function<void(int)> onSongToastDuration;
     std::function<void(bool)> onSongToastSkipFullscreen;
@@ -271,6 +311,7 @@ struct SettingsActions {
     std::function<void(bool)> onFollowAlbum;
     std::function<void(bool)> onLyricPlayedGradient;
     std::function<void(bool)> onSimulateWordByWordLyrics;
+    std::function<void(bool)> onConvertTraditionalChinese;
     std::function<void(bool)> onDoubleLineLyrics;
     std::function<void(int, bool)> onLyricEffect;
     std::function<void(int)> onLyricAlignment;
@@ -301,6 +342,11 @@ struct SettingsActions {
     std::function<void(int)> onGenericSmtcFilterMode;
     std::function<void()> onAddGenericSmtcApp;
     std::function<void(int)> onRemoveGenericSmtcApp;
+    std::function<void()> onAddPlayerOpenRule;
+    std::function<void(int)> onRemovePlayerOpenRule;
+    std::function<void(const std::wstring&, bool)> onPluginEnabled;
+    std::function<void(const std::wstring&)> onInstallPlugin;
+    std::function<void(const std::wstring&)> onUninstallPlugin;
 };
 
 // 设置窗口：左侧大类目录 + 右侧该类别的设置项（Windows 设置式布局）。
@@ -318,6 +364,8 @@ public:
     void updateState(const SettingsState& state);
     void updateFontDescription(const std::wstring& description);
     void show();
+    // 切到该设置所在页面，滚动到对应行并短暂高亮；与搜索结果跳转相同。
+    void revealSetting(int id);
     void destroy();
     bool isOpen() const;
     HWND hwnd() const;

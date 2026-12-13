@@ -2,6 +2,7 @@
 
 #include "media/audio_target.h"
 #include "media/generic_smtc_filter.h"
+#include "media/kugou_timeline_types.h"
 
 #include <cstdint>
 #include <functional>
@@ -12,7 +13,9 @@
 enum class PlaybackStatus { Stopped, Playing, Paused, Other };
 
 // Generic：白名单外任意 SMTC 会话的兜底类型，走通用采样与元数据歌词路径。
-enum class SmtcPlayerType { Unknown, QQMusic, NetEase, Soda, Spotify, SaltPlayer, Generic };
+// KuGou：酷狗音乐不上报 SMTC 进度，安装进度插件后由插件补齐时间线；歌词与缓存键沿用 Generic。
+// Generic 必须保持为最后一项，IPC 以它作为合法取值上界。
+enum class SmtcPlayerType { Unknown, QQMusic, NetEase, Soda, Spotify, SaltPlayer, KuGou, Generic };
 
 // SMTC 统一快照：锚点进度 + 本机时间，渲染侧据此插值
 struct SmtcSnapshot {
@@ -28,6 +31,9 @@ struct SmtcSnapshot {
     int64_t durationMs = 0;
     int64_t positionMs = 0;   // 锚点进度（snapshot() 返回时已按播放状态插值）
     int64_t anchorUtcMs = 0;  // 锚点对应的本机系统时间
+    // snapshot() 计算 positionMs 的时刻（runtime_log::uiTimeMs 单调时钟）；展示层据此推进进度，
+    // 不能以之后填帧或宿主收到的时刻为准。
+    uint64_t sampledAtMs = 0;
     // QQ 切歌窗口内时间线仍是旧歌残留：durationMs/positionMs 不可信，
     // 此时不应按它们发起歌词请求（时长过滤会把正确候选全部淘汰）。
     // 仅 QQ 适配器会置位。
@@ -57,6 +63,20 @@ struct SmtcSnapshot {
     static constexpr int nextPlayMode(int mode) noexcept {
         return mode == 2 ? 3 : (mode == 3 ? 0 : 2);
     }
+    // 除插值进度、锚点与采样时刻外全部相同：播放器周期性上报进度时只有这些变化。新增字段需同步加入比较。
+    bool sameExceptTimeline(const SmtcSnapshot& other) const {
+        return sessionGeneration == other.sessionGeneration && player == other.player &&
+               title == other.title && artist == other.artist && album == other.album &&
+               albumArtist == other.albumArtist && neteaseSongId == other.neteaseSongId &&
+               sourceAppUserModelId == other.sourceAppUserModelId &&
+               enhancedSmtc == other.enhancedSmtc && durationMs == other.durationMs &&
+               timelineStale == other.timelineStale && status == other.status &&
+               sessionAlive == other.sessionAlive && thumbnail == other.thumbnail &&
+               canPrev == other.canPrev && canPlayPause == other.canPlayPause &&
+               canNext == other.canNext && canSeek == other.canSeek &&
+               canRepeat == other.canRepeat && canSwitchSource == other.canSwitchSource &&
+               repeatMode == other.repeatMode && shuffle == other.shuffle;
+    }
 };
 
 struct SmtcPlaybackSource {
@@ -81,11 +101,15 @@ public:
     SmtcMonitor(const SmtcMonitor&) = delete;
     SmtcMonitor& operator=(const SmtcMonitor&) = delete;
 
-    void start(ChangeCallback onChange);
+    // onKugouTimelineStatus 在酷狗进度插件状态变化后触发（子进程消息读取线程）。
+    void start(ChangeCallback onChange, ChangeCallback onKugouTimelineStatus);
     // 更新通用 SMTC 开关与白名单/黑名单过滤配置（运行期实时生效，无需重启）。
     void setGenericSmtcFilter(GenericSmtcFilterConfig config);
     // 仅开关白名单外通用 SMTC 会话识别的便捷入口。
     void setGenericSmtcEnabled(bool enabled);
+    // 设置酷狗进度插件可执行文件路径；传空值停用插件。子进程重启后自动补发。
+    void setKugouTimelinePlugin(std::wstring executablePath);
+    KugouTimelineState kugouTimelineState() const;
     // 返回运行期间检测到的所有非内置 SMTC 会话来源标识（去重、按最近活跃优先）。
     std::vector<std::wstring> observedGenericSources() const;
     SmtcSourceSelection sourceSelection() const;

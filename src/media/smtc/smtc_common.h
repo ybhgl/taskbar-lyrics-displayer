@@ -42,6 +42,9 @@ struct TimelineSample {
     int64_t positionMs = 0;
     int64_t durationMs = 0;
     int64_t anchorUtcMs = 0;
+    // 进度与上一次读取相比按正常速度前进；SMTC 时间线恒为 true，只有酷狗进度插件的
+    // 原始采样会在拖动或切歌后进度字段停住时置为 false，由主进程适配器决定如何处理。
+    bool settled = true;
 };
 
 template <typename PlaybackInfo>

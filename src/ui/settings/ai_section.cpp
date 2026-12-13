@@ -18,16 +18,18 @@ float playerListHeight(size_t count) {
 constexpr const wchar_t* kAiEasterEggsHint =
     L"唱到相应景象时显示背景彩蛋，需要逐字或模拟逐字歌词；竖向、小任务栏和极简模式下不显示。会发送歌名、歌手和歌词原文。";
 
-// 当前配置的显示器为悬浮胶囊时，胶囊高度放不下背景彩蛋，开关置灰并保留偏好。
-bool editingFloatingCapsule(const SettingsState& state) {
-    return state.taskbarViewMode == 3 && state.floatingStyle == 1;
+// 当前配置的显示器为悬浮胶囊或歌词面板时显示专门提示：胶囊高度放不下，歌词面板自行排布
+// 多行歌词。可用性由应用层按当前配置显示器统一计算，开关置灰并保留偏好。
+bool editingFloatingWithoutEasterEggs(const SettingsState& state) {
+    return state.taskbarViewMode == 3 && (state.floatingStyle == 1 || state.floatingStyle == 2);
 }
 
-std::wstring aiEasterEggsCapsuleHint(const SettingsState& state) {
+std::wstring aiEasterEggsFloatingHint(const SettingsState& state) {
+    const wchar_t* styleName = state.floatingStyle == 2 ? L"悬浮歌词面板" : L"悬浮胶囊";
     if (!state.multiMonitorConnected)
-        return L"悬浮胶囊中暂停，切换到其他展示模式后恢复。";
+        return std::wstring(styleName) + L"中暂停，切换到其他展示模式后恢复。";
     return L"当前配置的显示器（" + state.taskbarMonitorLabel +
-           L"）为悬浮胶囊模式，暂停使用；可在标题右侧切换显示器。";
+           L"）为" + styleName + L"，暂停使用；可在标题右侧切换显示器。";
 }
 
 } // namespace
@@ -133,10 +135,12 @@ void updateAiRows(std::vector<Row>& rows, const SettingsState& s) {
         row->enabled = on && (s.aiSyllableTimingEnabled || aiServiceConfigured(s));
     }
     if (auto* row = findRow(kIdAiEasterEggsEnabled)) {
-        const bool capsule = editingFloatingCapsule(s);
+        const bool suspended = editingFloatingWithoutEasterEggs(s);
+        const bool available =
+            s.editingMonitorEasterEggsAvailable && s.renderMode != kRenderModeMinimal;
         row->checked = s.aiEasterEggsEnabled;
-        row->enabled = on && !capsule && (s.aiEasterEggsEnabled || aiServiceConfigured(s));
-        setHint(*row, capsule ? aiEasterEggsCapsuleHint(s) : std::wstring(kAiEasterEggsHint));
+        row->enabled = on && available && (s.aiEasterEggsEnabled || aiServiceConfigured(s));
+        setHint(*row, suspended ? aiEasterEggsFloatingHint(s) : std::wstring(kAiEasterEggsHint));
     }
     if (auto* row = findRow(kIdAiTrackMatchFirstPlayers)) {
         row->minHeight = playerListHeight(s.aiTrackMatchFirstPlayers.size());

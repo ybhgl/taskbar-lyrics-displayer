@@ -4,6 +4,7 @@
 
 #include <windows.h>
 
+#include <cwchar>
 #include <filesystem>
 #include <fstream>
 #include <string_view>
@@ -163,6 +164,27 @@ bool writeFileAtomic(const std::wstring& path, const std::string& data) {
     } catch (...) {
         return false;
     }
+}
+
+uint64_t hashCacheField(uint64_t hash, const std::wstring& text) {
+    for (const wchar_t c : text) {
+        hash ^= static_cast<uint16_t>(c);
+        hash *= 1099511628211ull;
+    }
+    hash ^= 0x0A;
+    hash *= 1099511628211ull;
+    return hash;
+}
+
+std::wstring cacheFilePath(const std::wstring& cacheDir, uint64_t hash, std::wstring_view suffix) {
+    if (cacheDir.empty())
+        return {};
+    wchar_t hex[17] = {};
+    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
+    std::wstring path = cacheDir + L"\\" + hex;
+    path += suffix;
+    path += L".json";
+    return path;
 }
 
 std::wstring transportError(const HttpResponse& response) {

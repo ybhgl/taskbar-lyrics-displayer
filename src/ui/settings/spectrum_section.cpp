@@ -7,7 +7,10 @@ namespace {
 constexpr float kSpectrumStyleRowH = 252.0f;
 
 // 频谱配置是全局的，可用性按设置窗口当前配置的显示器判断；多显示器时提示该显示器的状态。
+// 低渲染模式不显示频谱，同样只置灰并保留配置。
 std::wstring spectrumHostHint(const SettingsState& s) {
+    if (s.renderMode == static_cast<int>(RenderMode::Low))
+        return L"低渲染模式下不显示频谱，配置已保留。";
     if (!s.multiMonitorConnected)
         return s.spectrumHostAvailable
                    ? std::wstring{}
@@ -79,8 +82,9 @@ void updateSpectrumRows(std::vector<Row>& rows, const SettingsState& s) {
         s.editingMonitorVertical && s.taskbarViewMode != static_cast<int>(TaskbarViewMode::AppBar);
     const bool vertical = editingVerticalNonAppBar && s.spectrumHostAvailable;
     const bool minimal = s.renderMode == kRenderModeMinimal;
-    // 悬浮模式只置灰、不改显示值，让用户看到并保留已有配置。
-    const bool available = !minimal && !vertical && s.spectrumHostAvailable;
+    // 悬浮模式、低渲染模式与未启用的显示器只置灰、不改显示值，让用户看到并保留已有配置。
+    const bool available = !minimal && s.renderMode != static_cast<int>(RenderMode::Low) &&
+                           s.editingMonitorSpectrumAvailable;
     if (auto* row = findRow(kIdSpectrum)) {
         row->checked = minimal || vertical ? false : s.spectrumOn;
         row->enabled = available;

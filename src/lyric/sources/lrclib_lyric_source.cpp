@@ -32,6 +32,12 @@ bool lrclibHasWordSync(const nlohmann::json& record) {
            !lyricsfile->get_ref<const std::string&>().empty();
 }
 
+std::wstring lrclibText(const nlohmann::json& record, const char* key) {
+    const auto it = record.find(key);
+    return it != record.end() && it->is_string() ? toWide(it->get_ref<const std::string&>())
+                                                 : std::wstring();
+}
+
 } // namespace
 
 nlohmann::json getLrclib(CURL* curl, const std::string& resource,
@@ -98,9 +104,13 @@ std::vector<LyricLine> fetchLrclib(const std::wstring& title, const std::wstring
         const auto record = getLrclib(curl.get(), resource, &request);
         auto lines = parseLrclibLyrics(record);
         if (!lines.empty()) {
-            info.matchedTitle = toWide(record.value("trackName", std::string()));
-            info.matchedArtist = toWide(record.value("artistName", std::string()));
-            info.matchedDurationMs = static_cast<int64_t>(record.value("duration", 0.0) * 1000.0);
+            info.matchedTitle = lrclibText(record, "trackName");
+            info.matchedArtist = lrclibText(record, "artistName");
+            const auto duration = record.find("duration");
+            info.matchedDurationMs =
+                duration != record.end() && duration->is_number()
+                    ? static_cast<int64_t>(duration->get<double>() * 1000.0)
+                    : 0;
             return lines;
         }
     }

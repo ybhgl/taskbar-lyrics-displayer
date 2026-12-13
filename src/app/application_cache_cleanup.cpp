@@ -195,6 +195,10 @@ void App::confirmCacheCleanup() {
         payload->idleData = idle_.hasCachedData();
         idle_.clearCachedData();
     }
+    // 手动搜索窗口的 AI 请求与主流程共用同一 Provider 与缓存目录，删盘前一并取消。
+    if (manualSearchDialog && manualSearchDialog->isOpen())
+        manualSearchDialog->cancelAiRequests(selected(CacheKind::AiSecondary),
+                                             selected(CacheKind::AiTrackMatch));
     if (selected(CacheKind::AiSecondary))
         playback_.invalidateAiSecondaryCacheState();
     if (selected(CacheKind::AiTrackMatch))

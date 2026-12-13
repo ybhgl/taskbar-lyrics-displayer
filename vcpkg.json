@@ -2,9 +2,15 @@
   "name": "qqmusic-lyric",
   "version-string": "0.1.0",
   "builtin-baseline": "ea1a7396b05637a53bf23c078647ecc0edee4b80",
+  "vcpkg-configuration": {
+    "overlay-triplets": [
+      "./triplets"
+    ]
+  },
   "dependencies": [
     "curl",
     "nlohmann-json",
+    "opencc",
     "taglib",
     "zlib",
     "yaml-cpp"

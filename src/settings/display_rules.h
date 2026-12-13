@@ -19,6 +19,30 @@ constexpr bool viewModeUsesInlineLayout(TaskbarViewMode mode) {
     return mode == TaskbarViewMode::Embedded || mode == TaskbarViewMode::Floating;
 }
 
+// 显示器能否承载内嵌控件与悬浮卡片；沉浸与 Dock 模式使用固定的播放控件，不展开卡片。
+// verticalTaskbar 包含显示器没有系统任务栏的情况。
+constexpr bool hostUsesInlineLayout(TaskbarViewMode mode, bool verticalTaskbar) {
+    return viewModeUsesInlineLayout(effectiveTaskbarViewMode(mode, verticalTaskbar));
+}
+
+// 横向内嵌或横向悬浮（竖向胶囊除外）的显示器才能调整内嵌控件的显示方式。
+constexpr bool hostUsesHorizontalInlineLayout(TaskbarViewMode mode, FloatingStyle floatingStyle,
+                                              bool capsuleVertical, bool verticalTaskbar) {
+    if (mode == TaskbarViewMode::Floating)
+        return !(floatingStyle == FloatingStyle::Capsule && capsuleVertical);
+    return !verticalTaskbar && effectiveTaskbarViewMode(mode, false) == TaskbarViewMode::Embedded;
+}
+
+// 仅横向内嵌、横向悬浮胶囊和歌词面板按用户设置对齐；沉浸、Dock、透明歌词条、
+// 竖向胶囊与竖向任务栏固定居中。verticalTaskbar 包含显示器没有系统任务栏的情况。
+constexpr bool lyricAlignmentEditable(TaskbarViewMode mode, FloatingStyle floatingStyle,
+                                      bool capsuleVertical, bool verticalTaskbar) {
+    if (mode == TaskbarViewMode::Floating)
+        return (floatingStyle == FloatingStyle::Capsule && !capsuleVertical) ||
+               floatingStyle == FloatingStyle::LyricPanel;
+    return !verticalTaskbar && effectiveTaskbarViewMode(mode, false) == TaskbarViewMode::Embedded;
+}
+
 constexpr bool canEditInlineControlDisplayMode(TaskbarViewMode effectiveMode, bool vertical,
                                                bool controlsEnabled, HoverControlStyle style) {
     return viewModeUsesInlineLayout(effectiveMode) && !vertical && controlsEnabled &&

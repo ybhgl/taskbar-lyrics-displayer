@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lyric/lyric_provider.h"
+#include "util/text_encoding.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -35,8 +36,8 @@ private:
     std::vector<LyricRequestDiagnostic> records_;
 };
 
-std::string toUtf8(const std::wstring& w);
-std::wstring toWide(const std::string& s);
+using text_encoding::toUtf8;
+using text_encoding::toWide;
 std::string jsonString(const nlohmann::json& value);
 std::string xmlInnerText(const std::string& xml, const std::string& tag);
 

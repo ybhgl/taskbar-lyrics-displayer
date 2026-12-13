@@ -43,6 +43,22 @@ void drawMediaPet(const PagePaintContext& context, ID2D1DeviceContext* rt, float
 
 void drawMediaContent(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
                       bool useCachedLayers) {
+    if (!rt)
+        return;
+    drawSource(context, rt);
+    drawMediaBody(context, rt, w, useCachedLayers);
+}
+
+void drawMediaBody(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
+                   bool useCachedLayers) {
+    if (!rt)
+        return;
+    drawMediaInfo(context, rt, w, useCachedLayers);
+    drawMediaButtons(context, rt, context.media.media);
+}
+
+void drawMediaInfo(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
+                   bool useCachedLayers) {
     auto& media = context.media.media;
     auto& titleLayout = context.resources.titleLayout;
     auto& artistLayout = context.resources.artistLayout;
@@ -55,15 +71,21 @@ void drawMediaContent(const PagePaintContext& context, ID2D1DeviceContext* rt, f
 
     if (!rt)
         return;
-    drawSource(context, rt);
-    drawCover(context, rt, useCachedLayers);
+    if (!context.state.coverHidden)
+        drawCover(context, rt, useCachedLayers);
     drawMediaTitles(context, rt, w, titleLayout, titleWidth, titleHeight, titleScrollOffset,
                     artistLayout, artistWidth, artistHeight, artistScrollOffset);
     drawMediaPet(context, rt, w);
     drawProgress(context, rt, w, media);
-    const int buttonCount = media.canRepeat ? 4 : 3;
+}
+
+void drawMediaButtons(const PagePaintContext& context, ID2D1DeviceContext* rt,
+                      const OverlayMediaInfo& content) {
+    if (!rt)
+        return;
+    const int buttonCount = content.canRepeat ? 4 : 3;
     for (int i = 0; i < buttonCount; ++i)
-        drawButton(context, rt, i, media);
+        drawButton(context, rt, i, content);
 }
 
 void drawMediaSnapshot(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,

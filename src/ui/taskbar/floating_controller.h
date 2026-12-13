@@ -2,6 +2,7 @@
 
 #include "model/display_types.h"
 #include "ui/taskbar/layout.h"
+#include "ui/taskbar/lyric_panel_layout.h"
 #include "ui/taskbar/placement.h"
 
 #include <d2d1.h>
@@ -30,9 +31,33 @@ struct FloatingLayoutChange {
     bool styleChanged = false;
     bool orientationChanged = false;
     bool barScaleChanged = false;
+    bool barSecondaryScaleChanged = false;
+    bool barSecondaryEffectsChanged = false;
     bool invertBackgroundChanged = false;
     bool lockedChanged = false;
     bool topmostChanged = false;
+    // 歌词面板缩放改变字号；行数、倾斜角、头部显隐与行排列只改变几何。
+    bool panelScaleChanged = false;
+    bool panelGeometryChanged = false;
+};
+
+// 歌词面板内容区（未倾斜前，DIP，相对内容左上角）的分区。
+struct FloatingPanelContentLayout {
+    float width = 0.0f;
+    float height = 0.0f;
+    bool header = false;
+    float headerTop = 0.0f;
+    float headerHeight = 0.0f;
+    bool cover = false;
+    float coverX = 0.0f;
+    float coverY = 0.0f;
+    float coverSize = 0.0f;
+    float infoX = 0.0f;
+    float infoWidth = 0.0f;
+    float lyricX = 0.0f;
+    float lyricTop = 0.0f;
+    float lyricWidth = 0.0f;
+    float lyricHeight = 0.0f;
 };
 
 struct FloatingIslandStartResult {
@@ -62,7 +87,7 @@ struct FloatingPeekPollAction {
     bool beginHide = false;
 };
 
-// 悬浮模式（透明歌词条、胶囊及贴边折叠灵动岛）的几何、交互与状态机控制器。
+// 悬浮模式（透明歌词条、胶囊及贴边折叠灵动岛、歌词面板）的几何、交互与状态机控制器。
 class FloatingController {
 public:
     static constexpr float kBarWidthDip = 520.0f;
@@ -78,6 +103,15 @@ public:
     static constexpr float kIslandHeightDip = 34.0f;
     static constexpr float kIslandSlantRatio = 0.5f;
     static constexpr float kIslandFarRadius = 12.0f;
+    static constexpr float kPanelWidthDip = 420.0f;
+    static constexpr float kPanelLyricScale = 1.15f;
+    static constexpr float kPanelPaddingDip = 14.0f;
+    static constexpr float kPanelHeaderDip = 44.0f;
+    static constexpr float kPanelHeaderGapDip = 8.0f;
+    static constexpr float kPanelCoverDip = 36.0f;
+    static constexpr float kPanelCoverGapDip = 10.0f;
+    static constexpr float kPanelRowGapDip = 10.0f;
+    static constexpr float kPanelCornerRadius = 12.0f;
     static constexpr UINT kPollMs = 50;
     static constexpr UINT kIslandExpandDelayMs = 120;
     static constexpr UINT kIslandCollapseDelayMs = 450;
@@ -92,6 +126,7 @@ public:
 
     const FloatingLayout& layout() const { return layout_; }
     bool isBar(bool floatingActive) const;
+    bool isPanel(bool floatingActive) const;
     bool isVerticalCapsule(bool floatingActive) const;
     bool verticalPopupOnRight() const { return layout_.capsuleCenterX < 0.5; }
     bool locked() const { return layout_.locked; }
@@ -99,8 +134,23 @@ public:
     bool invertBackground() const { return layout_.invertBackground; }
     bool wantsPollTimer(bool floatingActive) const;
     float barScale() const;
+    float panelScale() const;
     float heightDip(bool floatingActive) const;
     float lyricFontScale(bool floatingActive) const;
+    // 透明歌词条第二行相对默认字号的倍率；其他样式与模式为 1。
+    float secondaryFontScale(bool floatingActive) const;
+    bool secondaryEffects(bool floatingActive) const;
+    // 第二行放大后歌词条增加的高度（DIP），由宿主按字号格式测量后写入；返回是否变化。
+    bool setBarSecondaryExtraDip(float extraDip);
+    // 歌词面板计算高度用的行高：主行、辅助歌词与行距，无论是否开启辅助歌词都计入辅助歌词，
+    // 保证面板高度不随开关变化；由宿主按字号格式测量后写入，返回是否变化。
+    bool setPanelRowPitchDip(float pitchDip);
+    float panelRowPitchDip() const;
+    // 歌词面板顶部是否留出封面与歌曲信息区：宿主按有效外观的封面与歌曲信息开关写入，
+    // 任一显示即保留；返回是否变化。
+    bool setPanelHeaderVisible(bool visible);
+    FloatingPanelContentLayout panelContentLayout(bool coverVisible) const;
+    LyricPanelProjection panelProjection(float scale) const;
     float toolsReserveDip(bool floatingActive) const;
     float verticalLengthDip(bool floatingActive, bool songInfoVisible, bool mediaScene) const;
     float contentWidthDip(bool floatingActive, const FloatingSizeMetrics& m) const;
@@ -146,6 +196,8 @@ public:
                                      float durationMs);
     FloatingIslandPollAction pollIsland(bool floatingActive, ULONGLONG now, bool overWindow,
                                         bool overPopup, bool mouseOver);
+    // 锁定态：inToolZone 为宿主判定的可点击热区（快捷按钮区或专辑封面），位于热区时撤掉
+    // 鼠标穿透并取消淡出。
     FloatingPeekPollAction pollPeek(bool floatingActive, ULONGLONG now, bool visible,
                                     bool hiddenPhase, bool yieldAllowed, bool insideWindow,
                                     bool inToolZone, UINT yieldDelayMs);
@@ -170,6 +222,9 @@ public:
 
 private:
     FloatingLayout layout_;
+    float barSecondaryExtraDip_ = 0.0f;
+    float panelRowPitchDip_ = 0.0f;
+    bool panelHeaderVisible_ = true;
     int toolHover_ = -1;
     int toolPressed_ = -1;
     bool toolHot_ = false;

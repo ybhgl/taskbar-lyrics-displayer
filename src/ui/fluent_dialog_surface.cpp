@@ -417,7 +417,7 @@ bool FluentDialogSurface::paint(HDC hdc, bool backdrop, const PaintCallback& cal
         textCache_.layouts.clear();
     if (!renderer_.initialize())
         return false;
-    renderer_.setDpi(dpi_);
+    renderer_.setWindowDpi(hwnd_, dpi_);
     auto* target = renderer_.renderTarget();
     if (!target)
         return false;

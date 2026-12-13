@@ -148,6 +148,11 @@ struct SongToast::Impl {
         } else {
             self = reinterpret_cast<Impl*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         }
+        if (msg == WM_NCDESTROY) {
+            // WM_DESTROY 已清空 hwnd；最后一条消息直接用真实句柄交给系统，并解除与 Impl 的关联。
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
         if (self)
             return self->handle(msg, wp, lp);
         return DefWindowProcW(h, msg, wp, lp);
@@ -1262,100 +1267,126 @@ struct SongToast::Impl {
     }
 };
 
-SongToast::SongToast() : impl_(std::make_unique<Impl>()) {}
+SongToast::SongToast() : thread_(std::make_unique<UiThread>(L"song-toast")) {
+    thread_->invoke([this] {
+        impl_ = std::make_unique<Impl>();
+        runtime_log::writef(L"[ui][thread] role=song-toast thread=%lu", GetCurrentThreadId());
+    });
+}
 
 SongToast::~SongToast() {
     destroy();
+    thread_->invoke([this] { impl_.reset(); });
+}
+
+void SongToast::post(std::function<void()> action) {
+    // 投递只在线程退出阶段失败，此时弹窗已不再显示，直接丢弃。
+    thread_->post(std::move(action));
 }
 
 bool SongToast::create(HINSTANCE inst) {
-    if (impl_->hwnd)
+    return thread_->invoke([=, this] {
+        if (impl_->hwnd)
+            return true;
+        impl_->inst = inst;
+        impl_->refreshClientAnimations();
+        if (!impl_->renderer.initialize())
+            return false;
+        if (!impl_->createTextFormats())
+            return false;
+
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = Impl::wndProc;
+        wc.hInstance = inst;
+        wc.lpszClassName = kWndClassName;
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        RegisterClassExW(&wc);
+
+        const DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED |
+                              WS_EX_TRANSPARENT | WS_EX_NOREDIRECTIONBITMAP;
+        impl_->hwnd = CreateWindowExW(exStyle, kWndClassName, L"QQMusicLyricSongToast", WS_POPUP,
+                                      0, 0, 1, 1, nullptr, nullptr, inst, impl_.get());
+        if (!impl_->hwnd)
+            return false;
+        if (!SetLayeredWindowAttributes(impl_->hwnd, 0, 255, LWA_ALPHA)) {
+            runtime_log::writef(L"[song-toast] layered window initialization failed: %lu",
+                                GetLastError());
+            DestroyWindow(impl_->hwnd);
+            return false;
+        }
+        impl_->dpi = GetDpiForWindow(impl_->hwnd);
+        if (impl_->dpi == 0)
+            impl_->dpi = GetDpiForSystem();
         return true;
-    impl_->inst = inst;
-    impl_->refreshClientAnimations();
-    if (!impl_->renderer.initialize())
-        return false;
-    if (!impl_->createTextFormats())
-        return false;
-
-    WNDCLASSEXW wc{};
-    wc.cbSize = sizeof(wc);
-    wc.lpfnWndProc = Impl::wndProc;
-    wc.hInstance = inst;
-    wc.lpszClassName = kWndClassName;
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc);
-
-    const DWORD exStyle = WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT |
-                          WS_EX_NOREDIRECTIONBITMAP;
-    impl_->hwnd = CreateWindowExW(exStyle, kWndClassName, L"QQMusicLyricSongToast", WS_POPUP,
-                                  0, 0, 1, 1, nullptr, nullptr, inst, impl_.get());
-    if (!impl_->hwnd)
-        return false;
-    if (!SetLayeredWindowAttributes(impl_->hwnd, 0, 255, LWA_ALPHA)) {
-        runtime_log::writef(L"[song-toast] layered window initialization failed: %lu", GetLastError());
-        DestroyWindow(impl_->hwnd);
-        return false;
-    }
-    impl_->dpi = GetDpiForWindow(impl_->hwnd);
-    if (impl_->dpi == 0)
-        impl_->dpi = GetDpiForSystem();
-    return true;
+    });
 }
 
 void SongToast::destroy() {
-    if (impl_ && impl_->hwnd)
-        DestroyWindow(impl_->hwnd);
+    thread_->invoke([this] {
+        if (impl_ && impl_->hwnd)
+            DestroyWindow(impl_->hwnd);
+    });
 }
 
 void SongToast::setEnabled(bool enabled) {
-    impl_->enabled = enabled;
-    if (!enabled)
-        impl_->hideImmediate();
+    post([this, enabled] {
+        impl_->enabled = enabled;
+        if (!enabled)
+            impl_->hideImmediate();
+    });
 }
 
 void SongToast::setDurationSec(int seconds) {
-    impl_->durationSec = std::clamp(seconds, 1, 10);
+    post([this, seconds] { impl_->durationSec = std::clamp(seconds, 1, 10); });
 }
 
 void SongToast::setPlacementTop(bool top) {
-    if (impl_->placementTop == top)
-        return;
-    impl_->placementTop = top;
-    if (impl_->visible) {
-        // 位置改变需要重新抓背后内容
-        impl_->backdropDirty = true;
-        impl_->layoutAndPosition();
-        impl_->render();
-    }
+    post([this, top] {
+        if (impl_->placementTop == top)
+            return;
+        impl_->placementTop = top;
+        if (impl_->visible) {
+            // 位置改变需要重新抓背后内容
+            impl_->backdropDirty = true;
+            impl_->layoutAndPosition();
+            impl_->render();
+        }
+    });
 }
 
 void SongToast::showSong(const OverlayMediaInfo& info) {
-    impl_->media = info;
-    impl_->showSong();
+    post([this, info] {
+        impl_->media = info;
+        impl_->showSong();
+    });
 }
 
 void SongToast::setFollowMouseMonitor(bool follow) {
-    if (impl_->followMouseMonitor == follow)
-        return;
-    impl_->followMouseMonitor = follow;
-    impl_->targetMonitor = impl_->selectedMonitor();
-    if (impl_->visible) {
-        impl_->backdropDirty = true;
-        if (impl_->layoutAndPosition())
-            impl_->render();
-    }
+    post([this, follow] {
+        if (impl_->followMouseMonitor == follow)
+            return;
+        impl_->followMouseMonitor = follow;
+        impl_->targetMonitor = impl_->selectedMonitor();
+        if (impl_->visible) {
+            impl_->backdropDirty = true;
+            if (impl_->layoutAndPosition())
+                impl_->render();
+        }
+    });
 }
 
 void SongToast::setMedia(const OverlayMediaInfo& info) {
-    impl_->setMedia(info);
+    post([this, info] { impl_->setMedia(info); });
 }
 
 void SongToast::hideImmediate() {
-    impl_->hideImmediate();
+    post([this] { impl_->hideImmediate(); });
 }
 
 void SongToast::refreshTheme() {
-    if (impl_->hwnd)
-        SendMessageW(impl_->hwnd, WM_THEMECHANGED, 0, 0);
+    post([this] {
+        if (impl_->hwnd)
+            SendMessageW(impl_->hwnd, WM_THEMECHANGED, 0, 0);
+    });
 }

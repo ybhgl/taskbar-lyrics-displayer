@@ -6,6 +6,7 @@
 #include "lyric/local_lyric_index.h"
 #include "lyric/lyric_matching.h"
 #include "lyric/simulated_karaoke.h"
+#include "lyric/word_timing.h"
 #include "lyric/sources/kugou_lyric_source.h"
 #include "lyric/sources/netease_lyric_source.h"
 
@@ -124,6 +125,57 @@ TEST_CASE("lyric_sources.yrc_and_krc_parsing") {
     EXPECT_EQ(krcLines[0].chars.size(), 2u);
     EXPECT_EQ(krcLines[0].translation, std::wstring(L"世界"));
     EXPECT_EQ(krcLines[0].romanization, std::wstring(L"shi jie"));
+
+}
+
+TEST_CASE("word_timing.repair_missing_and_short_words") {
+    // KRC 以 <0,0,0> 占位缺少时间的词，解析后为行首起点、1 毫秒时长。
+    const std::string krc =
+        "[9559,2180]<0,0,0>Policeman <870,290,0>fire <1160,540,0>fighter <1700,220,0>or "
+        "<1920,260,0>a <0,0,0>postman\r\n"
+        "[12749,1990]<0,0,0>'Cause <0,210,0>I've <210,590,0>got\r\n"
+        "[20000,1000]<0,500,0>end <0,0,0>tail\r\n"
+        "[20600,500]<0,500,0>next\r\n"
+        "[30000,3000]<0,300,0>开<300,2,0>心<302,300,0>有<1500,300,0>种\r\n"
+        "[40000,2000]<0,400,0>人<400,400,0>来<800,0,0> <800,400,0>喔\r\n"
+        "[50000,2000]<0,400,0>喜<400,400,0>欢<800,40,0>黑\r\n";
+    std::vector<LyricLine> lines;
+    EXPECT_TRUE(lyric_detail::parseKrc(krc, lines));
+    EXPECT_EQ(lines.size(), 7u);
+    lyric_timing::repairWordTimings(lines);
+
+    // 行首缺少时间：取到下一个词开始之前的空隙；行尾：按本行平均词长延伸。
+    const auto& police = lines[0].chars;
+    EXPECT_EQ(police.size(), 6u);
+    EXPECT_EQ(police[0].startMs, 9559);
+    EXPECT_EQ(police[0].endMs, 9559 + 870);
+    EXPECT_EQ(police[1].startMs, 9559 + 870); // 时间正常的词保持原样
+    EXPECT_EQ(police[5].startMs, 9559 + 2180);
+    EXPECT_EQ(police[5].endMs, 9559 + 2180 + 327);
+    // 行首没有空隙：与下一个词平分其时长。
+    const auto& cause = lines[1].chars;
+    EXPECT_EQ(cause[0].endMs, 12749 + 105);
+    EXPECT_EQ(cause[1].startMs, 12749 + 105);
+    EXPECT_EQ(cause[2].startMs, 12749 + 210);
+    // 行尾延伸不越过下一行开始。
+    const auto& tail = lines[2].chars;
+    EXPECT_EQ(tail[1].startMs, 20500);
+    EXPECT_EQ(tail[1].endMs, 20600);
+    // 行中缺少时间且没有空隙：与下一个词平分其时长，之后的词保持原样。
+    const auto& middle = lines[4].chars;
+    EXPECT_EQ(middle[1].startMs, 30300);
+    EXPECT_EQ(middle[1].endMs, 30451);
+    EXPECT_EQ(middle[2].startMs, 30451);
+    EXPECT_EQ(middle[2].endMs, 30602);
+    EXPECT_EQ(middle[3].startMs, 31500);
+    // 空白词不分走后一个词的时长。
+    const auto& spaced = lines[5].chars;
+    EXPECT_EQ(spaced[3].startMs, 40800);
+    EXPECT_EQ(spaced[3].endMs, 41200);
+    // 行尾远短于平均词长的词延长到平均词长。
+    const auto& shortTail = lines[6].chars;
+    EXPECT_EQ(shortTail[2].startMs, 50800);
+    EXPECT_EQ(shortTail[2].endMs, 50800 + 280);
 }
 
 TEST_CASE("simulated_karaoke.vocal_tokens_and_ai_syllable_weights") {

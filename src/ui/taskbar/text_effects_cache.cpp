@@ -1,4 +1,5 @@
 #include "ui/taskbar/text_effects_cache.h"
+#include "graphics/text_rendering.h"
 
 void LyricTextEffectsCache::clear() {
     for (auto& entry : textFxCaches_) {
@@ -30,15 +31,17 @@ ID2D1Bitmap* LyricTextEffectsCache::bitmap(ID2D1RenderTarget* rt, UINT dpi,
     }
     if (!entry) {
         entry = &textFxCaches_[0];
-        if (textFxCaches_[1].lastUse < entry->lastUse)
-            entry = &textFxCaches_[1];
+        for (auto& candidate : textFxCaches_) {
+            if (candidate.lastUse < entry->lastUse)
+                entry = &candidate;
+        }
         if (entry->target)
             entry->target->Release();
         *entry = {};
         if (FAILED(rt->CreateCompatibleRenderTarget(D2D1::SizeF(wDip, hDip), &entry->target)))
             return nullptr;
         entry->target->SetAntialiasMode(rt->GetAntialiasMode());
-        entry->target->SetTextAntialiasMode(rt->GetTextAntialiasMode());
+        graphics::inheritTextRendering(rt, entry->target);
         static constexpr float kDirs[8][2] = {
             {1.0f, 0.0f},  {0.7071f, 0.7071f},   {0.0f, 1.0f},  {-0.7071f, 0.7071f},
             {-1.0f, 0.0f}, {-0.7071f, -0.7071f}, {0.0f, -1.0f}, {0.7071f, -0.7071f}};

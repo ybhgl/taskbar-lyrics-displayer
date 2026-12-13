@@ -1,4 +1,5 @@
 #include "lyric/lrc_parser.h"
+#include "util/text_encoding.h"
 
 #include <windows.h>
 
@@ -14,31 +15,8 @@ namespace {
 constexpr size_t kMaxLocalLyricBytes = 2 * 1024 * 1024;
 constexpr int64_t kMaxOffsetMs = 600000;
 
-std::wstring toWide(const std::string& text) {
-    if (text.empty())
-        return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0);
-    if (length <= 0)
-        return {};
-    std::wstring result(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(),
-                        length);
-    return result;
-}
-
-std::string wideToUtf8(const std::wstring& text) {
-    if (text.empty())
-        return {};
-    const int length = WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
-                                           nullptr, 0, nullptr, nullptr);
-    if (length <= 0)
-        return {};
-    std::string result(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()), result.data(),
-                        length, nullptr, nullptr);
-    return result;
-}
+using text_encoding::toUtf8;
+using text_encoding::toWide;
 
 bool decodeCodePageToWide(UINT codePage, DWORD flags, const std::string& raw, std::wstring& out) {
     out.clear();
@@ -268,7 +246,7 @@ std::string decodeLocalLyricBytesToUtf8(const std::string& rawBytes) {
         std::wstring check;
         if (decodeCodePageToWide(CP_UTF8, MB_ERR_INVALID_CHARS, body, check))
             return body;
-        return wideToUtf8(toWide(body));
+        return toUtf8(toWide(body));
     }
 
     // UTF-16 LE BOM
@@ -282,7 +260,7 @@ std::string decodeLocalLyricBytesToUtf8(const std::string& rawBytes) {
             const uint16_t hi = static_cast<unsigned char>(rawBytes[2 + i * 2 + 1]);
             wide[i] = static_cast<wchar_t>(lo | (hi << 8));
         }
-        return wideToUtf8(wide);
+        return toUtf8(wide);
     }
 
     // UTF-16 BE BOM
@@ -296,7 +274,7 @@ std::string decodeLocalLyricBytesToUtf8(const std::string& rawBytes) {
             const uint16_t lo = static_cast<unsigned char>(rawBytes[2 + i * 2 + 1]);
             wide[i] = static_cast<wchar_t>(lo | (hi << 8));
         }
-        return wideToUtf8(wide);
+        return toUtf8(wide);
     }
 
     // 无 BOM：先严格检验 UTF-8，失败则依次回退 GB18030 与系统默认 ANSI。
@@ -304,9 +282,9 @@ std::string decodeLocalLyricBytesToUtf8(const std::string& rawBytes) {
     if (decodeCodePageToWide(CP_UTF8, MB_ERR_INVALID_CHARS, rawBytes, wide))
         return rawBytes;
     if (decodeCodePageToWide(54936, MB_ERR_INVALID_CHARS, rawBytes, wide))
-        return wideToUtf8(wide);
+        return toUtf8(wide);
     if (decodeCodePageToWide(CP_ACP, 0, rawBytes, wide))
-        return wideToUtf8(wide);
+        return toUtf8(wide);
     return {};
 }
 

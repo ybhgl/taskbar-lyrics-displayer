@@ -1,5 +1,6 @@
 #include "ui/manual_search_preview.h"
 
+#include "lyric/word_timing.h"
 #include "ui/fluent_theme.h"
 #include "ui/font_sizes.h"
 
@@ -141,6 +142,8 @@ void ManualSearchPreview::resetView(int64_t playbackPositionMs) {
 void ManualSearchPreview::setLines(const std::vector<LyricLine>& lines,
                                    int64_t playbackPositionMs) {
     lines_ = lines;
+    // 预览与任务栏使用相同的逐字修复，选择前后看到的逐字效果一致。
+    lyric_timing::repairWordTimings(lines_);
     sourceTranslations_.clear();
     sourceRomanizations_.clear();
     sourceTranslations_.reserve(lines_.size());

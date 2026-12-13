@@ -1,4 +1,5 @@
 #include "app/application_internal.h"
+#include "plugins/kugou/kugou_timeline_protocol.h"
 #include "idle/holiday_festival.h"
 #include "settings/display_rules.h"
 #include "ui/font_style.h"
@@ -27,49 +28,116 @@ void App::logSettingInt(const wchar_t* name, int value) {
 }
 
 void App::applySongInfoVisible(bool on) {
+    if (!editingMonitorScope().songInfoEditable)
+        return;
     settings_.songInfoVisible_ = on;
     logSettingBool(L"song-info-visible", on);
     commitAppearanceSettings();
 }
 
 void App::applyAlbumCoverVisible(bool on) {
+    if (!editingMonitorScope().songInfoEditable)
+        return;
     settings_.albumCoverVisible_ = on;
     logSettingBool(L"album-cover-visible", on);
     commitAppearanceSettings();
 }
 
 void App::applyPlatformIconVisible(bool on) {
+    if (!editingMonitorScope().songInfoEditable)
+        return;
     settings_.platformIconVisible_ = on;
     logSettingBool(L"platform-icon-visible", on);
     commitAppearanceSettings();
 }
 
 void App::applyCoverEffect(AlbumCoverEffect effect) {
+    if (!editingMonitorScope().songInfoEditable)
+        return;
     settings_.albumCoverEffect_ = effect;
     logSettingInt(L"album-cover-effect", static_cast<int>(effect));
     commitAppearanceSettings();
 }
 
-bool App::editingMonitorAllowsSpectrum() const {
+App::EditingMonitorScope App::editingMonitorScope() const {
+    EditingMonitorScope scope;
     const auto displays = enumerateTaskbarDisplays();
     const std::wstring editingId = resolveEditingMonitorDeviceName(displays);
     const auto editingDisplayIt =
         std::find_if(displays.begin(), displays.end(),
                      [&](const auto& item) { return item.deviceName == editingId; });
-    const MonitorTaskbarSettings editingProfile =
-        editingDisplayIt != displays.end() ? monitorSettingsForDisplay(*editingDisplayIt)
-                                           : monitorSettingsForDevice(editingId);
-    if (editingProfile.viewMode == TaskbarViewMode::Floating)
-        return false;
-    const TaskbarHost* editingHost = findHostForMonitor(editingId);
-    const bool editingVertical =
-        editingHost ? editingHost->isVerticalSystemTaskbar()
-                    : (editingDisplayIt != displays.end()
-                           ? (editingDisplayIt->taskbarWindow && !editingDisplayIt->horizontalTaskbar)
-                           : taskbarVertical_);
-    if (editingVertical && editingProfile.viewMode != TaskbarViewMode::AppBar)
-        return false;
-    return true;
+    const bool editingPrimary =
+        editingDisplayIt != displays.end() ? editingDisplayIt->primary : true;
+    scope.profile = editingDisplayIt != displays.end() ? monitorSettingsForDisplay(*editingDisplayIt)
+                                                       : monitorSettingsForDevice(editingId);
+    scope.host = findHostForMonitor(editingId);
+    scope.hasTaskbar =
+        editingDisplayIt != displays.end() ? (editingDisplayIt->taskbarWindow != nullptr) : true;
+    scope.vertical =
+        scope.host ? scope.host->isVerticalSystemTaskbar()
+                   : (editingDisplayIt != displays.end()
+                          ? (editingDisplayIt->taskbarWindow && !editingDisplayIt->horizontalTaskbar)
+                          : taskbarVertical_);
+    if (displays.size() > 1) {
+        for (const auto& display : displays) {
+            if (display.deviceName == editingId)
+                continue;
+            const auto profile = monitorSettingsForDisplay(display);
+            if (profile.enabled &&
+                (!display_rules::viewModeNeedsTaskbar(profile.viewMode) ||
+                 display.taskbarWindow != nullptr))
+                ++scope.otherEnabledCount;
+        }
+    }
+    scope.multiMonitor = displays.size() > 1;
+    scope.enabled = !scope.multiMonitor || scope.profile.enabled ||
+                    (scope.otherEnabledCount == 0 && editingPrimary);
+    const bool verticalOrNoTaskbar = scope.vertical || !scope.hasTaskbar;
+    const auto& floating = scope.profile.floating;
+    const TaskbarViewMode mode = scope.profile.viewMode;
+    const bool floatingMode = mode == TaskbarViewMode::Floating;
+    const bool floatingBar = floatingMode && floating.style == FloatingStyle::LyricBar;
+    const bool floatingPanel = floatingMode && floating.style == FloatingStyle::LyricPanel;
+    scope.floatingCapsule = floatingMode && floating.style == FloatingStyle::Capsule;
+    // 与有效外观一致：悬浮窗口只有竖向胶囊竖排，其余模式按系统任务栏方向，Dock 始终横排。
+    scope.layoutVertical = floatingMode ? scope.floatingCapsule && floating.capsuleVertical
+                                        : scope.vertical && mode != TaskbarViewMode::AppBar;
+    scope.compact = scope.host && scope.host->isCompactTaskbar();
+    scope.inlineLayout =
+        scope.enabled &&
+        display_rules::hostUsesInlineLayout(mode, verticalOrNoTaskbar);
+    // 快捷启动的应用列表同时供悬浮卡片与 Dock 的快捷应用按钮使用；沉浸模式两者都不显示。
+    scope.quickStartEditable =
+        scope.inlineLayout || (scope.enabled && mode == TaskbarViewMode::AppBar);
+    scope.horizontalInline =
+        scope.enabled && display_rules::hostUsesHorizontalInlineLayout(
+                             mode, floating.style, floating.capsuleVertical,
+                             verticalOrNoTaskbar) &&
+        !floatingPanel;
+    // 歌词面板只承载内嵌控件且由面板自身开关控制，不使用媒体控件页的播放控件设置。
+    scope.hoverControlsEditable = scope.inlineLayout && !floatingPanel;
+    scope.alignmentEditable =
+        scope.enabled && display_rules::lyricAlignmentEditable(mode, floating.style,
+                                                               floating.capsuleVertical,
+                                                               verticalOrNoTaskbar);
+    scope.songInfoEditable = scope.enabled && !floatingBar;
+    scope.doubleLineEditable =
+        scope.enabled && !scope.layoutVertical && !floatingPanel && !scope.compact;
+    scope.idleQuoteAlignmentEditable =
+        scope.enabled && !scope.layoutVertical && !floatingBar && !floatingPanel;
+    scope.easterEggsAvailable = scope.enabled && !scope.layoutVertical && !scope.compact &&
+                                !scope.floatingCapsule && !floatingPanel;
+    // 悬浮窗口本身不做切歌动画，只有展开的媒体卡片播放；歌词面板不展开媒体卡片。
+    scope.songTransitionAvailable =
+        scope.enabled && (!floatingMode || (!floatingPanel && settings_.hoverPlaybackControls_ &&
+                                            settings_.hoverControlStyle_ == HoverControlStyle::Popup));
+    scope.spectrumAvailable = scope.enabled && !floatingMode &&
+                              !(scope.vertical && mode != TaskbarViewMode::AppBar);
+    return scope;
+}
+
+bool App::editingMonitorAllowsSpectrum() const {
+    return editingMonitorScope().spectrumAvailable;
 }
 
 void App::applySpectrumOn(bool on) {
@@ -125,6 +193,8 @@ void App::applySpectrumGradient(bool on) {
 void App::applySpectrumEffect(int effect, bool on) {
     if (effect < 0 || effect >= kSpectrumEffectCount)
         return;
+    if (!editingMonitorAllowsSpectrum())
+        return;
     const uint32_t bit = spectrumEffectBit(kSpectrumEffects[effect]);
     if (on)
         settings_.spectrumEffects_ |= bit;
@@ -137,13 +207,24 @@ void App::applySpectrumEffect(int effect, bool on) {
 void App::applyLyricEffect(int effect, bool on) {
     if (effect < 0 || effect >= kLyricEffectCount || lyricEffectRetired(effect))
         return;
+    // 星尘跟唱需要歌词下方的空间：当前配置的显示器为胶囊或小任务栏时不调整。
+    if (effect == static_cast<int>(LyricEffect::Stardust)) {
+        const EditingMonitorScope scope = editingMonitorScope();
+        if (scope.floatingCapsule || scope.compact)
+            return;
+    }
     settings_.lyricEffects_ = withLyricEffect(settings_.lyricEffects_,
                                              static_cast<LyricEffect>(effect), on);
-    if (on && effect == static_cast<int>(LyricEffect::Stardust) &&
-        display_rules::resolveLyricConflict(settings_, display_rules::LyricPriority::Effects))
+    const bool secondaryClosed =
+        on && effect == static_cast<int>(LyricEffect::Stardust) &&
+        display_rules::resolveLyricConflict(settings_, display_rules::LyricPriority::Effects);
+    if (secondaryClosed)
         logSettingBool(L"secondary-lyrics", false);
     logSettingInt(L"lyric-effects", static_cast<int>(settings_.lyricEffects_));
     commitAppearanceSettings();
+    // 冲突规则连带关闭了辅助歌词：取消不再需要的在途 AI 辅助歌词请求。
+    if (secondaryClosed)
+        syncAiSecondary();
 }
 
 void App::applySpectrumBackground(bool on) {
@@ -156,11 +237,13 @@ void App::applySpectrumBackground(bool on) {
 
 void App::applySpectrumOpacity(int percent) {
     settings_.spectrumOpacity_ = std::clamp(percent, 0, 100);
-    logSettingInt(L"spectrum-opacity", settings_.spectrumOpacity_);
-    commitAppearanceSettings();
+    publishTaskbarAppearance();
+    scheduleSliderSettingsSave(spectrumOpacityLogPending_);
 }
 
 void App::applyProgressBackground(bool on) {
+    if (!editingMonitorScope().inlineLayout)
+        return;
     settings_.progressBackground_ = on;
     logSettingBool(L"progress-background", on);
     commitAppearanceSettings();
@@ -168,20 +251,27 @@ void App::applyProgressBackground(bool on) {
 
 void App::applyProgressBackgroundOpacity(int percent) {
     settings_.progressBackgroundOpacity_ = std::clamp(percent, 0, 100);
-    logSettingInt(L"progress-background-opacity", settings_.progressBackgroundOpacity_);
-    commitAppearanceSettings();
+    publishTaskbarAppearance();
+    scheduleSliderSettingsSave(progressBackgroundOpacityLogPending_);
 }
 
 void App::applyTaskbarBackground(int mode) {
-    settings_.taskbarBackground_ = std::clamp(mode, 0, 2);
+    const int clamped = std::clamp(mode, 0, static_cast<int>(TaskbarBackground::AlbumGlow));
+    // 沉浸与 Dock 模式只绘制动态凝光，封面模糊与纯色需要内嵌或悬浮模式的显示器。
+    const EditingMonitorScope scope = editingMonitorScope();
+    const bool contentOnly = clamped == static_cast<int>(TaskbarBackground::CoverBlur) ||
+                             clamped == static_cast<int>(TaskbarBackground::Solid);
+    if (!scope.enabled || (contentOnly && !scope.inlineLayout))
+        return;
+    settings_.taskbarBackground_ = clamped;
     logSettingInt(L"taskbar-background", settings_.taskbarBackground_);
     commitAppearanceSettings();
 }
 
 void App::applyCoverBackgroundOpacity(int percent) {
     settings_.coverBackgroundOpacity_ = std::clamp(percent, 0, 100);
-    logSettingInt(L"cover-background-opacity", settings_.coverBackgroundOpacity_);
-    commitAppearanceSettings();
+    publishTaskbarAppearance();
+    scheduleSliderSettingsSave(coverBackgroundOpacityLogPending_);
 }
 
 void App::applyTaskbarViewModeForMonitor(const std::wstring& deviceName, int mode) {
@@ -189,6 +279,16 @@ void App::applyTaskbarViewModeForMonitor(const std::wstring& deviceName, int mod
     const auto displays = enumerateTaskbarDisplays();
     const std::wstring targetId =
         deviceName.empty() ? resolveEditingMonitorDeviceName(displays) : deviceName;
+    // 内嵌与沉浸依附系统任务栏，目标显示器未开启任务栏时拒绝写入（菜单与设置页共用此入口）。
+    const auto target = std::find_if(displays.begin(), displays.end(),
+                                     [&](const TaskbarDisplayInfo& display) {
+                                         return display.deviceName == targetId;
+                                     });
+    if (display_rules::viewModeNeedsTaskbar(static_cast<TaskbarViewMode>(mode)) &&
+        target != displays.end() && !target->taskbarWindow) {
+        refreshSettingsDialog(true);
+        return;
+    }
     if (!updateMonitorSettings(targetId, [mode](MonitorTaskbarSettings& profile) {
             profile.viewMode = static_cast<TaskbarViewMode>(mode);
         })) {
@@ -219,8 +319,20 @@ void App::applyTaskbarViewMode(int mode) {
 }
 
 void App::applySongTransitionEnabled(bool on) {
+    if (!editingMonitorScope().songTransitionAvailable)
+        return;
     settings_.songTransitionEnabled_ = on;
     logSettingBool(L"song-transition", on);
+    commitAppearanceSettings();
+}
+
+void App::applySongTransitionStyle(int style) {
+    if (!editingMonitorScope().songTransitionAvailable)
+        return;
+    const int clamped =
+        std::clamp(style, 0, static_cast<int>(SongTransitionStyle::CoverFlip));
+    settings_.songTransitionStyle_ = static_cast<SongTransitionStyle>(clamped);
+    logSettingInt(L"song-transition-style", clamped);
     commitAppearanceSettings();
 }
 
@@ -284,10 +396,12 @@ void App::updateFloatingLayoutForMonitor(const std::wstring& deviceName,
 }
 
 void App::applyFloatingStyle(const std::wstring& deviceName, int style) {
-    const FloatingStyle target = style == 1 ? FloatingStyle::Capsule : FloatingStyle::LyricBar;
+    const FloatingStyle target = style == 1   ? FloatingStyle::Capsule
+                                 : style == 2 ? FloatingStyle::LyricPanel
+                                              : FloatingStyle::LyricBar;
     updateFloatingLayoutForMonitor(
         deviceName, [target](FloatingLayout& layout) { layout.style = target; }, L"floating-style",
-        target == FloatingStyle::Capsule ? 1 : 0);
+        static_cast<int>(target));
 }
 
 void App::applyFloatingCapsuleAutoHide(const std::wstring& deviceName, bool on) {
@@ -327,6 +441,83 @@ void App::applyFloatingBarScale(int percent) {
         L"floating-bar-scale", value, true);
 }
 
+void App::applyFloatingBarSecondaryScale(int percent) {
+    const int value =
+        std::clamp(percent, kFloatingBarSecondaryScaleMin, kFloatingBarSecondaryScaleMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.barSecondaryScalePercent = value; },
+        L"floating-bar-secondary-scale", value, true);
+}
+
+void App::applyFloatingBarSecondaryEffects(bool on) {
+    updateFloatingLayoutForMonitor(
+        {}, [on](FloatingLayout& layout) { layout.barSecondaryEffects = on; },
+        L"floating-bar-secondary-effects", on ? 1 : 0);
+}
+
+void App::applyFloatingPanelScale(int percent) {
+    const int value = std::clamp(percent, kFloatingPanelScaleMin, kFloatingPanelScaleMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.panelScalePercent = value; },
+        L"floating-panel-scale", value, true);
+}
+
+void App::applyFloatingPanelLines(int lines) {
+    const int value = std::clamp(lines, kFloatingPanelLinesMin, kFloatingPanelLinesMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.panelVisibleLines = value; },
+        L"floating-panel-lines", value, true);
+}
+
+void App::applyFloatingPanelPitch(int degrees) {
+    const int value = std::clamp(degrees, -kFloatingPanelTiltMax, kFloatingPanelTiltMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.panelPitch = value; },
+        L"floating-panel-pitch", value, true);
+}
+
+void App::applyFloatingPanelYaw(int degrees) {
+    const int value = std::clamp(degrees, -kFloatingPanelTiltMax, kFloatingPanelTiltMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.panelYaw = value; }, L"floating-panel-yaw",
+        value, true);
+}
+
+void App::applyFloatingPanelTiltPreset(int preset) {
+    if (preset < 0 || static_cast<size_t>(preset) >= kFloatingPanelTiltPresets.size())
+        return;
+    const FloatingPanelTiltPreset tilt = kFloatingPanelTiltPresets[static_cast<size_t>(preset)];
+    updateFloatingLayoutForMonitor(
+        {},
+        [tilt](FloatingLayout& layout) {
+            layout.panelPitch = tilt.pitch;
+            layout.panelYaw = tilt.yaw;
+        },
+        L"floating-panel-tilt-preset", preset);
+}
+
+void App::applyFloatingPanelArrangement(int arrangement) {
+    const FloatingPanelArrangement target =
+        arrangement == 1 ? FloatingPanelArrangement::Fan : FloatingPanelArrangement::Parallel;
+    updateFloatingLayoutForMonitor(
+        {}, [target](FloatingLayout& layout) { layout.panelArrangement = target; },
+        L"floating-panel-arrangement", static_cast<int>(target));
+}
+
+void App::applyFloatingPanelControls(bool on) {
+    updateFloatingLayoutForMonitor(
+        {}, [on](FloatingLayout& layout) { layout.panelControls = on; },
+        L"floating-panel-controls", on ? 1 : 0);
+}
+
+void App::applyFloatingPanelFanCurvature(int percent) {
+    const int value =
+        std::clamp(percent, kFloatingPanelFanCurvatureMin, kFloatingPanelFanCurvatureMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.panelFanCurvature = value; },
+        L"floating-panel-fan-curvature", value, true);
+}
+
 void App::applyEmbeddedLength(int percent) {
     const auto displays = enumerateTaskbarDisplays();
     const std::wstring targetId = resolveEditingMonitorDeviceName(displays);
@@ -357,7 +548,7 @@ void App::applyEmbeddedLength(int percent) {
         flushBackgroundBlurSettingsSave();
 }
 
-// 两种样式的默认背景不同，滑块只调整当前所选样式的值。
+// 各样式的默认背景不同，滑块只调整当前所选样式的值。
 void App::applyFloatingBackgroundOpacity(int percent) {
     const int value = std::clamp(percent, 0, 100);
     updateFloatingLayoutForMonitor(
@@ -365,6 +556,8 @@ void App::applyFloatingBackgroundOpacity(int percent) {
         [value](FloatingLayout& layout) {
             if (layout.style == FloatingStyle::Capsule)
                 layout.capsuleBackgroundOpacity = value;
+            else if (layout.style == FloatingStyle::LyricPanel)
+                layout.panelBackgroundOpacity = value;
             else
                 layout.barBackgroundOpacity = value;
         },
@@ -384,15 +577,26 @@ void App::onFloatingLayoutDragged(TaskbarHost* host, const FloatingLayout& layou
             profile.floating.barCenterY = layout.barCenterY;
             profile.floating.capsuleCenterX = layout.capsuleCenterX;
             profile.floating.capsuleCenterY = layout.capsuleCenterY;
+            profile.floating.panelCenterX = layout.panelCenterX;
+            profile.floating.panelCenterY = layout.panelCenterY;
         }))
         return;
     // 拖动期间可能有其他外观更新带着旧位置到达宿主；回写一次合并后的完整偏好。
     host->applyAppearance(appearanceForHost(host));
-    const bool capsule = layout.style == FloatingStyle::Capsule;
+    const wchar_t* styleName = L"bar";
+    double centerX = layout.barCenterX;
+    double centerY = layout.barCenterY;
+    if (layout.style == FloatingStyle::Capsule) {
+        styleName = L"capsule";
+        centerX = layout.capsuleCenterX;
+        centerY = layout.capsuleCenterY;
+    } else if (layout.style == FloatingStyle::LyricPanel) {
+        styleName = L"panel";
+        centerX = layout.panelCenterX;
+        centerY = layout.panelCenterY;
+    }
     runtime_log::writef(L"[action][floating] moved monitor=%s style=%s x=%.4f y=%.4f",
-                        deviceName.c_str(), capsule ? L"capsule" : L"bar",
-                        capsule ? layout.capsuleCenterX : layout.barCenterX,
-                        capsule ? layout.capsuleCenterY : layout.barCenterY);
+                        deviceName.c_str(), styleName, centerX, centerY);
     saveSettings();
     refreshSettingsDialog(true);
 }
@@ -441,6 +645,16 @@ void App::scheduleBackgroundBlurSettingsSave(bool immersive) {
     flushBackgroundBlurSettingsSave();
 }
 
+// 普通滑块拖动期间只更新内存配置与宿主，日志和保存合并到防抖定时器。
+void App::scheduleSliderSettingsSave(bool& logPending) {
+    logPending = true;
+    backgroundBlurSettingsSavePending_ = true;
+    if (trayHwnd && SetTimer(trayHwnd, kTimerBackgroundSettingsSave,
+                             kBackgroundSettingsSaveDebounceMs, nullptr) != 0)
+        return;
+    flushBackgroundBlurSettingsSave();
+}
+
 void App::flushBackgroundBlurSettingsSave() {
     if (!backgroundBlurSettingsSavePending_)
         return;
@@ -460,14 +674,29 @@ void App::flushBackgroundBlurSettingsSave() {
     if (floatingSliderLogPending_) {
         floatingSliderLogPending_ = false;
         logSettingInt(L"floating-bar-scale", profile.floating.barScalePercent);
+        logSettingInt(L"floating-bar-secondary-scale", profile.floating.barSecondaryScalePercent);
         logSettingInt(L"floating-bar-opacity", profile.floating.barBackgroundOpacity);
         logSettingInt(L"floating-capsule-opacity", profile.floating.capsuleBackgroundOpacity);
+        logSettingInt(L"floating-panel-scale", profile.floating.panelScalePercent);
+        logSettingInt(L"floating-panel-lines", profile.floating.panelVisibleLines);
+        logSettingInt(L"floating-panel-pitch", profile.floating.panelPitch);
+        logSettingInt(L"floating-panel-yaw", profile.floating.panelYaw);
+        logSettingInt(L"floating-panel-opacity", profile.floating.panelBackgroundOpacity);
+        logSettingInt(L"floating-panel-fan-curvature", profile.floating.panelFanCurvature);
     }
     if (embeddedLengthLogPending_) {
         embeddedLengthLogPending_ = false;
         logSettingInt(L"embedded-width-percent", profile.embeddedWidthPercent);
         logSettingInt(L"embedded-vertical-length-percent", profile.embeddedVerticalLengthPercent);
     }
+    if (std::exchange(spectrumOpacityLogPending_, false))
+        logSettingInt(L"spectrum-opacity", settings_.spectrumOpacity_);
+    if (std::exchange(progressBackgroundOpacityLogPending_, false))
+        logSettingInt(L"progress-background-opacity", settings_.progressBackgroundOpacity_);
+    if (std::exchange(coverBackgroundOpacityLogPending_, false))
+        logSettingInt(L"cover-background-opacity", settings_.coverBackgroundOpacity_);
+    if (std::exchange(songToastDurationLogPending_, false))
+        logSettingInt(L"song-toast-duration", settings_.songToastDurationSec_);
     saveSettings();
 }
 
@@ -528,15 +757,6 @@ void App::applyEmbeddedWidthPolicy(bool autoWidth, int maxWidthDip) {
     });
     logSettingBool(L"embedded-auto-width", settings_.embeddedAutoWidth_);
     logSettingInt(L"embedded-max-width", settings_.embeddedMaxWidth_);
-    refreshSettingsDialog(true);
-    saveSettings();
-}
-
-void App::applyDockPetVisible(bool on) {
-    settings_.dockPetVisible_ = on;
-    // 桌宠同时存在于 Dock/沉浸任务栏与媒体卡片，走完整外观下发。
-    publishTaskbarAppearance();
-    logSettingBool(L"dock-pet-visible", on);
     refreshSettingsDialog(true);
     saveSettings();
 }
@@ -940,7 +1160,7 @@ void App::applyFullscreenRenderMode(int index) {
 }
 
 void App::applyHoverControls(bool on) {
-    if (!anyEmbeddedHostConfigured())
+    if (!editingMonitorScope().hoverControlsEditable)
         return;
     settings_.hoverPlaybackControls_ = on;
     logSettingBool(L"hover-playback-controls", on);
@@ -953,8 +1173,14 @@ void App::applyTaskbarContextMenu(bool on) {
     commitAppearanceSettings();
 }
 
+void App::applyPetVisible(bool on) {
+    settings_.petVisible_ = on;
+    logSettingBool(L"pet-visible", on);
+    commitAppearanceSettings();
+}
+
 void App::applyHoverControlStyle(int style) {
-    if (!anyEmbeddedHostConfigured())
+    if (!editingMonitorScope().hoverControlsEditable)
         return;
     settings_.hoverControlStyle_ =
         style == 1 ? HoverControlStyle::Popup : HoverControlStyle::Inline;
@@ -963,7 +1189,7 @@ void App::applyHoverControlStyle(int style) {
 }
 
 void App::applyInlineControlDisplayMode(int mode) {
-    const bool editable = anyHorizontalEmbeddedHostConfigured() &&
+    const bool editable = editingMonitorScope().horizontalInline &&
                           settings_.hoverPlaybackControls_ &&
                           settings_.hoverControlStyle_ == HoverControlStyle::Inline;
     if (!editable) {
@@ -977,6 +1203,8 @@ void App::applyInlineControlDisplayMode(int mode) {
 }
 
 void App::applyFloatingCardTrigger(int mode) {
+    if (!editingMonitorScope().inlineLayout)
+        return;
     settings_.floatingCardTrigger_ =
         mode == 1 ? MediaPopupTrigger::Click : MediaPopupTrigger::Hover;
     logSettingInt(L"floating-card-trigger", mode == 1 ? 1 : 0);
@@ -984,21 +1212,36 @@ void App::applyFloatingCardTrigger(int mode) {
 }
 
 void App::applyFloatingCardBackground(int mode) {
-    settings_.floatingCardBackground_ =
-        mode == 1 ? MediaPopupBackground::Frosted : MediaPopupBackground::Solid;
-    logSettingInt(L"floating-card-background", mode == 1 ? 1 : 0);
+    if (!editingMonitorScope().inlineLayout)
+        return;
+    const int clamped = std::clamp(mode, 0, static_cast<int>(MediaPopupBackground::AlbumGlow));
+    settings_.floatingCardBackground_ = static_cast<MediaPopupBackground>(clamped);
+    logSettingInt(L"floating-card-background", clamped);
     commitAppearanceSettings();
 }
 
 void App::applyFloatingCardFollowAlbum(bool on) {
+    if (!editingMonitorScope().inlineLayout)
+        return;
     settings_.floatingCardFollowAlbum_ = on;
     logSettingBool(L"floating-card-follow-album", on);
     commitAppearanceSettings();
 }
 
 void App::applyFloatingCardAutoTextContrast(bool on) {
+    if (!editingMonitorScope().inlineLayout)
+        return;
     settings_.floatingCardAutoTextContrast_ = on;
     logSettingBool(L"floating-card-auto-text-contrast", on);
+    commitAppearanceSettings();
+}
+
+void App::applyFloatingCardLyricPanel(bool on) {
+    const auto scope = editingMonitorScope();
+    if (!scope.inlineLayout || !scope.hoverControlsEditable)
+        return;
+    settings_.floatingCardLyricPanel_ = on;
+    logSettingBool(L"floating-card-lyric-panel", on);
     commitAppearanceSettings();
 }
 
@@ -1020,14 +1263,21 @@ void App::applySongToastDuration(int seconds) {
     settings_.songToastDurationSec_ = std::clamp(seconds, 1, 10);
     if (songToast_)
         songToast_->setDurationSec(settings_.songToastDurationSec_);
-    logSettingInt(L"song-toast-duration", settings_.songToastDurationSec_);
-    saveSettings();
+    scheduleSliderSettingsSave(songToastDurationLogPending_);
 }
 
 void App::applySongToastSkipFullscreen(bool on) {
     settings_.songToastSkipFullscreen_ = on;
     logSettingBool(L"song-toast-skip-fullscreen", on);
     saveSettings();
+}
+
+void App::applyShowOtherAppVolumes(bool on) {
+    settings_.showOtherAppVolumes_ = on;
+    logSettingBool(L"show-other-app-volumes", on);
+    saveSettings();
+    appVolume_.setTrackOthers(on);
+    pushAppVolume();
 }
 
 void App::applySongToastFollowMouseMonitor(bool follow) {
@@ -1232,13 +1482,15 @@ void App::applyFollowAlbum(bool on) {
 }
 
 void App::applyDoubleLineLyrics(bool on) {
+    if (!editingMonitorScope().doubleLineEditable)
+        return;
     settings_.doubleLineLyricsEnabled_ = on;
     logSettingBool(L"double-line-lyrics", on);
     commitAppearanceSettings();
 }
 
 void App::applyLyricAlignment(int alignment) {
-    if (!anyAlignmentEditableHostConfigured())
+    if (!editingMonitorScope().alignmentEditable)
         return;
     settings_.lyricAlignment_ = alignment == 1   ? LyricAlignment::Center
                                 : alignment == 2 ? LyricAlignment::Right
@@ -1248,6 +1500,8 @@ void App::applyLyricAlignment(int alignment) {
 }
 
 void App::applyIdleQuoteAlignment(int alignment) {
+    if (!editingMonitorScope().idleQuoteAlignmentEditable)
+        return;
     settings_.idleQuoteAlignment_ = alignment == 1   ? LyricAlignment::Center
                                     : alignment == 2 ? LyricAlignment::Right
                                                      : LyricAlignment::Left;
@@ -1256,6 +1510,8 @@ void App::applyIdleQuoteAlignment(int alignment) {
 }
 
 void App::applyIdleQuoteBackground(int background) {
+    if (!editingMonitorScope().enabled)
+        return;
     const int normalized = std::clamp(background, 0, 4);
     settings_.idleQuoteBackground_ = static_cast<IdleQuoteBackground>(normalized);
     logSettingInt(L"daily-quote-background", normalized);
@@ -1263,6 +1519,8 @@ void App::applyIdleQuoteBackground(int background) {
 }
 
 void App::applyIdleQuoteBackgroundScope(int scope) {
+    if (!editingMonitorScope().enabled)
+        return;
     const int normalized = std::clamp(scope, 0, 3);
     settings_.idleQuoteBackgroundScope_ = static_cast<IdleQuoteBackgroundScope>(normalized);
     logSettingInt(L"taskbar-dynamic-background-scope", normalized);
@@ -1301,6 +1559,7 @@ void App::applyAiSecondaryEnabled(bool on) {
     logSettingBool(L"ai-secondary", on);
     saveSettings();
     syncAiSecondary();
+    syncManualSearchAi();
     refreshSettingsDialog(true);
 }
 
@@ -1308,6 +1567,9 @@ void App::applyAiServiceEnabled(bool on) {
     settings_.aiServiceEnabled_ = on;
     logSettingBool(L"ai-service", on);
     saveSettings();
+    // 作废在途的模型列表与连接测试结果，关闭后不再弹出模型菜单。
+    if (!on)
+        resetAiServiceStatus();
     // 关闭时立即更新有效外观撤下正在播放的彩蛋动画，并撤下 AI 辅助歌词与在途识别；
     // 开启时按保留的各项开关恢复。
     publishTaskbarAppearance();
@@ -1318,6 +1580,7 @@ void App::applyAiServiceEnabled(bool on) {
         playback_.startAiTrackMatch();
     else
         playback_.discardAiTrackMatch();
+    syncManualSearchAi();
     refreshSettingsDialog(true);
 }
 
@@ -1330,6 +1593,7 @@ void App::applyAiTranslationStyle(int style) {
     runtime_log::writef(L"[settings] ai-translation-style=%S", aiTranslationStyleCode(value));
     saveSettings();
     syncAiSecondary();
+    syncManualSearchAi();
     refreshSettingsDialog(true);
 }
 
@@ -1350,6 +1614,7 @@ void App::applyAiTrackMatchEnabled(bool on) {
     } else {
         playback_.startAiTrackMatch();
     }
+    syncManualSearchAi();
     refreshSettingsDialog(true);
 }
 
@@ -1379,6 +1644,8 @@ void App::syncAiSyllables() {
 }
 
 void App::applyAiEasterEggsEnabled(bool on) {
+    if (!editingMonitorScope().easterEggsAvailable)
+        return;
     settings_.aiEasterEggsEnabled_ = on;
     logSettingBool(L"ai-easter-eggs", on);
     commitAppearanceSettings();
@@ -1535,6 +1802,11 @@ ManualSearchAiSettings App::manualSearchAiSettings() const {
     return value;
 }
 
+void App::syncManualSearchAi() {
+    if (manualSearchDialog && manualSearchDialog->isOpen())
+        manualSearchDialog->syncAiSettings();
+}
+
 std::optional<ManualSearchAiService> App::manualSearchAiService() {
     if (!aiServiceActive())
         return std::nullopt;
@@ -1570,7 +1842,8 @@ bool App::alwaysAiTranslationApplies() const {
 }
 
 SecondaryVersion App::effectiveSecondaryVersion(AiSecondaryKind kind) const {
-    if (!settings_.aiServiceEnabled_ || !settings_.aiSecondaryEnabled_)
+    // 服务配置失效（如清空接口地址或 API Key）同样退回原歌词。
+    if (!aiSecondaryAvailable())
         return {};
     if (const auto& choice = playback_.secondaryChoice(kind))
         return *choice;
@@ -1580,6 +1853,12 @@ SecondaryVersion App::effectiveSecondaryVersion(AiSecondaryKind kind) const {
 }
 
 void App::syncAiSecondary(bool userInitiated) {
+    // 取消在途请求后设置页的“正在生成”提示需要同步收起。
+    const auto anyPending = [this] {
+        return playback_.aiSecondaryTask(AiSecondaryKind::Translation).pending ||
+               playback_.aiSecondaryTask(AiSecondaryKind::Romanization).pending;
+    };
+    const bool wasPending = anyPending();
     bool started = false;
     std::optional<AiServiceConfig> service;
     for (const auto kind : {AiSecondaryKind::Translation, AiSecondaryKind::Romanization}) {
@@ -1593,11 +1872,14 @@ void App::syncAiSecondary(bool userInitiated) {
             continue;
         }
         // 只为正在显示的一类发起请求；另一类在切换显示时再同步，避免无用请求。
+        // 不再显示的一类（关闭辅助歌词、切换类型）取消其在途请求。
         const bool displayed = settings_.secondaryLyricEnabled_ &&
                                settings_.preferRomanization_ ==
                                    (kind == AiSecondaryKind::Romanization);
-        if (!displayed || !aiServiceActive())
+        if (!displayed) {
+            playback_.cancelAiSecondary(kind);
             continue;
+        }
         if (!service) {
             service = AiServiceConfig{settings_.aiBaseUrl_, settings_.aiModel_, {}};
             if (!ai_secondary::loadApiKey(service->apiKey)) {
@@ -1611,7 +1893,7 @@ void App::syncAiSecondary(bool userInitiated) {
                                                userInitiated) ||
                   started;
     }
-    if (started)
+    if (started || wasPending != anyPending())
         refreshSettingsDialog(true);
 }
 
@@ -1693,6 +1975,7 @@ void App::editAiServiceField(int field) {
         syncAiSecondary(true);
         syncAiSyllables();
         syncAiEasterEggs();
+        syncManualSearchAi();
         refreshSettingsDialog(true);
     });
     aiServiceFieldDialog_ = std::move(dialog);
@@ -2272,6 +2555,8 @@ COLORREF App::effectiveFloatingCardBackgroundColor() const {
 }
 
 void App::applyFloatingCardBackgroundColor(COLORREF color) {
+    if (!editingMonitorScope().inlineLayout)
+        return;
     settings_.floatingCardBackgroundColor_ = color;
     settings_.floatingCardBackgroundColorCustomized_ = true;
     runtime_log::writef(L"[action][floating-card] background-color=#%02X%02X%02X", GetRValue(color),
@@ -2359,64 +2644,56 @@ SettingsState App::currentSettingsState() const {
     st.tickTickSyncing =
         idle_.state().tickTickTasksLoading_ || !idle_.state().tickTickCompletingTaskId_.empty();
     st.tickTickStatus = idle_.state().tickTickStatus_;
-    const auto displays = enumerateTaskbarDisplays();
-    const std::wstring editingId = resolveEditingMonitorDeviceName(displays);
-    const auto editingDisplayIt =
-        std::find_if(displays.begin(), displays.end(),
-                     [&](const auto& item) { return item.deviceName == editingId; });
-    const bool editingPrimary =
-        editingDisplayIt != displays.end() ? editingDisplayIt->primary : true;
-    const MonitorTaskbarSettings editingProfile =
-        editingDisplayIt != displays.end() ? monitorSettingsForDisplay(*editingDisplayIt)
-                                           : monitorSettingsForDevice(editingId);
-    const TaskbarHost* editingHost = findHostForMonitor(editingId);
-    const bool editingHasTaskbar =
-        editingDisplayIt != displays.end() ? (editingDisplayIt->taskbarWindow != nullptr) : true;
-    const bool editingVertical =
-        editingHost ? editingHost->isVerticalSystemTaskbar()
-                    : (editingDisplayIt != displays.end()
-                           ? (editingDisplayIt->taskbarWindow && !editingDisplayIt->horizontalTaskbar)
-                           : vertical);
-    int otherEnabledCount = 0;
-    if (displays.size() > 1) {
-        for (const auto& display : displays) {
-            if (display.deviceName == editingId)
-                continue;
-            const auto profile = monitorSettingsForDisplay(display);
-            if (profile.enabled &&
-                (!display_rules::viewModeNeedsTaskbar(profile.viewMode) ||
-                 display.taskbarWindow != nullptr))
-                ++otherEnabledCount;
-        }
-    }
-    const bool multiMonitor = displays.size() > 1;
-    const bool effectiveMonitorEnabled =
-        !multiMonitor || editingProfile.enabled || (otherEnabledCount == 0 && editingPrimary);
+    const EditingMonitorScope scope = editingMonitorScope();
+    const MonitorTaskbarSettings& editingProfile = scope.profile;
+    const TaskbarHost* editingHost = scope.host;
     st.verticalTaskbar = vertical;
-    st.multiMonitorConnected = multiMonitor;
-    st.monitorEnabled = effectiveMonitorEnabled;
-    st.monitorDisableAllowed = multiMonitor && otherEnabledCount > 0;
-    st.editingMonitorHasTaskbar = editingHasTaskbar;
-    st.editingMonitorVertical = editingVertical;
-    st.anyEmbeddedHostActive = anyEmbeddedHostConfigured();
-    st.anyHorizontalEmbeddedHostActive = anyHorizontalEmbeddedHostConfigured();
-    st.anyAlignmentEditableHostActive = anyAlignmentEditableHostConfigured();
+    st.multiMonitorConnected = scope.multiMonitor;
+    st.monitorEnabled = scope.enabled;
+    st.monitorDisableAllowed = scope.multiMonitor && scope.otherEnabledCount > 0;
+    st.editingMonitorHasTaskbar = scope.hasTaskbar;
+    st.editingMonitorVertical = scope.vertical;
+    st.editingMonitorInlineLayout = scope.inlineLayout;
+    st.editingMonitorQuickStartEditable = scope.quickStartEditable;
+    st.editingMonitorHoverControlsEditable = scope.hoverControlsEditable;
+    st.editingMonitorHorizontalInline = scope.horizontalInline;
+    st.editingMonitorAlignmentEditable = scope.alignmentEditable;
+    st.editingMonitorLayoutVertical = scope.layoutVertical;
+    st.editingMonitorSongInfoEditable = scope.songInfoEditable;
+    st.editingMonitorDoubleLineEditable = scope.doubleLineEditable;
+    st.editingMonitorIdleQuoteAlignmentEditable = scope.idleQuoteAlignmentEditable;
+    st.editingMonitorEasterEggsAvailable = scope.easterEggsAvailable;
+    st.editingMonitorSongTransitionAvailable = scope.songTransitionAvailable;
+    st.editingMonitorSpectrumAvailable = scope.spectrumAvailable;
     st.spectrumHostAvailable = editingProfile.viewMode != TaskbarViewMode::Floating;
     st.taskbarViewMode = static_cast<int>(editingProfile.viewMode);
     st.songTransitionEnabled = settings_.songTransitionEnabled_;
+    st.songTransitionStyle = static_cast<int>(settings_.songTransitionStyle_);
     st.taskbarMonitorLabel = taskbarMonitorLabel();
     st.mediaSessionAlive = monitor.snapshot().sessionAlive;
     st.appBarEdge = editingProfile.appBarEdge == AppBarEdge::Bottom ? 1 : 0;
-    st.floatingStyle = editingProfile.floating.style == FloatingStyle::Capsule ? 1 : 0;
+    st.floatingStyle = static_cast<int>(editingProfile.floating.style);
     st.floatingCapsuleAutoHide = editingProfile.floating.capsuleAutoHide;
     st.floatingCapsuleVertical = editingProfile.floating.capsuleVertical;
     st.floatingInvertBackground = editingProfile.floating.invertBackground;
     st.floatingBarScale = editingProfile.floating.barScalePercent;
+    st.floatingBarSecondaryScale = editingProfile.floating.barSecondaryScalePercent;
+    st.floatingBarSecondaryEffects = editingProfile.floating.barSecondaryEffects;
+    st.floatingPanelScale = editingProfile.floating.panelScalePercent;
+    st.floatingPanelLines = editingProfile.floating.panelVisibleLines;
+    st.floatingPanelPitch = editingProfile.floating.panelPitch;
+    st.floatingPanelYaw = editingProfile.floating.panelYaw;
+    st.floatingPanelArrangement = static_cast<int>(editingProfile.floating.panelArrangement);
+    st.floatingPanelControls = editingProfile.floating.panelControls;
+    st.floatingPanelFanCurvature = editingProfile.floating.panelFanCurvature;
     st.embeddedWidthPercent = editingProfile.embeddedWidthPercent;
     st.embeddedVerticalLengthPercent = editingProfile.embeddedVerticalLengthPercent;
-    st.floatingBackgroundOpacity = editingProfile.floating.style == FloatingStyle::Capsule
-                                       ? editingProfile.floating.capsuleBackgroundOpacity
-                                       : editingProfile.floating.barBackgroundOpacity;
+    st.floatingBackgroundOpacity =
+        editingProfile.floating.style == FloatingStyle::Capsule
+            ? editingProfile.floating.capsuleBackgroundOpacity
+        : editingProfile.floating.style == FloatingStyle::LyricPanel
+            ? editingProfile.floating.panelBackgroundOpacity
+            : editingProfile.floating.barBackgroundOpacity;
     st.floatingTopmost = editingProfile.floating.topmost;
     st.floatingIgnoreFullscreen = editingProfile.floating.ignoreFullscreenRenderMode;
     st.floatingLocked = editingProfile.floating.locked;
@@ -2429,7 +2706,6 @@ SettingsState App::currentSettingsState() const {
     st.embeddedResourceMonitor = editingProfile.embeddedResourceMonitor;
     st.embeddedAutoWidth = settings_.embeddedAutoWidth_;
     st.embeddedMaxWidth = settings_.embeddedMaxWidth_;
-    st.dockPetVisible = settings_.dockPetVisible_;
     st.resourceDoubleClickLaunch = settings_.resourceDoubleClickLaunch_;
     if (!settings_.resourceLaunchApp_.empty()) {
         const size_t slash = settings_.resourceLaunchApp_.find_last_of(L"\\/");
@@ -2479,16 +2755,18 @@ SettingsState App::currentSettingsState() const {
                                                                                        : 1;
     st.fullscreenRenderModeMonitorLabel = fullscreenRenderModeMonitorLabel();
     st.taskbarContextMenu = settings_.taskbarContextMenuEnabled_;
+    st.petVisible = settings_.petVisible_;
     st.hoverControls = settings_.hoverPlaybackControls_;
     st.hoverControlStyle = settings_.hoverControlStyle_ == HoverControlStyle::Popup ? 1 : 0;
     st.inlineControlDisplayMode =
         settings_.inlineControlDisplayMode_ == InlineControlDisplayMode::Always ? 1 : 0;
+    st.showOtherAppVolumes = settings_.showOtherAppVolumes_;
     st.floatingCardTrigger = settings_.floatingCardTrigger_ == MediaPopupTrigger::Click ? 1 : 0;
-    st.floatingCardBackground =
-        settings_.floatingCardBackground_ == MediaPopupBackground::Frosted ? 1 : 0;
+    st.floatingCardBackground = static_cast<int>(settings_.floatingCardBackground_);
     st.floatingCardBackgroundColor = effectiveFloatingCardBackgroundColor();
     st.floatingCardFollowAlbum = settings_.floatingCardFollowAlbum_;
     st.floatingCardAutoTextContrast = settings_.floatingCardAutoTextContrast_;
+    st.floatingCardLyricPanel = settings_.floatingCardLyricPanel_;
     st.songToastEnabled = settings_.songToastEnabled_;
     st.songToastDurationSec = settings_.songToastDurationSec_;
     st.songToastSkipFullscreen = settings_.songToastSkipFullscreen_;
@@ -2501,11 +2779,13 @@ SettingsState App::currentSettingsState() const {
     st.followAlbum = settings_.lyricFollowAlbum_;
     st.lyricPlayedGradient = settings_.lyricPlayedGradient_;
     st.simulateWordByWordLyrics = settings_.simulateWordByWordLyrics_;
-    st.doubleLineLyrics = view.doubleLineLyrics;
-    st.compactTaskbar = taskbarHost && taskbarHost->isCompactTaskbar();
+    st.convertTraditionalChinese = settings_.convertTraditionalChinese_;
+    // 双行与对齐展示保存的偏好，临时限制由设置页按当前配置显示器推导。
+    st.doubleLineLyrics = settings_.doubleLineLyricsEnabled_;
+    st.compactTaskbar = scope.compact;
     st.lyricEffects = settings_.lyricEffects_;
-    st.lyricAlignment = static_cast<int>(view.lyricAlignment);
-    st.idleQuoteAlignment = static_cast<int>(view.idleQuoteAlignment);
+    st.lyricAlignment = static_cast<int>(settings_.lyricAlignment_);
+    st.idleQuoteAlignment = static_cast<int>(settings_.idleQuoteAlignment_);
     st.secondaryEnabled =
         view.secondaryLyricMode.translation || view.secondaryLyricMode.romanization;
     st.preferRomanization = settings_.preferRomanization_;
@@ -2553,6 +2833,10 @@ SettingsState App::currentSettingsState() const {
     else if (settings_.genericSmtcFilterMode_ == GenericSmtcFilterMode::BlockList)
         st.genericSmtcRules = settings_.genericSmtcBlockList_;
     prepareGenericSmtcRuleIcons(st.genericSmtcRules);
+    st.playerOpenRules = settings_.playerOpenRules_;
+    for (auto& rule : st.playerOpenRules)
+        prepareGenericSmtcRuleIcon(rule.player);
+    st.plugins.push_back(kugouTimelinePluginInfo());
     st.fontDesc = settings_.fontFamily_ + L", " +
                   std::to_wstring(static_cast<int>(std::lround(settings_.fontSize_))) + L"px, " +
                   fontWeightName(settings_.fontWeight_);
@@ -2579,7 +2863,11 @@ SettingsActions App::buildSettingsActions() {
     };
     act.onOpenAbout = [this] { showAbout(); };
     act.onIdleTextEnabled = [this](bool on) { idle_.applyIdleTextEnabled(on); };
-    act.onQuickStartEnabled = [this](bool on) { idle_.applyQuickStartEnabled(on); };
+    // 快捷启动出现在悬浮卡片与 Dock 快捷应用按钮中，与设置页可用态共用同一判定。
+    act.onQuickStartEnabled = [this](bool on) {
+        if (editingMonitorScope().quickStartEditable)
+            idle_.applyQuickStartEnabled(on);
+    };
     act.onIdleTextMode = [this](int mode) { idle_.applyIdleTextMode(mode); };
     act.onIdleQuoteSource = [this](int source) { idle_.applyIdleQuoteSource(source); };
     act.onIdleQuoteRefreshInterval = [this](int interval) {
@@ -2588,12 +2876,25 @@ SettingsActions App::buildSettingsActions() {
     act.onIdleQuoteBackground = [this](int background) { applyIdleQuoteBackground(background); };
     act.onIdleQuoteBackgroundScope = [this](int scope) { applyIdleQuoteBackgroundScope(scope); };
     act.onEditIdleWelcome = [this] { editIdleWelcome(); };
-    act.onAddIdleApp = [this] { pickIdleApp(); };
-    act.onEditIdleApp = [this](int index) { editIdleApp(index); };
-    act.onIdleAppNamesVisible = [this](bool show) { setIdleAppNamesVisible(show); };
-    act.onRemoveIdleApp = [this](int index) { removeIdleApp(index); };
+    act.onAddIdleApp = [this] {
+        if (editingMonitorScope().quickStartEditable)
+            pickIdleApp();
+    };
+    act.onEditIdleApp = [this](int index) {
+        if (editingMonitorScope().quickStartEditable)
+            editIdleApp(index);
+    };
+    act.onIdleAppNamesVisible = [this](bool show) {
+        if (editingMonitorScope().quickStartEditable)
+            setIdleAppNamesVisible(show);
+    };
+    act.onRemoveIdleApp = [this](int index) {
+        if (editingMonitorScope().quickStartEditable)
+            removeIdleApp(index);
+    };
     act.onReorderIdleApps = [this](int fromIndex, int toIndex) {
-        reorderIdleApps(fromIndex, toIndex);
+        if (editingMonitorScope().quickStartEditable)
+            reorderIdleApps(fromIndex, toIndex);
     };
     act.onSongInfoVisible = [this](bool on) { applySongInfoVisible(on); };
     act.onAlbumCoverVisible = [this](bool on) { applyAlbumCoverVisible(on); };
@@ -2601,6 +2902,7 @@ SettingsActions App::buildSettingsActions() {
     act.onCoverEffect = [this](AlbumCoverEffect effect) { applyCoverEffect(effect); };
     act.onTaskbarViewMode = [this](int mode) { applyTaskbarViewMode(mode); };
     act.onSongTransitionEnabled = [this](bool on) { applySongTransitionEnabled(on); };
+    act.onSongTransitionStyle = [this](int style) { applySongTransitionStyle(style); };
     act.onChooseTaskbarMonitor = [this] { showTaskbarMonitorMenu(); };
     act.onMonitorEnabled = [this](bool on) { applyMonitorEnabled(on); };
     act.onApplyMonitorSettingsToAll = [this] { applyMonitorSettingsToAll(); };
@@ -2614,6 +2916,22 @@ SettingsActions App::buildSettingsActions() {
     act.onFloatingTopmost = [this](bool on) { applyFloatingTopmost({}, on); };
     act.onFloatingIgnoreFullscreen = [this](bool on) { applyFloatingIgnoreFullscreen({}, on); };
     act.onFloatingBarScale = [this](int percent) { applyFloatingBarScale(percent); };
+    act.onFloatingBarSecondaryScale = [this](int percent) {
+        applyFloatingBarSecondaryScale(percent);
+    };
+    act.onFloatingBarSecondaryEffects = [this](bool on) { applyFloatingBarSecondaryEffects(on); };
+    act.onFloatingPanelScale = [this](int percent) { applyFloatingPanelScale(percent); };
+    act.onFloatingPanelLines = [this](int lines) { applyFloatingPanelLines(lines); };
+    act.onFloatingPanelPitch = [this](int degrees) { applyFloatingPanelPitch(degrees); };
+    act.onFloatingPanelYaw = [this](int degrees) { applyFloatingPanelYaw(degrees); };
+    act.onFloatingPanelTiltPreset = [this](int preset) { applyFloatingPanelTiltPreset(preset); };
+    act.onFloatingPanelArrangement = [this](int arrangement) {
+        applyFloatingPanelArrangement(arrangement);
+    };
+    act.onFloatingPanelControls = [this](bool on) { applyFloatingPanelControls(on); };
+    act.onFloatingPanelFanCurvature = [this](int percent) {
+        applyFloatingPanelFanCurvature(percent);
+    };
     act.onEmbeddedLength = [this](int percent) { applyEmbeddedLength(percent); };
     act.onFloatingBackgroundOpacity = [this](int percent) {
         applyFloatingBackgroundOpacity(percent);
@@ -2632,7 +2950,6 @@ SettingsActions App::buildSettingsActions() {
     act.onEmbeddedMaxWidth = [this](int value) {
         applyEmbeddedWidthPolicy(settings_.embeddedAutoWidth_, value);
     };
-    act.onDockPetVisible = [this](bool on) { applyDockPetVisible(on); };
     act.onResourceDoubleClickLaunch = [this](bool on) { applyResourceDoubleClickLaunch(on); };
     act.onPickResourceLaunchApp = [this] { pickResourceLaunchApp(); };
     act.onDockResourceCpuUsage = [this](bool on) { applyDockResourceCpuUsage(on); };
@@ -2664,6 +2981,12 @@ SettingsActions App::buildSettingsActions() {
         syncAiSyllables();
         syncAiEasterEggs();
     };
+    act.onConvertTraditionalChinese = [this](bool on) {
+        settings_.convertTraditionalChinese_ = on;
+        logSettingBool(L"convert-traditional-chinese", on);
+        publishPresentationFrame(monitor.snapshot(), {.lyricsChanged = true});
+        saveSettings();
+    };
     act.onSpectrumEffect = [this](int effect, bool on) { applySpectrumEffect(effect, on); };
     act.onSpectrumBackground = [this](bool on) { applySpectrumBackground(on); };
     act.onSpectrumOpacity = [this](int percent) { applySpectrumOpacity(percent); };
@@ -2684,9 +3007,11 @@ SettingsActions App::buildSettingsActions() {
     act.onFullscreenRenderMode = [this](int index) { applyFullscreenRenderMode(index); };
     act.onChooseFullscreenRenderModeMonitor = [this] { showFullscreenRenderModeMonitorMenu(); };
     act.onTaskbarContextMenu = [this](bool on) { applyTaskbarContextMenu(on); };
+    act.onPetVisible = [this](bool on) { applyPetVisible(on); };
     act.onHoverControls = [this](bool on) { applyHoverControls(on); };
     act.onHoverControlStyle = [this](int style) { applyHoverControlStyle(style); };
     act.onInlineControlDisplayMode = [this](int mode) { applyInlineControlDisplayMode(mode); };
+    act.onShowOtherAppVolumes = [this](bool on) { applyShowOtherAppVolumes(on); };
     act.onFloatingCardTrigger = [this](int mode) { applyFloatingCardTrigger(mode); };
     act.onFloatingCardBackground = [this](int mode) { applyFloatingCardBackground(mode); };
     act.onFloatingCardBackgroundColor = [this](COLORREF color) {
@@ -2694,6 +3019,7 @@ SettingsActions App::buildSettingsActions() {
     };
     act.onFloatingCardFollowAlbum = [this](bool on) { applyFloatingCardFollowAlbum(on); };
     act.onFloatingCardAutoTextContrast = [this](bool on) { applyFloatingCardAutoTextContrast(on); };
+    act.onFloatingCardLyricPanel = [this](bool on) { applyFloatingCardLyricPanel(on); };
     act.onSongToastEnabled = [this](bool on) { applySongToastEnabled(on); };
     act.onSongToastDuration = [this](int seconds) { applySongToastDuration(seconds); };
     act.onSongToastSkipFullscreen = [this](bool on) { applySongToastSkipFullscreen(on); };
@@ -2761,6 +3087,20 @@ SettingsActions App::buildSettingsActions() {
     act.onGenericSmtcFilterMode = [this](int mode) { applyGenericSmtcFilterMode(mode); };
     act.onAddGenericSmtcApp = [this] { showAddGenericSmtcAppMenu(); };
     act.onRemoveGenericSmtcApp = [this](int index) { removeGenericSmtcRule(index); };
+    act.onAddPlayerOpenRule = [this] { showAddPlayerRuleMenu(PlayerRuleList::OpenProgram); };
+    act.onRemovePlayerOpenRule = [this](int index) { removePlayerOpenRule(index); };
+    act.onPluginEnabled = [this](const std::wstring& id, bool on) {
+        if (id == kugou_timeline::kPluginId)
+            applyKugouTimelinePluginEnabled(on);
+    };
+    act.onInstallPlugin = [this](const std::wstring& id) {
+        if (id == kugou_timeline::kPluginId)
+            installKugouTimelinePlugin();
+    };
+    act.onUninstallPlugin = [window = appMessageHwnd_](const std::wstring& id) {
+        if (id == kugou_timeline::kPluginId)
+            PostMessageW(window, kMsgKugouPluginUninstallRequested, 0, 0);
+    };
     return act;
 }
 } // namespace lyrics_app

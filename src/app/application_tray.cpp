@@ -148,6 +148,7 @@ void App::destroyTray() {
         KillTimer(hwnd, kTimerTaskbarMissingMonitorCheck);
         KillTimer(hwnd, kTimerFullscreenCheck);
         KillTimer(hwnd, kTimerAutoUpdateCheck);
+        KillTimer(hwnd, kTimerKugouPluginRemove);
         taskbarAutoRestorePending_ = false;
         idle_.resetTickTickStartupRetry();
         idle_.setTimerWindow(nullptr);
@@ -188,7 +189,15 @@ void App::showUpdateSystemNotification(const std::wstring& latestVersion, bool p
     const std::wstring visibleVersion = update_service::displayVersion(latestVersion);
     const std::wstring title = preview ? L"发现新版本（预览）" : L"发现新版本";
     const std::wstring body = L"检测到新版本 " + visibleVersion + L"，点击打开检查更新页面";
+    const bool ok = showTrayNotification(TrayNotificationKind::Update, title, body);
+    runtime_log::writef(L"[action][update] system-notification version=%s preview=%d ok=%d",
+                        visibleVersion.c_str(), preview ? 1 : 0, ok ? 1 : 0);
+}
 
+bool App::showTrayNotification(TrayNotificationKind kind, const std::wstring& title,
+                               const std::wstring& body) {
+    if (!trayHwnd)
+        return false;
     // 先清除旧通知，避免短时间内重复预览同一内容被系统静默合并。
     NOTIFYICONDATAW clearNid{};
     clearNid.cbSize = sizeof(clearNid);
@@ -209,13 +218,16 @@ void App::showUpdateSystemNotification(const std::wstring& latestVersion, bool p
     wcsncpy_s(nid.szInfoTitle, title.c_str(), _TRUNCATE);
     wcsncpy_s(nid.szInfo, body.c_str(), _TRUNCATE);
     const BOOL ok = Shell_NotifyIconW(NIM_MODIFY, &nid);
-    runtime_log::writef(L"[action][update] system-notification version=%s preview=%d ok=%d",
-                        visibleVersion.c_str(), preview ? 1 : 0, ok ? 1 : 0);
+    // 托盘只保留最后一条通知，点击时按最后发出的通知类型分流。
+    if (ok)
+        trayNotificationKind_ = kind;
+    return ok != FALSE;
 }
 
 std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
                                                         const TaskbarHost* menuHost,
-                                                        bool includePlaybackSources) {
+                                                        bool includePlaybackSources,
+                                                        std::optional<bool> menuHostVerticalSystemTaskbar) {
     activeTaskbarAnchorMenuSpecs_.clear();
     playbackSourceMenuIds_.clear();
     std::vector<fluent::FluentMenuItem> items;
@@ -265,7 +277,9 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
             targetHost ? targetHost->monitorDeviceName() : activeMenuMonitorId_;
         const MonitorTaskbarSettings targetProfile = monitorSettingsForDevice(targetMonitorId);
         const bool targetVertical =
-            targetHost ? targetHost->isVerticalSystemTaskbar() : taskbarVertical_;
+            menuHost && menuHostVerticalSystemTaskbar ? *menuHostVerticalSystemTaskbar
+            : targetHost ? targetHost->isVerticalSystemTaskbar()
+                         : taskbarVertical_;
         if (targetProfile.viewMode == TaskbarViewMode::Embedded) {
             std::vector<TaskbarAnchorOption> anchorOptions;
             if (targetHost) {
@@ -306,6 +320,13 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
         viewMode.text = L"展示模式";
         viewMode.icon = settings_icon::Kind::Layout;
         const auto displays = enumerateTaskbarDisplays();
+        // 未开启系统任务栏的显示器不能切换为内嵌或沉浸（与设置页一致）。
+        const auto targetDisplay =
+            std::find_if(displays.begin(), displays.end(), [&](const TaskbarDisplayInfo& display) {
+                return !targetMonitorId.empty() && display.deviceName == targetMonitorId;
+            });
+        const bool targetHasTaskbar =
+            targetDisplay == displays.end() || targetDisplay->taskbarWindow != nullptr;
         if (displays.size() > 1) {
             const auto compactDeviceName = [](std::wstring deviceName) {
                 if (deviceName.rfind(L"\\\\.\\", 0) == 0)
@@ -335,9 +356,10 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
             sub.enabled = enabled;
             viewMode.submenu.push_back(std::move(sub));
         };
-        addViewMode(kCmdTaskbarModeEmbedded, L"内嵌", TaskbarViewMode::Embedded);
+        addViewMode(kCmdTaskbarModeEmbedded, L"内嵌", TaskbarViewMode::Embedded,
+                    targetHasTaskbar);
         addViewMode(kCmdTaskbarModeImmersive, L"沉浸", TaskbarViewMode::Immersive,
-                    !targetVertical);
+                    targetHasTaskbar && !targetVertical);
         addViewMode(kCmdTaskbarModeAppBar, L"Dock 模式", TaskbarViewMode::AppBar);
         addViewMode(kCmdTaskbarModeFloating, L"悬浮", TaskbarViewMode::Floating);
         items.push_back(std::move(viewMode));
@@ -369,6 +391,10 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
             sub.id = kCmdFloatingStyleCapsule;
             sub.text = L"胶囊";
             sub.checked = floating.style == FloatingStyle::Capsule;
+            style.submenu.push_back(sub);
+            sub.id = kCmdFloatingStylePanel;
+            sub.text = L"歌词面板";
+            sub.checked = floating.style == FloatingStyle::LyricPanel;
             style.submenu.push_back(sub);
             items.push_back(std::move(style));
             if (floating.style == FloatingStyle::Capsule) {
@@ -489,22 +515,23 @@ void App::showTrayMenu(POINT screenPt, bool includePlaybackSources) {
                                                [this](int cmd) { onMenuCommand(cmd, L"tray"); });
 }
 
-void App::showTaskbarMenu(POINT screenPt, const TaskbarHost* menuHost) {
+void App::showTaskbarMenu(const TaskbarContextMenuRequest& request, const TaskbarHost* menuHost) {
     activeMenuMonitorId_ = menuHost ? menuHost->monitorDeviceName()
                                     : (taskbarHost ? taskbarHost->monitorDeviceName() : std::wstring{});
     const auto configuredMode = monitorSettingsForDevice(activeMenuMonitorId_).viewMode;
-    const bool vertical = configuredMode == TaskbarViewMode::Immersive &&
-                          (menuHost ? menuHost->isVerticalTaskbar() : taskbarVertical_);
+    // 方向由菜单请求携带，构建菜单时不同步等待宿主线程；GPU 繁忙时宿主线程可能正卡在画面提交。
+    const bool vertical = configuredMode == TaskbarViewMode::Immersive && request.verticalTaskbar;
     const auto effectiveMode = display_rules::effectiveTaskbarViewMode(configuredMode, vertical);
     const bool embedded = display_rules::viewModeUsesInlineLayout(effectiveMode);
     // 刷新时按显示器重新查找宿主，不保存可能随后销毁的宿主指针。
     const std::wstring hostMonitor = menuHost ? menuHost->monitorDeviceName() : std::wstring{};
-    mainMenuRebuild_ = [this, hostMonitor, embedded] {
+    const auto buildItems = [this, hostMonitor, embedded](std::optional<bool> verticalSystemTaskbar) {
         const TaskbarHost* host = hostMonitor.empty() ? nullptr : findHostForMonitor(hostMonitor);
-        return buildMenuItems(false, host, embedded);
+        return buildMenuItems(false, host, embedded, verticalSystemTaskbar);
     };
+    mainMenuRebuild_ = [buildItems] { return buildItems(std::nullopt); };
     mainMenuSerial_ = fluent::FluentMenu::show(
-        trayHwnd, screenPt, mainMenuRebuild_(),
+        trayHwnd, request.screenPoint, buildItems(request.verticalSystemTaskbar),
         [this](int cmd) { onMenuCommand(cmd, L"taskbar-menu"); });
 }
 
@@ -658,6 +685,9 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
         break;
     case kCmdFloatingStyleCapsule:
         applyFloatingStyle(menuMonitorId, 1);
+        break;
+    case kCmdFloatingStylePanel:
+        applyFloatingStyle(menuMonitorId, 2);
         break;
     case kCmdFloatingCapsuleAutoHide:
         applyFloatingCapsuleAutoHide(
@@ -849,6 +879,10 @@ LRESULT CALLBACK App::trayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             app->startupUpdateCheck_->onTimer();
         return 0;
     }
+    if (msg == WM_TIMER && wp == kTimerKugouPluginRemove) {
+        app->onKugouTimelinePluginRemoveTimer();
+        return 0;
+    }
     if (msg == WM_POWERBROADCAST && wp == PBT_APMRESUMEAUTOMATIC) {
         if (app->startupUpdateCheck_)
             app->startupUpdateCheck_->onSystemResume();
@@ -863,8 +897,13 @@ LRESULT CALLBACK App::trayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     }
     if (msg == kTrayMsg && LOWORD(lp) == NIN_BALLOONUSERCLICK) {
-        runtime_log::writef(L"[action][update] system-notification-click");
-        app->openOrFocusAbout();
+        if (app->trayNotificationKind_ == TrayNotificationKind::KugouPlugin) {
+            runtime_log::writef(L"[action][kugou-timeline] system-notification-click");
+            app->revealKugouTimelinePluginSetting();
+        } else {
+            runtime_log::writef(L"[action][update] system-notification-click");
+            app->openOrFocusAbout();
+        }
         return 0;
     }
     if (msg == WM_DISPLAYCHANGE) {

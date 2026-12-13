@@ -9,6 +9,8 @@ namespace fluent {
 
 struct TextEditOptions {
     bool digitsOnly = false;
+    // 仅配合 digitsOnly：允许整段文本以一个负号开头。
+    bool allowLeadingMinus = false;
     bool decimalOnly = false;
     bool printableOnly = false;
     size_t maxLength = 0;

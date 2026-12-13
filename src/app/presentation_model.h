@@ -24,7 +24,7 @@ public:
     const PresentationFrame& update(const SmtcSnapshot& snap, const AppSettings& settings,
                                     const PlaybackState& playback, const IdleFrameInput& idle,
                                     PresentationUpdate update);
-    const PresentationFrame& updateAlbumColor(COLORREF color);
+    const PresentationFrame& updateAlbumColor(COLORREF color, const AlbumPalette& palette);
     PlaybackPatch updatePlayback(const SmtcSnapshot& snap);
 
 private:

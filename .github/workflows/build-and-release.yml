@@ -62,7 +62,7 @@ jobs:
         uses: actions/cache@v5
         with:
           path: vcpkg_installed
-          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json') }}
+          key: vcpkg-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('vcpkg.json', 'triplets/**') }}
 
       - name: Configure MSVC environment
         shell: pwsh

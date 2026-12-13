@@ -570,6 +570,58 @@ void SettingsArtwork::drawCoverEffectArtwork(fluent::FluentDialogSurface::Painte
         return;
     }
 
+    if (effect == AlbumCoverEffect::Progress) {
+        // 进度环：封面略收，外圈淡色轨道上从顶部中点顺时针走过约五分之三。
+        const D2D1_RECT_F cover = D2D1::RectF(left + 6.0f, top + 6.0f, right - 6.0f, bottom - 6.0f);
+        const D2D1_RECT_F ring = D2D1::RectF(cover.left - 3.0f, cover.top - 3.0f,
+                                             cover.right + 3.0f, cover.bottom + 3.0f);
+        constexpr float kRingRadius = 9.0f;
+        constexpr float kRingWidth = 2.0f;
+        painter.strokeRoundRect(tone(withOpacity(clay, 0.28f)), ring, kRingWidth, kRingRadius);
+        drawPlainCover(cover);
+
+        ID2D1Factory* factory = nullptr;
+        painter.target()->GetFactory(&factory);
+        if (!factory)
+            return;
+        ID2D1PathGeometry* geometry = nullptr;
+        ID2D1StrokeStyle* roundCap = nullptr;
+        factory->CreateStrokeStyle(
+            D2D1::StrokeStyleProperties(D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND,
+                                        D2D1_CAP_STYLE_ROUND, D2D1_LINE_JOIN_ROUND),
+            nullptr, 0, &roundCap);
+        ID2D1GeometrySink* sink = nullptr;
+        if (SUCCEEDED(factory->CreatePathGeometry(&geometry)) && geometry &&
+            SUCCEEDED(geometry->Open(&sink)) && sink) {
+            const auto arcTo = [&](float x, float y) {
+                sink->AddArc(D2D1::ArcSegment(D2D1::Point2F(x, y),
+                                              D2D1::SizeF(kRingRadius, kRingRadius), 0.0f,
+                                              D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                                              D2D1_ARC_SIZE_SMALL));
+            };
+            sink->BeginFigure(D2D1::Point2F((ring.left + ring.right) * 0.5f, ring.top),
+                              D2D1_FIGURE_BEGIN_HOLLOW);
+            sink->AddLine(D2D1::Point2F(ring.right - kRingRadius, ring.top));
+            arcTo(ring.right, ring.top + kRingRadius);
+            sink->AddLine(D2D1::Point2F(ring.right, ring.bottom - kRingRadius));
+            arcTo(ring.right - kRingRadius, ring.bottom);
+            sink->AddLine(D2D1::Point2F(ring.left + kRingRadius, ring.bottom));
+            sink->EndFigure(D2D1_FIGURE_END_OPEN);
+            if (SUCCEEDED(sink->Close())) {
+                if (auto* brush = painter.brush(tone(clay)))
+                    painter.target()->DrawGeometry(geometry, brush, kRingWidth, roundCap);
+            }
+        }
+        if (sink)
+            sink->Release();
+        if (geometry)
+            geometry->Release();
+        if (roundCap)
+            roundCap->Release();
+        factory->Release();
+        return;
+    }
+
     // 黑胶模式：固定圆角底座、中央唱片和右上方唱臂。
     const bool light = !fluent::isDarkMode(fluent::ThemeTarget::Taskbar);
     const auto deckFill =

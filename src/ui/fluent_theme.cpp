@@ -334,11 +334,16 @@ bool applyAcrylicBackdrop(HWND hwnd) {
     applyRoundCorners(hwnd);
     applyDarkCaption(hwnd, isDarkMode(ThemeTarget::Window));
     const int type = kDwmsbtTransientWindow;
-    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type))))
+    if (FAILED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type)))) {
+        const MARGINS emptyMargins{};
+        DwmExtendFrameIntoClientArea(hwnd, &emptyMargins);
         return false;
+    }
     const MARGINS margins{-1, -1, -1, -1};
     if (FAILED(DwmExtendFrameIntoClientArea(hwnd, &margins))) {
         clearBackdrop(hwnd);
+        const MARGINS emptyMargins{};
+        DwmExtendFrameIntoClientArea(hwnd, &emptyMargins);
         return false;
     }
     return true;

@@ -3,6 +3,7 @@
 #include "logging/runtime_logger.h"
 #include "lyric/ai_chat_client.h"
 #include "lyric/lyric_http.h"
+#include "util/background_threads.h"
 
 #include <algorithm>
 #include <atomic>
@@ -11,9 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <mutex>
 #include <string_view>
-#include <thread>
 #include <utility>
 
 namespace {
@@ -127,28 +126,14 @@ bool matches(std::wstring_view text, size_t offset, std::wstring_view keyword, B
     return std::find(std::begin(suffixes), std::end(suffixes), suffix) != std::end(suffixes);
 }
 
-uint64_t fnv1a(uint64_t hash, const std::wstring& text) {
-    for (const wchar_t c : text) {
-        hash ^= static_cast<uint16_t>(c);
-        hash *= 1099511628211ull;
-    }
-    hash ^= 0x0A;
-    hash *= 1099511628211ull;
-    return hash;
-}
-
 // 按模型、歌名、歌手和逐行原文区分缓存；任一变化后重新判定。
 std::wstring cachePath(const AiEasterEggRequest& request) {
-    if (request.cacheDir.empty())
-        return {};
-    uint64_t hash = fnv1a(14695981039346656037ull, request.service.model);
-    hash = fnv1a(hash, request.title);
-    hash = fnv1a(hash, request.artist);
+    uint64_t hash = ai_chat::hashCacheField(ai_chat::kCacheHashSeed, request.service.model);
+    hash = ai_chat::hashCacheField(hash, request.title);
+    hash = ai_chat::hashCacheField(hash, request.artist);
     for (const auto& line : request.lines)
-        hash = fnv1a(hash, line);
-    wchar_t hex[17] = {};
-    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
-    return request.cacheDir + L"\\" + hex + L"-easter-eggs.json";
+        hash = ai_chat::hashCacheField(hash, line);
+    return ai_chat::cacheFilePath(request.cacheDir, hash, L"-easter-eggs");
 }
 
 // 缓存保存模型回复原文，读取时按同一规则重新解析，保证与联网结果一致。
@@ -270,11 +255,6 @@ void fetchFromService(const AiEasterEggRequest& request, std::atomic<bool>& shut
     }
     result.ok = true;
 }
-
-struct DoneFlag {
-    std::shared_ptr<std::atomic<bool>> value;
-    ~DoneFlag() { value->store(true); }
-};
 
 } // namespace
 
@@ -572,55 +552,12 @@ bool parseResponse(const std::string& content, const std::vector<std::wstring>& 
 } // namespace ai_easter_eggs
 
 struct AiEasterEggProvider::Impl {
-    struct Worker {
-        uint64_t id = 0;
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
-        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
-    };
-
     std::atomic<bool> shutdown{false};
-    std::atomic<uint64_t> nextId{0};
-    std::mutex mutex;
-    std::vector<Worker> workers;
+    BackgroundThreads threads;
 
     ~Impl() {
         shutdown.store(true);
-        std::vector<Worker> toJoin;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (auto& worker : workers)
-                worker.cancel->store(true);
-            toJoin = std::move(workers);
-        }
-        for (auto& worker : toJoin) {
-            if (worker.thread.joinable())
-                worker.thread.join();
-        }
-    }
-
-    void push(Worker worker) {
-        std::lock_guard<std::mutex> lock(mutex);
-        std::erase_if(workers, [](Worker& value) {
-            if (!value.done->load())
-                return false;
-            if (value.thread.joinable())
-                value.thread.join();
-            return true;
-        });
-        workers.push_back(std::move(worker));
-    }
-
-    void cancel(uint64_t id) {
-        if (id == 0)
-            return;
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto& worker : workers) {
-            if (worker.id == id) {
-                worker.cancel->store(true);
-                break;
-            }
-        }
+        threads.stopAndJoin();
     }
 };
 
@@ -632,19 +569,13 @@ AiEasterEggProvider::~AiEasterEggProvider() = default;
 
 void AiEasterEggProvider::cancelRequest(uint64_t id) {
     if (impl_)
-        impl_->cancel(id);
+        impl_->threads.cancel(id);
 }
 
 uint64_t AiEasterEggProvider::requestAsync(AiEasterEggRequest request, ResultCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    worker.id = ++impl->nextId;
-    const uint64_t requestId = worker.id;
-    auto done = worker.done;
-    auto cancel = worker.cancel;
-    worker.thread = std::thread([impl, request = std::move(request), cb = std::move(cb),
-                                 done, cancel]() mutable {
-        DoneFlag doneFlag{done};
+    return impl->threads.start([impl, request = std::move(request), cb = std::move(cb)](
+                                   const std::atomic<bool>& cancel) mutable {
         const auto started = std::chrono::steady_clock::now();
         AiEasterEggResult result;
         try {
@@ -655,8 +586,8 @@ uint64_t AiEasterEggProvider::requestAsync(AiEasterEggRequest request, ResultCal
             } else {
                 result = {};
                 std::string content;
-                fetchFromService(request, impl->shutdown, *cancel, result, content);
-                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel->load())
+                fetchFromService(request, impl->shutdown, cancel, result, content);
+                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel.load())
                     saveCache(path, request, content);
             }
         } catch (...) {
@@ -675,9 +606,7 @@ uint64_t AiEasterEggProvider::requestAsync(AiEasterEggRequest request, ResultCal
                             result.fromCache ? L"cache" : L"service", eggs,
                             static_cast<long long>(result.elapsedMs), result.httpStatus,
                             result.networkError, result.error.c_str());
-        if (!impl->shutdown.load() && !cancel->load() && cb)
+        if (!impl->shutdown.load() && !cancel.load() && cb)
             cb(std::move(result));
     });
-    impl_->push(std::move(worker));
-    return requestId;
 }

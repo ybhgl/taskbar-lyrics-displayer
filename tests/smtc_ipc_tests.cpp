@@ -36,6 +36,7 @@ TEST_CASE("smtc_ipc.full_report_round_trip") {
     report.neteaseSongId = L"67890";
     report.samplesRead = true;
     report.timeline = {true, 61000, 166066, 1765000000000};
+    report.timeline.settled = false;
     report.playback.valid = true;
     report.playback.status = PlaybackStatus::Paused;
     report.playback.hasControls = true;
@@ -64,6 +65,7 @@ TEST_CASE("smtc_ipc.full_report_round_trip") {
     EXPECT_EQ(decoded.timeline.positionMs, 61000);
     EXPECT_EQ(decoded.timeline.durationMs, 166066);
     EXPECT_EQ(decoded.timeline.anchorUtcMs, 1765000000000);
+    EXPECT_FALSE(decoded.timeline.settled);
     EXPECT_EQ(decoded.playback.status, PlaybackStatus::Paused);
     EXPECT_TRUE(decoded.playback.canSeek);
     EXPECT_FALSE(decoded.playback.canNext);
@@ -219,4 +221,27 @@ TEST_CASE("smtc_ipc.frame_validation_and_pipe_round_trip") {
     CloseHandle(writeEnd);
     EXPECT_FALSE(smtc_ipc::readFrame(readEnd, type, payload));
     CloseHandle(readEnd);
+}
+
+TEST_CASE("smtc_ipc.kugou_timeline_round_trip") {
+    std::wstring path;
+    EXPECT_TRUE(smtc_ipc::decodeKugouTimelineConfig(
+        payloadOf(smtc_ipc::encodeKugouTimelineConfig(L"C:\\插件\\kugou-timeline.exe"),
+                  smtc_ipc::MessageType::KugouTimelineConfig),
+        path));
+    EXPECT_EQ(path, L"C:\\插件\\kugou-timeline.exe");
+    EXPECT_TRUE(smtc_ipc::decodeKugouTimelineConfig(
+        payloadOf(smtc_ipc::encodeKugouTimelineConfig(L""),
+                  smtc_ipc::MessageType::KugouTimelineConfig),
+        path));
+    EXPECT_TRUE(path.empty());
+
+    KugouTimelineState state = KugouTimelineState::Disabled;
+    EXPECT_TRUE(smtc_ipc::decodeKugouTimelineStatus(
+        payloadOf(smtc_ipc::encodeKugouTimelineStatus(KugouTimelineState::Attached),
+                  smtc_ipc::MessageType::KugouTimelineStatus),
+        state));
+    EXPECT_EQ(state, KugouTimelineState::Attached);
+    EXPECT_FALSE(smtc_ipc::decodeKugouTimelineStatus(
+        {static_cast<uint8_t>(KugouTimelineState::Failed) + 1}, state));
 }

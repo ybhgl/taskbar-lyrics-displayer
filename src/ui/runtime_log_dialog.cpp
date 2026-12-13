@@ -20,15 +20,12 @@
 #include <cmath>
 #include <cstring>
 #include <filesystem>
-#include <thread>
 #include <utility>
 
 namespace {
 
-constexpr UINT kMsgDirectoryPicked = WM_APP + 240;
 constexpr UINT_PTR kRefreshTimer = 1;
 constexpr UINT_PTR kScrollTimer = 2;
-constexpr UINT64 kInitialPickerGeneration = 1;
 
 constexpr float kWindowW = 780.0f;
 constexpr float kWindowH = 780.0f;
@@ -128,11 +125,6 @@ ID2D1Bitmap* decodeCoverBitmap(
     return decoded;
 }
 
-struct DirectoryPayload {
-    uint64_t generation = 0;
-    std::wstring path;
-};
-
 std::wstring retentionLabel(int days) {
     if (days <= 0)
         return L"定期清理：不清理";
@@ -177,7 +169,7 @@ struct RuntimeLogDialog::Impl {
     HWND notifyHwnd = nullptr;
     HWND hwnd = nullptr;
     runtime_log::RuntimeLogger* logger = nullptr;
-    DirectoryCallback onDirectoryChanged;
+    PickDirectoryCallback onPickDirectory;
     RetentionCallback onRetentionChanged;
     fluent::FluentDialogSurface surface;
     fluent::CaptionBar caption;
@@ -205,8 +197,6 @@ struct RuntimeLogDialog::Impl {
     float viewHeight = 0.0f;
     D2D1_RECT_F scrollThumb{};
     D2D1_RECT_F scrollTrack{};
-    uint64_t pickerGeneration = kInitialPickerGeneration;
-    bool pickerOpen = false;
     D2D1_RECT_F chooseRect{};
     D2D1_RECT_F openRect{};
     D2D1_RECT_F retentionRect{};
@@ -259,7 +249,13 @@ struct RuntimeLogDialog::Impl {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
         }
         auto* self = reinterpret_cast<Impl*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
-        if (!self)
+        if (msg == WM_NCDESTROY) {
+            // 窗口销毁的最后一条消息：清除实例指针，并以真实句柄交给默认处理。
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return DefWindowProcW(hwnd, msg, wp, lp);
+        }
+        // WM_DESTROY 已置空实例句柄，其后的残余消息直接以真实句柄交给默认处理。
+        if (!self || !self->hwnd)
             return DefWindowProcW(hwnd, msg, wp, lp);
         return self->handle(msg, wp, lp);
     }
@@ -621,52 +617,8 @@ struct RuntimeLogDialog::Impl {
     }
 
     void pickDirectory() {
-        if (!hwnd || pickerOpen)
-            return;
-        pickerOpen = true;
-        const HWND target = hwnd;
-        const uint64_t generation = ++pickerGeneration;
-        const std::wstring initialPath = logger ? logger->directory() : L"";
-        std::thread([target, generation, initialPath] {
-            std::wstring selectedPath;
-            const HRESULT init = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED |
-                                                         COINIT_DISABLE_OLE1DDE);
-            if (SUCCEEDED(init)) {
-                IFileDialog* dialog = nullptr;
-                if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
-                                               IID_PPV_ARGS(&dialog)))) {
-                    DWORD options = 0;
-                    if (SUCCEEDED(dialog->GetOptions(&options)))
-                        dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
-                    dialog->SetTitle(L"选择运行日志保存位置");
-                    if (!initialPath.empty()) {
-                        IShellItem* folder = nullptr;
-                        if (SUCCEEDED(SHCreateItemFromParsingName(initialPath.c_str(), nullptr,
-                                                                  IID_PPV_ARGS(&folder)))) {
-                            dialog->SetFolder(folder);
-                            folder->Release();
-                        }
-                    }
-                    if (SUCCEEDED(dialog->Show(nullptr))) {
-                        IShellItem* item = nullptr;
-                        if (SUCCEEDED(dialog->GetResult(&item))) {
-                            PWSTR path = nullptr;
-                            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
-                                selectedPath = path;
-                                CoTaskMemFree(path);
-                            }
-                            item->Release();
-                        }
-                    }
-                    dialog->Release();
-                }
-                CoUninitialize();
-            }
-            auto* payload = new DirectoryPayload{generation, std::move(selectedPath)};
-            if (!PostMessageW(target, kMsgDirectoryPicked, 0,
-                              reinterpret_cast<LPARAM>(payload)))
-                delete payload;
-        }).detach();
+        if (hwnd && onPickDirectory)
+            onPickDirectory();
     }
 
     void onCommand(int id) {
@@ -920,18 +872,6 @@ struct RuntimeLogDialog::Impl {
             focusVisible = false;
             invalidateContent();
             return 0;
-        case kMsgDirectoryPicked: {
-            auto* payload = reinterpret_cast<DirectoryPayload*>(lp);
-            if (!payload)
-                return 0;
-            const bool current = payload->generation == pickerGeneration;
-            pickerOpen = false;
-            if (current && !payload->path.empty() && onDirectoryChanged)
-                onDirectoryChanged(payload->path);
-            delete payload;
-            invalidateContent();
-            return 0;
-        }
         case WM_CLOSE:
             destroy();
             return 0;
@@ -940,8 +880,6 @@ struct RuntimeLogDialog::Impl {
             KillTimer(hwnd, kScrollTimer);
             scrollView.reset();
             scrollLayerPainted = false;
-            ++pickerGeneration;
-            pickerOpen = false;
             surface.discard();
             hwnd = nullptr;
             if (notifyHwnd)
@@ -968,7 +906,7 @@ RuntimeLogDialog::~RuntimeLogDialog() {
 }
 
 bool RuntimeLogDialog::create(HINSTANCE inst, HWND parent, runtime_log::RuntimeLogger* logger,
-                              DirectoryCallback onDirectoryChanged,
+                              PickDirectoryCallback onPickDirectory,
                               RetentionCallback onRetentionChanged) {
     if (!impl_ || impl_->hwnd)
         return impl_ && impl_->hwnd != nullptr;
@@ -976,7 +914,7 @@ bool RuntimeLogDialog::create(HINSTANCE inst, HWND parent, runtime_log::RuntimeL
     impl_->inst = inst;
     impl_->notifyHwnd = parent;
     impl_->logger = logger;
-    impl_->onDirectoryChanged = std::move(onDirectoryChanged);
+    impl_->onPickDirectory = std::move(onPickDirectory);
     impl_->onRetentionChanged = std::move(onRetentionChanged);
 
     WNDCLASSEXW wc{};

@@ -40,6 +40,9 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 find_package(CURL REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
+# OpenCC 导出的链接接口引用 rapidjson 目标，但其配置文件未声明该依赖，需要先引入。
+find_package(RapidJSON CONFIG REQUIRED)
+find_package(OpenCC CONFIG REQUIRED)
 find_package(TagLib CONFIG REQUIRED)
 find_package(yaml-cpp CONFIG REQUIRED)
 find_package(ZLIB REQUIRED)
@@ -81,6 +84,7 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/lyric/ai_secondary_lyric.cpp
     src/lyric/ai_syllable_timing.cpp
     src/lyric/ai_track_match.cpp
+    src/lyric/chinese_simplify.cpp
     src/lyric/cover_provider.cpp
     src/lyric/custom_local_lyric_index.cpp
     src/lyric/local_lyric_index.cpp
@@ -92,6 +96,7 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/lyric/qrc_decoder.cpp
     src/lyric/qrc_des.cpp
     src/lyric/simulated_karaoke.cpp
+    src/lyric/word_timing.cpp
     src/lyric/sources/kugou_lyric_source.cpp
     src/lyric/sources/lrclib_lyric_source.cpp
     src/lyric/sources/netease_lyric_source.cpp
@@ -122,16 +127,19 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/ui/taskbar/karaoke_timeline.cpp
     src/ui/taskbar/karaoke_tracker.cpp
     src/ui/taskbar/layout.cpp
+    src/ui/taskbar/lyric_panel_layout.cpp
     src/ui/taskbar/placement.cpp
     src/ui/taskbar/scene_transition.cpp
     src/ui/taskbar/text_scroll.cpp
     src/ui/taskbar/vinyl_animation.cpp
     src/ui/taskbar/word_wave_renderer.cpp
     src/update/update_service.cpp
+    src/util/background_threads.cpp
     src/util/base64.cpp
     src/util/cache_cleanup.cpp
     src/util/credential_store.cpp
     src/util/dominant_color.cpp
+    src/util/text_encoding.cpp
 )
 
 add_library(WindowsTaskbarLyricsCore OBJECT ${WINDOWS_TASKBAR_LYRICS_CORE_SOURCES})
@@ -142,6 +150,7 @@ target_compile_options(WindowsTaskbarLyricsCore PUBLIC /utf-8 /EHsc)
 target_link_libraries(WindowsTaskbarLyricsCore PUBLIC
     CURL::libcurl
     nlohmann_json::nlohmann_json
+    OpenCC::OpenCC
     TagLib::tag
     yaml-cpp::yaml-cpp
     ZLIB::ZLIB
@@ -165,6 +174,8 @@ add_executable(WindowsTaskbarLyrics
     src/ui/taskbar/resource_panel.cpp
     src/ui/taskbar/cover_image.cpp
     src/ui/taskbar/floating_renderer.cpp
+    src/ui/taskbar/lyric_panel_renderer.cpp
+    src/ui/taskbar/song_overlay_transition.cpp
     src/ui/taskbar/lyric_text_renderer.cpp
     src/ui/ui_dispatcher.cpp
     src/ui/settings/search_palette.cpp
@@ -175,6 +186,8 @@ add_executable(WindowsTaskbarLyrics
     src/ui/media_popup/page_painter_common.cpp
     src/ui/media_popup/media_page_painter.cpp
     src/ui/media_popup/idle_page_painter.cpp
+    src/ui/media_popup/volume_panel.cpp
+    src/ui/media_popup/lyric_panel.cpp
     src/ui/taskbar/idle_background_renderer.cpp
     src/ui/taskbar/spectrum_renderer.cpp
     src/ui/taskbar/vinyl_renderer.cpp
@@ -191,6 +204,7 @@ add_executable(WindowsTaskbarLyrics
     src/app/application_dialogs.cpp
     src/app/application_cache_cleanup.cpp
     src/app/application_lifecycle.cpp
+    src/app/application_plugins.cpp
     src/app/application_presentation.cpp
     src/app/application_settings.cpp
     src/app/application_support.cpp
@@ -204,10 +218,12 @@ add_executable(WindowsTaskbarLyrics
     src/media/smtc_monitor.cpp
     src/media/smtc_host.cpp
     src/media/smtc_host_process.cpp
+    src/media/kugou_timeline_runner.cpp
     src/media/smtc/smtc_common.cpp
     src/media/smtc/qq_music_smtc_adapter.cpp
     src/media/smtc/netease_smtc_adapter.cpp
     src/media/smtc/sampled_smtc_adapter.cpp
+    src/media/smtc/kugou_smtc_adapter.cpp
     src/media/audio_spectrum.cpp
     src/media/app_volume.cpp
     src/monitor/resource_monitor.cpp
@@ -216,12 +232,15 @@ add_executable(WindowsTaskbarLyrics
     src/idle/ticktick_provider.cpp
     src/graphics/bitmap_renderer.cpp
     src/graphics/composition_renderer.cpp
+    src/graphics/album_glow.cpp
     src/ui/media_control_icons.cpp
     src/ui/dock_pet.cpp
     src/ui/settings_icons.cpp
     src/ui/media_popup.cpp
+    src/ui/anchored_popup.cpp
     src/ui/progress_popup.cpp
     src/ui/volume_popup.cpp
+    src/ui/app_volume_list.cpp
     src/ui/dock_backdrop.cpp
     src/ui/song_toast.cpp
     src/ui/app_icon.cpp
@@ -256,6 +275,19 @@ target_link_options(WindowsTaskbarLyrics PRIVATE /MANIFEST:NO
 target_compile_definitions(WindowsTaskbarLyrics PRIVATE
     $<$<CONFIG:Release>:QQMUSICLYRIC_RELEASE_BUILD=1>)
 
+# 繁体转简体显示使用 OpenCC t2s 配置与词典，构建目录和发布目录都放在主程序旁的 opencc 子目录。
+set(_opencc_share_dir "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/opencc")
+set(OPENCC_T2S_DATA_FILES
+    "${_opencc_share_dir}/t2s.json"
+    "${_opencc_share_dir}/TSPhrases.ocd2"
+    "${_opencc_share_dir}/TSCharacters.ocd2")
+unset(_opencc_share_dir)
+add_custom_command(TARGET WindowsTaskbarLyrics POST_BUILD
+    COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:WindowsTaskbarLyrics>/opencc"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different ${OPENCC_T2S_DATA_FILES}
+            "$<TARGET_FILE_DIR:WindowsTaskbarLyrics>/opencc"
+    VERBATIM)
+
 target_link_libraries(WindowsTaskbarLyrics PRIVATE
     WindowsTaskbarLyricsCore
     d3d11
@@ -273,6 +305,31 @@ target_link_libraries(WindowsTaskbarLyrics PRIVATE
     winmm
     version
 )
+
+# 酷狗音乐进度插件：独立可执行文件，只读访问酷狗进程内存；只依赖协议头文件，不链接主程序代码。
+# 随安装包放在主程序目录的 plugins 子目录，用户在设置中点击安装后复制到配置目录才会运行。
+# 构建目录中同样输出到主程序旁的 plugins 子目录，直接运行构建产物即可安装。
+add_executable(KugouTimelinePlugin WIN32
+    src/plugins/kugou/kugou_timeline_main.cpp
+    src/plugins/kugou/kugou_timeline.rc
+)
+get_property(_kugou_plugin_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+if(_kugou_plugin_multi_config)
+    set(_kugou_plugin_output_dir "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/plugins")
+else()
+    set(_kugou_plugin_output_dir "${CMAKE_CURRENT_BINARY_DIR}/plugins")
+endif()
+set_target_properties(KugouTimelinePlugin PROPERTIES
+    OUTPUT_NAME kugou-timeline
+    RUNTIME_OUTPUT_DIRECTORY "${_kugou_plugin_output_dir}")
+unset(_kugou_plugin_output_dir)
+unset(_kugou_plugin_multi_config)
+# 只构建主程序时也同步产出附带的插件，避免程序目录缺少插件导致设置页无法安装。
+add_dependencies(WindowsTaskbarLyrics KugouTimelinePlugin)
+target_include_directories(KugouTimelinePlugin PRIVATE src)
+target_compile_definitions(KugouTimelinePlugin PRIVATE
+    UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
+target_compile_options(KugouTimelinePlugin PRIVATE /utf-8 /EHsc)
 
 if(BUILD_TESTING)
     add_executable(WindowsTaskbarLyricsParserTests
@@ -306,7 +363,13 @@ install(TARGETS WindowsTaskbarLyrics
             ".*[\\\\/][Ss]ystem32[\\\\/].*"
     RUNTIME DESTINATION .)
 install(FILES "${CMAKE_CURRENT_SOURCE_DIR}/LICENSE" DESTINATION .)
+install(TARGETS KugouTimelinePlugin RUNTIME DESTINATION plugins)
+install(FILES ${OPENCC_T2S_DATA_FILES} DESTINATION opencc)
 if(DEFINED VCPKG_INSTALLED_DIR AND DEFINED VCPKG_TARGET_TRIPLET)
     install(FILES "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/yaml-cpp/copyright"
             DESTINATION . RENAME LICENSE-yaml-cpp OPTIONAL)
+    install(FILES "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/opencc/copyright"
+            DESTINATION . RENAME LICENSE-opencc OPTIONAL)
+    install(FILES "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/marisa-trie/copyright"
+            DESTINATION . RENAME LICENSE-marisa-trie OPTIONAL)
 endif()

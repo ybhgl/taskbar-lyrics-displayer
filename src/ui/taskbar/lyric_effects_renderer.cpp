@@ -1,4 +1,5 @@
 #include "ui/taskbar/lyric_effects_renderer.h"
+#include "graphics/text_rendering.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -324,7 +325,7 @@ void LyricEffectsRenderer::ensureLyricGlyphMask(IDWriteTextLayout* layout,
         return;
     const auto oldColor = brushLyricFx_->GetColor();
     brushLyricFx_->SetColor(D2D1::ColorF(1, 1, 1, 1));
-    target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+    graphics::inheritTextRendering(rt, target);
     target->BeginDraw();
     target->Clear(D2D1::ColorF(0, 0, 0, 0));
     target->DrawTextLayout(D2D1::Point2F(0, 0), layout, brushLyricFx_.Get());

@@ -1,8 +1,10 @@
 #include "media/smtc_host.h"
 
 #include "logging/runtime_logger.h"
+#include "media/kugou_timeline_runner.h"
 #include "media/player_source.h"
 #include "media/smtc_ipc.h"
+#include "media/smtc/kugou_smtc_adapter.h"
 #include "media/smtc/netease_smtc_adapter.h"
 #include "media/smtc/qq_music_smtc_adapter.h"
 #include "media/smtc/sampled_smtc_adapter.h"
@@ -113,6 +115,8 @@ const wchar_t* playerName(SmtcPlayerType player) noexcept {
         return L"Spotify";
     case SmtcPlayerType::SaltPlayer:
         return L"Salt Player";
+    case SmtcPlayerType::KuGou:
+        return L"KuGou";
     case SmtcPlayerType::Generic:
         return L"Generic";
     default:
@@ -232,6 +236,7 @@ struct Host {
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::Soda));
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::Spotify));
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::SaltPlayer));
+        adapters.emplace_back(std::make_unique<smtc::KugouSmtcAdapter>());
         // Generic 兜底必须注册在最后：identifySession 按顺序取第一个识别结果。
         // 子进程只用适配器识别会话，进度与状态适配由主进程完成。
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::Generic));
@@ -280,6 +285,13 @@ struct Host {
     ThumbnailJob thumbnailJob;
     std::thread thumbnailThread;
 
+    // 酷狗进度插件：插件路径由命令线程写入，其余状态只由轮询线程访问。
+    std::mutex kugouTimelineMtx;
+    std::wstring kugouTimelinePath;
+    KugouTimelineRunner kugouTimeline{[signal = refreshSignal] { requestRefresh(signal); }};
+    bool kugouStatusSent = false;
+    KugouTimelineState kugouSentState = KugouTimelineState::Disabled;
+
     // Windows 在其他 SMTC 应用成为当前会话时，可能从枚举结果中漏掉
     // 已暂停的音乐会话。只要该会话所属的音乐播放器仍在运行，就保留暂停快照；
     // 播放器退出后再等待一个稳定窗口，避免生命周期边界的瞬时空列表。
@@ -304,6 +316,7 @@ struct Host {
         // 再停止封面线程，确保不存在跨套间的 WinRT 析构。
         if (pollThread.joinable())
             pollThread.join();
+        kugouTimeline.stop();
         {
             std::lock_guard<std::mutex> lk(thumbnailMtx);
             thumbnailStopping = true;
@@ -365,6 +378,17 @@ struct Host {
                 refreshSignal->pendingThumbnail = std::move(request);
             }
             refreshSignal->cv.notify_one();
+            return true;
+        }
+        case smtc_ipc::MessageType::KugouTimelineConfig: {
+            std::wstring path;
+            if (!smtc_ipc::decodeKugouTimelineConfig(payload, path))
+                return false;
+            {
+                std::lock_guard<std::mutex> lk(kugouTimelineMtx);
+                kugouTimelinePath = std::move(path);
+            }
+            requestRefresh(refreshSignal);
             return true;
         }
         default:
@@ -547,6 +571,40 @@ struct Host {
         publishedSelection = sourceSelection;
         selectionPublished = true;
         sendEvent(smtc_ipc::encodeSourceList(publishedSelection));
+    }
+
+    bool isKugouSession() const {
+        return identified && identity.player == SmtcPlayerType::KuGou;
+    }
+
+    // 只在轮询线程调用：按配置与当前会话启停插件，状态变化时回报主进程。
+    void syncKugouTimeline() {
+        std::wstring path;
+        {
+            std::lock_guard<std::mutex> lk(kugouTimelineMtx);
+            path = kugouTimelinePath;
+        }
+        kugouTimeline.update(path, isKugouSession());
+        const KugouTimelineState state = kugouTimeline.state();
+        if (kugouStatusSent && state == kugouSentState)
+            return;
+        kugouStatusSent = true;
+        kugouSentState = state;
+        sendEvent(smtc_ipc::encodeKugouTimelineStatus(state));
+    }
+
+    // 酷狗 SMTC 时间线恒为 0：插件读到进度时用插件的原始采样替换，并记录为跳变判断基准。
+    // 切歌与拖动后的进度处理由主进程的酷狗适配器完成。
+    void applyKugouTimeline(smtc::TimelineSample& timeline, bool playing) {
+        const auto sample = kugouTimeline.sample();
+        if (!sample)
+            return;
+        timeline.valid = true;
+        timeline.positionMs = sample->positionMs;
+        timeline.durationMs = sample->durationMs;
+        timeline.anchorUtcMs = sample->sampleUtcMs;
+        timeline.settled = sample->settled;
+        kugouTimeline.markReported(*sample, playing);
     }
 
     static bool matchesGenericRule(const std::wstring& sourceId,
@@ -762,6 +820,8 @@ struct Host {
         } catch (...) {
         }
         phase1.readUtcMs = smtc::nowUtcMs();
+        if (phase1.timeline.valid && isKugouSession())
+            applyKugouTimeline(phase1.timeline, phase1.playback.status == PlaybackStatus::Playing);
         if (phase1.playback.valid && identified)
             lastStatus = phase1.playback.status;
         sendEvent(smtc_ipc::encodePlaybackReport(phase1));
@@ -831,6 +891,8 @@ struct Host {
             report.repeatRead = true;
         } catch (...) {
         }
+        if (report.timeline.valid && isKugouSession())
+            applyKugouTimeline(report.timeline, report.playback.status == PlaybackStatus::Playing);
         report.readUtcMs = smtc::nowUtcMs();
         if (report.timeline.valid && report.playback.valid)
             lastStatus = report.playback.status;
@@ -1378,6 +1440,7 @@ struct Host {
                 }
                 if (thumbnailRequest)
                     enqueueThumbnailCheck(*thumbnailRequest);
+                syncKugouTimeline();
                 if (!readySent) {
                     readySent = true;
                     sendEvent(smtc_ipc::encodeReady());

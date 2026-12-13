@@ -259,22 +259,25 @@ bool sourceMatchesRuleList(const std::vector<GenericSmtcAppRule>& rules,
 } // namespace
 
 void App::prepareGenericSmtcRuleIcons(std::vector<GenericSmtcAppRule>& rules) const {
-    for (auto& rule : rules) {
-        if (rule.iconPixels && !rule.iconPixels->empty())
-            continue;
-        std::vector<BYTE> pixels;
-        UINT width = 0;
-        UINT height = 0;
-        bool loaded = false;
-        if (!rule.sourceId.empty())
-            loaded = platform_icon::readSourceIconPixels(rule.sourceId, pixels, width, height);
-        if (!loaded && !rule.processName.empty())
-            loaded = platform_icon::readSourceIconPixels(rule.processName, pixels, width, height);
-        if (loaded && !pixels.empty() && width > 0 && height > 0) {
-            rule.iconPixels = std::make_shared<std::vector<uint8_t>>(pixels.begin(), pixels.end());
-            rule.iconWidth = width;
-            rule.iconHeight = height;
-        }
+    for (auto& rule : rules)
+        prepareGenericSmtcRuleIcon(rule);
+}
+
+void App::prepareGenericSmtcRuleIcon(GenericSmtcAppRule& rule) const {
+    if (rule.iconPixels && !rule.iconPixels->empty())
+        return;
+    std::vector<BYTE> pixels;
+    UINT width = 0;
+    UINT height = 0;
+    bool loaded = false;
+    if (!rule.sourceId.empty())
+        loaded = platform_icon::readSourceIconPixels(rule.sourceId, pixels, width, height);
+    if (!loaded && !rule.processName.empty())
+        loaded = platform_icon::readSourceIconPixels(rule.processName, pixels, width, height);
+    if (loaded && !pixels.empty() && width > 0 && height > 0) {
+        rule.iconPixels = std::make_shared<std::vector<uint8_t>>(pixels.begin(), pixels.end());
+        rule.iconWidth = width;
+        rule.iconHeight = height;
     }
 }
 
@@ -499,9 +502,49 @@ void App::removeGenericSmtcRule(int index) {
 std::vector<GenericSmtcAppRule>* App::editablePlayerRuleList(PlayerRuleList list) {
     if (list == PlayerRuleList::AiTrackMatchFirst)
         return &settings_.aiTrackMatchFirstPlayers_;
+    if (list == PlayerRuleList::OpenProgram)
+        return nullptr;
     if (settings_.customLocalLyricsScope_ != CustomLocalLyricsScope::SelectedPlayers)
         return nullptr;
     return &settings_.customLocalLyricsPlayers_;
+}
+
+std::optional<std::vector<GenericSmtcAppRule>>
+App::playerRuleListPlayers(PlayerRuleList list) const {
+    switch (list) {
+    case PlayerRuleList::AiTrackMatchFirst:
+        return settings_.aiTrackMatchFirstPlayers_;
+    case PlayerRuleList::OpenProgram: {
+        std::vector<GenericSmtcAppRule> players;
+        players.reserve(settings_.playerOpenRules_.size());
+        for (const auto& rule : settings_.playerOpenRules_)
+            players.push_back(rule.player);
+        return players;
+    }
+    case PlayerRuleList::CustomLocalLyrics:
+        break;
+    }
+    if (settings_.customLocalLyricsScope_ != CustomLocalLyricsScope::SelectedPlayers)
+        return std::nullopt;
+    return settings_.customLocalLyricsPlayers_;
+}
+
+void App::commitPlayerRule(PlayerRuleList list, GenericSmtcAppRule rule) {
+    const auto players = playerRuleListPlayers(list);
+    if (!players || players->size() >= kMaxGenericSmtcRules || ruleAlreadyExists(*players, rule))
+        return;
+    if (list == PlayerRuleList::OpenProgram) {
+        pickPlayerOpenProgram(std::move(rule));
+        return;
+    }
+    auto* targetList = editablePlayerRuleList(list);
+    if (!targetList)
+        return;
+    runtime_log::writef(L"[action][player-rules] player-added list=%d name=%s source=%s process=%s",
+                        static_cast<int>(list), rule.displayName.c_str(), rule.sourceId.c_str(),
+                        rule.processName.c_str());
+    targetList->push_back(std::move(rule));
+    onPlayerRuleListChanged(list);
 }
 
 void App::onPlayerRuleListChanged(PlayerRuleList list) {
@@ -529,16 +572,16 @@ bool App::aiTrackMatchIdentifiesFirst(const SmtcSnapshot& snap) const {
 }
 
 void App::showAddPlayerRuleMenu(PlayerRuleList list) {
-    const auto* editable = editablePlayerRuleList(list);
-    if (!editable)
+    const auto players = playerRuleListPlayers(list);
+    if (!players)
         return;
-    const auto& currentList = *editable;
+    const auto& currentList = *players;
     if (currentList.size() >= kMaxGenericSmtcRules)
         return;
 
     constexpr SmtcPlayerType kBuiltinPlayers[] = {
         SmtcPlayerType::QQMusic, SmtcPlayerType::NetEase, SmtcPlayerType::Soda,
-        SmtcPlayerType::Spotify, SmtcPlayerType::SaltPlayer,
+        SmtcPlayerType::Spotify, SmtcPlayerType::SaltPlayer, SmtcPlayerType::KuGou,
     };
     auto builtinAlreadyAdded = [&](SmtcPlayerType player) {
         const auto* def = player_source::find(player);
@@ -570,6 +613,16 @@ void App::showAddPlayerRuleMenu(PlayerRuleList list) {
     constexpr int kCmdBuiltinBase = 10;
     constexpr int kCmdDetectedBase = 100;
     std::vector<fluent::FluentMenuItem> items;
+
+    if (list == PlayerRuleList::OpenProgram) {
+        fluent::FluentMenuItem notice;
+        notice.text = L"先选择播放器，再选择点击封面时运行的程序";
+        notice.enabled = false;
+        items.push_back(std::move(notice));
+        fluent::FluentMenuItem sep;
+        sep.separator = true;
+        items.push_back(std::move(sep));
+    }
 
     {
         fluent::FluentMenuItem header;
@@ -666,11 +719,12 @@ void App::showAddPlayerRuleMenu(PlayerRuleList list) {
             pickPlayerRuleExe(list);
             return;
         }
-        if (cmd >= kCmdBuiltinBase && cmd < kCmdBuiltinBase + 5) {
-            constexpr SmtcPlayerType kBuiltins[] = {
-                SmtcPlayerType::QQMusic, SmtcPlayerType::NetEase, SmtcPlayerType::Soda,
-                SmtcPlayerType::Spotify, SmtcPlayerType::SaltPlayer,
-            };
+        constexpr SmtcPlayerType kBuiltins[] = {
+            SmtcPlayerType::QQMusic, SmtcPlayerType::NetEase, SmtcPlayerType::Soda,
+            SmtcPlayerType::Spotify, SmtcPlayerType::SaltPlayer, SmtcPlayerType::KuGou,
+        };
+        if (cmd >= kCmdBuiltinBase &&
+            cmd < kCmdBuiltinBase + static_cast<int>(std::size(kBuiltins))) {
             addPlayerRuleBuiltin(list, kBuiltins[cmd - kCmdBuiltinBase]);
             return;
         }
@@ -690,9 +744,27 @@ void App::pickPlayerRuleExe(PlayerRuleList list) {
     playerRuleExePickerList_ = list;
     runtime_log::writef(L"[action][player-rules] choose-player-exe start list=%d",
                         static_cast<int>(list));
+    startExePicker(kMsgPlayerRuleExeReady, L"选择要添加的播放器程序", L"choose-player-exe");
+}
+
+void App::pickPlayerOpenProgram(GenericSmtcAppRule player) {
+    if (playerOpenProgramPickerOpen_)
+        return;
+
+    playerOpenProgramPickerOpen_ = true;
+    pendingPlayerOpenRule_ = std::move(player);
+    runtime_log::writef(L"[action][player-rules] choose-open-program start player=%s",
+                        pendingPlayerOpenRule_->displayName.c_str());
+    startExePicker(kMsgPlayerOpenProgramReady, L"选择点击专辑封面时运行的程序",
+                   L"choose-open-program");
+}
+
+// 主线程由 C++/WinRT 初始化为 MTA；IFileDialog 的模态界面放到独立 STA，
+// 结果以 IdleAppPayload 投递回主消息窗口。
+void App::startExePicker(UINT message, const wchar_t* title, const wchar_t* logName) {
     const HWND messageWindow = appMessageHwnd_;
 
-    std::thread([messageWindow] {
+    std::thread([messageWindow, message, title, logName] {
         std::wstring selectedPath;
         const HRESULT init =
             CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -706,7 +778,7 @@ void App::pickPlayerRuleExe(PlayerRuleList list) {
                     dialog->SetOptions(options | FOS_FORCEFILESYSTEM | FOS_FILEMUSTEXIST |
                                        FOS_PATHMUSTEXIST);
                 dialog->SetFileTypes(_countof(filters), filters);
-                dialog->SetTitle(L"选择要添加的播放器程序");
+                dialog->SetTitle(title);
                 if (SUCCEEDED(dialog->Show(nullptr))) {
                     IShellItem* item = nullptr;
                     if (SUCCEEDED(dialog->GetResult(&item)) && item) {
@@ -723,34 +795,69 @@ void App::pickPlayerRuleExe(PlayerRuleList list) {
             CoUninitialize();
         }
 
-        runtime_log::writef(L"[action][player-rules] choose-player-exe result=%s path=%s",
+        runtime_log::writef(L"[action][player-rules] %s result=%s path=%s", logName,
                             selectedPath.empty() ? L"cancelled" : L"selected",
                             selectedPath.c_str());
         auto* payload = new IdleAppPayload{std::move(selectedPath)};
-        if (!PostMessageW(messageWindow, kMsgPlayerRuleExeReady, 0,
-                          reinterpret_cast<LPARAM>(payload)))
+        if (!PostMessageW(messageWindow, message, 0, reinterpret_cast<LPARAM>(payload)))
             delete payload;
     }).detach();
 }
 
+void App::addPlayerOpenRule(const std::wstring& programPath) {
+    auto pending = std::exchange(pendingPlayerOpenRule_, std::nullopt);
+    if (!pending || programPath.empty() || !validExePath(programPath) ||
+        settings_.playerOpenRules_.size() >= kMaxGenericSmtcRules)
+        return;
+    const auto players = playerRuleListPlayers(PlayerRuleList::OpenProgram);
+    if (!players || ruleAlreadyExists(*players, *pending))
+        return;
+
+    runtime_log::writef(L"[action][player-rules] open-program-added player=%s program=%s",
+                        pending->displayName.c_str(), programPath.c_str());
+    settings_.playerOpenRules_.push_back(PlayerOpenRule{std::move(*pending), programPath});
+    saveSettings();
+    refreshSettingsDialog();
+}
+
+void App::removePlayerOpenRule(int index) {
+    auto& rules = settings_.playerOpenRules_;
+    if (index < 0 || static_cast<size_t>(index) >= rules.size())
+        return;
+    runtime_log::writef(L"[action][player-rules] open-program-removed player=%s",
+                        rules[static_cast<size_t>(index)].player.displayName.c_str());
+    rules.erase(rules.begin() + index);
+    saveSettings();
+    refreshSettingsDialog();
+}
+
+void App::openSourcePlayer(const std::wstring& source) {
+    const SmtcPlayerType player = player_source::resolvePlayerType(source);
+    const AudioSessionTarget target =
+        platform_icon::resolveSourceAudioTarget(SmtcPlayerType::Generic, source);
+    for (const auto& rule : settings_.playerOpenRules_) {
+        if (!lyric_detail::matchesPlayerRule(player, source, target, rule.player))
+            continue;
+        const auto result = platform_icon::launchConfiguredExe(rule.programPath);
+        runtime_log::writef(L"[action][player] open-source source=%s program=%s result=%s",
+                            source.c_str(), rule.programPath.c_str(),
+                            platform_icon::appLaunchResultName(result));
+        return;
+    }
+    const auto result = platform_icon::launchSourceApp(source);
+    runtime_log::writef(L"[action][player] open-source source=%s result=%s", source.c_str(),
+                        platform_icon::appLaunchResultName(result));
+}
+
 void App::addPlayerRuleBuiltin(PlayerRuleList list, SmtcPlayerType player) {
-    auto* targetList = editablePlayerRuleList(list);
-    if (!targetList || targetList->size() >= kMaxGenericSmtcRules)
-        return;
-
     GenericSmtcAppRule rule = lyric_detail::makeBuiltinPlayerRule(player);
-    if (rule.sourceId.empty() || ruleAlreadyExists(*targetList, rule))
+    if (rule.sourceId.empty())
         return;
-
-    targetList->push_back(std::move(rule));
-    runtime_log::writef(L"[action][player-rules] player-added list=%d builtin=%d",
-                        static_cast<int>(list), static_cast<int>(player));
-    onPlayerRuleListChanged(list);
+    commitPlayerRule(list, std::move(rule));
 }
 
 void App::addPlayerRuleFromSource(PlayerRuleList list, const std::wstring& sourceId) {
-    auto* targetList = editablePlayerRuleList(list);
-    if (sourceId.empty() || !targetList || targetList->size() >= kMaxGenericSmtcRules)
+    if (sourceId.empty())
         return;
 
     const AudioSessionTarget audioTarget =
@@ -761,19 +868,11 @@ void App::addPlayerRuleFromSource(PlayerRuleList list, const std::wstring& sourc
         rule.processName = audioTarget.processNames.front();
     rule.packageFamilyName = audioTarget.packageFamilyName;
     rule.displayName = platform_icon::resolveSourceDisplayName(sourceId);
-    if (ruleAlreadyExists(*targetList, rule))
-        return;
-
-    targetList->push_back(std::move(rule));
-    runtime_log::writef(L"[action][player-rules] player-added list=%d source=%s",
-                        static_cast<int>(list), sourceId.c_str());
-    onPlayerRuleListChanged(list);
+    commitPlayerRule(list, std::move(rule));
 }
 
 void App::addPlayerRuleFromExe(PlayerRuleList list, const std::wstring& exePath) {
-    auto* targetList = editablePlayerRuleList(list);
-    if (exePath.empty() || !validExePath(exePath) || !targetList ||
-        targetList->size() >= kMaxGenericSmtcRules)
+    if (exePath.empty() || !validExePath(exePath))
         return;
 
     const size_t slash = exePath.find_last_of(L"\\/");
@@ -794,13 +893,7 @@ void App::addPlayerRuleFromExe(PlayerRuleList list, const std::wstring& exePath)
         rule.iconWidth = width;
         rule.iconHeight = height;
     }
-    if (ruleAlreadyExists(*targetList, rule))
-        return;
-
-    targetList->push_back(std::move(rule));
-    runtime_log::writef(L"[action][player-rules] player-added list=%d exe=%s",
-                        static_cast<int>(list), fileName.c_str());
-    onPlayerRuleListChanged(list);
+    commitPlayerRule(list, std::move(rule));
 }
 
 void App::removePlayerRule(PlayerRuleList list, int index) {
@@ -923,7 +1016,7 @@ void App::showRuntimeLog() {
         runtimeLogDialog = std::make_unique<RuntimeLogDialog>();
         if (!runtimeLogDialog->create(
                 GetModuleHandleW(nullptr), trayHwnd, &runtimeLogger_,
-                [this](const std::wstring& path) { setLogDirectory(path); },
+                [this] { pickLogDirectory(); },
                 [this](int days) { setLogRetentionDays(days); })) {
             runtimeLogDialog.reset();
             return;
@@ -1045,6 +1138,66 @@ void App::pickCustomLocalLyricsPath() {
                             selectedPath.c_str());
         auto* payload = new QqLocalFolderPayload{std::move(selectedPath)};
         if (!PostMessageW(messageWindow, kMsgCustomLocalFolderReady, 0,
+                          reinterpret_cast<LPARAM>(payload)))
+            delete payload;
+    }).detach();
+}
+
+void App::pickLogDirectory() {
+    if (logDirectoryPickerOpen_)
+        return;
+
+    runtime_log::writef(L"[action][runtime-log] choose-directory start current=%s",
+                        runtimeLogger_.directory().c_str());
+    logDirectoryPickerOpen_ = true;
+    const HWND messageWindow = appMessageHwnd_;
+    const std::wstring initialPath = runtimeLogger_.directory();
+
+    // IFileDialog 要求 STA；主线程由 C++/WinRT 初始化为 MTA，单独在线程 STA 中打开。
+    // 结果投递到应用主消息窗，与运行日志窗口的生命周期无关。
+    std::thread([messageWindow, initialPath] {
+        std::wstring selectedPath;
+        const HRESULT init =
+            CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if (SUCCEEDED(init)) {
+            IFileDialog* dialog = nullptr;
+            if (SUCCEEDED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                           IID_PPV_ARGS(&dialog)))) {
+                DWORD options = 0;
+                if (SUCCEEDED(dialog->GetOptions(&options)))
+                    dialog->SetOptions(options | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM);
+                dialog->SetTitle(L"选择运行日志保存位置");
+
+                if (!initialPath.empty()) {
+                    IShellItem* folder = nullptr;
+                    if (SUCCEEDED(SHCreateItemFromParsingName(initialPath.c_str(), nullptr,
+                                                              IID_PPV_ARGS(&folder)))) {
+                        dialog->SetFolder(folder);
+                        folder->Release();
+                    }
+                }
+
+                if (SUCCEEDED(dialog->Show(nullptr))) {
+                    IShellItem* item = nullptr;
+                    if (SUCCEEDED(dialog->GetResult(&item))) {
+                        PWSTR path = nullptr;
+                        if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &path))) {
+                            selectedPath = path;
+                            CoTaskMemFree(path);
+                        }
+                        item->Release();
+                    }
+                }
+                dialog->Release();
+            }
+            CoUninitialize();
+        }
+
+        runtime_log::writef(L"[action][runtime-log] choose-directory result=%s path=%s",
+                            selectedPath.empty() ? L"cancelled" : L"selected",
+                            selectedPath.c_str());
+        auto* payload = new QqLocalFolderPayload{std::move(selectedPath)};
+        if (!PostMessageW(messageWindow, kMsgLogDirectoryReady, 0,
                           reinterpret_cast<LPARAM>(payload)))
             delete payload;
     }).detach();

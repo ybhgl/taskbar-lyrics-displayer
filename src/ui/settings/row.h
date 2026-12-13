@@ -49,6 +49,9 @@ struct Row {
     std::vector<std::wstring> options;
     std::vector<bool> optionEnabled;
     bool showHint = false;
+    // 说明文字中的 hintLinkText 可点击，跳转到 hintLinkId 对应的设置。
+    int hintLinkId = 0;
+    std::wstring hintLinkText;
     bool choiceInline = false;
     bool nested = false; // 依赖上一项的子设置：缩进排在父项下方，与父项之间不画分隔线
     bool checked = false;
@@ -76,7 +79,9 @@ struct Row {
     std::vector<D2D1_RECT_F> appItemRects;
     std::vector<D2D1_RECT_F> appEditRects;
     std::vector<D2D1_RECT_F> appDeleteRects;
+    std::vector<D2D1_RECT_F> appToggleRects; // 插件列表各项的启用开关
     std::vector<D2D1_RECT_F> optionRects;
+    std::vector<D2D1_RECT_F> hintLinkRects; // 链接文字换行时每行一段，绘制时更新
     std::vector<std::wstring> optionHints;
     std::vector<InfoLine> infoLines;
 };

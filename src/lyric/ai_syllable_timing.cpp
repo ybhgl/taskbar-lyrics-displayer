@@ -3,6 +3,7 @@
 #include "logging/runtime_logger.h"
 #include "lyric/ai_chat_client.h"
 #include "lyric/lyric_http.h"
+#include "util/background_threads.h"
 
 #include <atomic>
 #include <chrono>
@@ -10,8 +11,6 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
-#include <mutex>
-#include <thread>
 #include <utility>
 
 namespace {
@@ -22,31 +21,17 @@ constexpr long kRequestTimeoutMs = 60000;
 constexpr int kCacheVersion = 1;
 constexpr int kMaxSyllablesPerToken = 16;
 
-uint64_t fnv1a(uint64_t hash, const std::wstring& text) {
-    for (const wchar_t c : text) {
-        hash ^= static_cast<uint16_t>(c);
-        hash *= 1099511628211ull;
-    }
-    hash ^= 0x0A;
-    hash *= 1099511628211ull;
-    return hash;
-}
-
 // 按行号、词元和模型区分缓存；歌词内容或模型变化后重新估算。
 std::wstring cachePath(const AiSyllableRequest& request) {
-    if (request.cacheDir.empty())
-        return {};
-    uint64_t hash = fnv1a(14695981039346656037ull, request.service.model);
+    uint64_t hash = ai_chat::hashCacheField(ai_chat::kCacheHashSeed, request.service.model);
     for (size_t i = 0; i < request.lines.size(); ++i) {
         if (request.lines[i].empty())
             continue;
-        hash = fnv1a(hash, std::to_wstring(i));
+        hash = ai_chat::hashCacheField(hash, std::to_wstring(i));
         for (const auto& token : request.lines[i])
-            hash = fnv1a(hash, token);
+            hash = ai_chat::hashCacheField(hash, token);
     }
-    wchar_t hex[17] = {};
-    swprintf_s(hex, L"%016llx", static_cast<unsigned long long>(hash));
-    return request.cacheDir + L"\\" + hex + L".json";
+    return ai_chat::cacheFilePath(request.cacheDir, hash);
 }
 
 json countsJson(const std::vector<std::vector<uint8_t>>& counts) {
@@ -139,11 +124,6 @@ void fetchFromService(const AiSyllableRequest& request, std::atomic<bool>& shutd
     result.ok = true;
 }
 
-struct DoneFlag {
-    std::shared_ptr<std::atomic<bool>> value;
-    ~DoneFlag() { value->store(true); }
-};
-
 } // namespace
 
 namespace ai_syllable_timing {
@@ -190,55 +170,12 @@ bool parseResponse(const std::string& content,
 } // namespace ai_syllable_timing
 
 struct AiSyllableTimingProvider::Impl {
-    struct Worker {
-        uint64_t id = 0;
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
-        std::shared_ptr<std::atomic<bool>> cancel = std::make_shared<std::atomic<bool>>(false);
-    };
-
     std::atomic<bool> shutdown{false};
-    std::atomic<uint64_t> nextId{0};
-    std::mutex mutex;
-    std::vector<Worker> workers;
+    BackgroundThreads threads;
 
     ~Impl() {
         shutdown.store(true);
-        std::vector<Worker> toJoin;
-        {
-            std::lock_guard<std::mutex> lock(mutex);
-            for (auto& worker : workers)
-                worker.cancel->store(true);
-            toJoin = std::move(workers);
-        }
-        for (auto& worker : toJoin) {
-            if (worker.thread.joinable())
-                worker.thread.join();
-        }
-    }
-
-    void push(Worker worker) {
-        std::lock_guard<std::mutex> lock(mutex);
-        std::erase_if(workers, [](Worker& value) {
-            if (!value.done->load())
-                return false;
-            if (value.thread.joinable())
-                value.thread.join();
-            return true;
-        });
-        workers.push_back(std::move(worker));
-    }
-
-    void cancel(uint64_t id) {
-        if (id == 0)
-            return;
-        std::lock_guard<std::mutex> lock(mutex);
-        for (auto& worker : workers) {
-            if (worker.id == id) {
-                worker.cancel->store(true);
-                break;
-            }
-        }
+        threads.stopAndJoin();
     }
 };
 
@@ -250,19 +187,13 @@ AiSyllableTimingProvider::~AiSyllableTimingProvider() = default;
 
 void AiSyllableTimingProvider::cancelRequest(uint64_t id) {
     if (impl_)
-        impl_->cancel(id);
+        impl_->threads.cancel(id);
 }
 
 uint64_t AiSyllableTimingProvider::requestAsync(AiSyllableRequest request, ResultCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    worker.id = ++impl->nextId;
-    const uint64_t requestId = worker.id;
-    auto done = worker.done;
-    auto cancel = worker.cancel;
-    worker.thread = std::thread([impl, request = std::move(request), cb = std::move(cb),
-                                 done, cancel]() mutable {
-        DoneFlag doneFlag{done};
+    return impl->threads.start([impl, request = std::move(request), cb = std::move(cb)](
+                                   const std::atomic<bool>& cancel) mutable {
         const auto started = std::chrono::steady_clock::now();
         AiSyllableResult result;
         try {
@@ -272,8 +203,8 @@ uint64_t AiSyllableTimingProvider::requestAsync(AiSyllableRequest request, Resul
                 result.fromCache = true;
             } else {
                 result = {};
-                fetchFromService(request, impl->shutdown, *cancel, result);
-                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel->load())
+                fetchFromService(request, impl->shutdown, cancel, result);
+                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel.load())
                     saveCache(path, request, result);
             }
         } catch (...) {
@@ -295,9 +226,7 @@ uint64_t AiSyllableTimingProvider::requestAsync(AiSyllableRequest request, Resul
                             result.fromCache ? L"cache" : L"service", filled, requested,
                             static_cast<long long>(result.elapsedMs), result.httpStatus,
                             result.networkError, result.error.c_str());
-        if (!impl->shutdown.load() && !cancel->load() && cb)
+        if (!impl->shutdown.load() && !cancel.load() && cb)
             cb(std::move(result));
     });
-    impl_->push(std::move(worker));
-    return requestId;
 }

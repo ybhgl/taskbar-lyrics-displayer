@@ -73,6 +73,8 @@ const wchar_t* trayCommandName(int command) {
         return L"floating-style-bar";
     case kCmdFloatingStyleCapsule:
         return L"floating-style-capsule";
+    case kCmdFloatingStylePanel:
+        return L"floating-style-panel";
     case kCmdFloatingCapsuleAutoHide:
         return L"floating-capsule-auto-collapse";
     case kCmdFloatingCapsuleHorizontal:

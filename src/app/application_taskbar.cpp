@@ -121,51 +121,7 @@ bool App::anyEmbeddedHostConfigured() const {
     for (const auto& display : displays) {
         const auto profile = monitorSettingsForDisplay(display);
         const bool vertical = !display.taskbarWindow || !display.horizontalTaskbar;
-        if (display_rules::viewModeUsesInlineLayout(
-                display_rules::effectiveTaskbarViewMode(profile.viewMode, vertical)))
-            return true;
-    }
-    return false;
-}
-
-bool App::anyHorizontalEmbeddedHostConfigured() const {
-    const auto displays = desiredTaskbarDisplays(monitor.snapshot());
-    if (displays.empty())
-        return display_rules::viewModeUsesInlineLayout(settings_.taskbarViewMode_) &&
-               !taskbarVertical_;
-    for (const auto& display : displays) {
-        const auto profile = monitorSettingsForDisplay(display);
-        if (profile.viewMode == TaskbarViewMode::Floating) {
-            if (!(profile.floating.style == FloatingStyle::Capsule &&
-                  profile.floating.capsuleVertical))
-                return true;
-            continue;
-        }
-        const bool vertical = !display.taskbarWindow || !display.horizontalTaskbar;
-        if (!vertical &&
-            display_rules::effectiveTaskbarViewMode(profile.viewMode, false) ==
-                TaskbarViewMode::Embedded)
-            return true;
-    }
-    return false;
-}
-
-bool App::anyAlignmentEditableHostConfigured() const {
-    const auto displays = desiredTaskbarDisplays(monitor.snapshot());
-    if (displays.empty())
-        return settings_.taskbarViewMode_ == TaskbarViewMode::Embedded && !taskbarVertical_;
-    for (const auto& display : displays) {
-        const auto profile = monitorSettingsForDisplay(display);
-        if (profile.viewMode == TaskbarViewMode::Floating) {
-            if (profile.floating.style == FloatingStyle::Capsule &&
-                !profile.floating.capsuleVertical)
-                return true;
-            continue;
-        }
-        const bool vertical = !display.taskbarWindow || !display.horizontalTaskbar;
-        if (!vertical &&
-            display_rules::effectiveTaskbarViewMode(profile.viewMode, false) ==
-                TaskbarViewMode::Embedded)
+        if (display_rules::hostUsesInlineLayout(profile.viewMode, vertical))
             return true;
     }
     return false;
@@ -581,16 +537,18 @@ void App::syncTaskbarView(const SmtcSnapshot& snap) {
 }
 
 void App::syncSpectrumWithMode() {
+    // 每个宿主只判定一次：判定需要同步查询宿主方向，避免对同一宿主重复等待宿主线程。
+    std::vector<std::pair<TaskbarHost*, bool>> requested;
     bool anyHostActive = false;
-    if (!taskbarSpectrumSuppressedForNoSpace_) {
-        forEachHost([&](TaskbarHost* host) {
-            if (display_rules::spectrumRequested(settings_, effectiveRenderModeForHost(host),
-                                                 host->isVerticalTaskbar(),
-                                                 monitorSettingsForHost(host).viewMode)) {
-                anyHostActive = true;
-            }
-        });
-    }
+    forEachHost([&](TaskbarHost* host) {
+        const bool wanted =
+            !taskbarSpectrumSuppressedForNoSpace_ &&
+            display_rules::spectrumRequested(settings_, effectiveRenderModeForHost(host),
+                                             host->isVerticalTaskbar(),
+                                             monitorSettingsForHost(host).viewMode);
+        anyHostActive = anyHostActive || wanted;
+        requested.emplace_back(host, wanted);
+    });
     const SmtcSnapshot snap = monitor.snapshot();
     const AudioSessionTarget audioTarget = audioTargetForSnapshot(snap);
     // 播放中但确实解析不到音频进程/包族的未知来源临时抑制频谱显示，不覆盖用户开关偏好。
@@ -599,11 +557,8 @@ void App::syncSpectrumWithMode() {
         if (!audioTarget.empty())
             spectrum_.setTarget(audioTarget);
         spectrum_.start();
-        forEachHost([&](TaskbarHost* host) {
-            host->setSpectrumVisible(display_rules::spectrumRequested(
-                settings_, effectiveRenderModeForHost(host), host->isVerticalTaskbar(),
-                monitorSettingsForHost(host).viewMode));
-        });
+        for (const auto& [host, wanted] : requested)
+            host->setSpectrumVisible(wanted);
     } else {
         spectrum_.stop();
         forEachHost([&](TaskbarHost* host) { host->setSpectrumVisible(false); });
@@ -623,6 +578,13 @@ void App::tryRestoreSpectrumAfterNoSpace() {
     });
     if (!anyRequested)
         return;
+    // 只有主宿主空间不足会关闭频谱；显示频谱后仍放不下时保持关闭，
+    // 否则恢复频谱会再次判定无空间，窗口在显示和隐藏之间往复闪烁。
+    // 宿主在空间增长到可容纳频谱时会再次发出放置状态通知。
+    const TaskbarPlacementStatus spectrumStatus = taskbarHost->spectrumPlacementStatus();
+    if (spectrumStatus == TaskbarPlacementStatus::NoSpace ||
+        spectrumStatus == TaskbarPlacementStatus::Unavailable)
+        return;
 
     // 频谱本身会扩大任务栏歌词窗口；恢复空间时先试着恢复用户设置，
     // 如果再次判定无空间，状态回调会重新保留抑制标记并关闭频谱。
@@ -635,17 +597,29 @@ void App::tryRestoreSpectrumAfterNoSpace() {
 void App::syncTaskbarOrientation() {
     if (!taskbarHost)
         return;
-    const bool compact = taskbarHost->isCompactTaskbar();
-    if (compact != taskbarCompact_) {
-        taskbarCompact_ = compact;
-        syncAiEasterEggs();
-        refreshSettingsDialog(true);
-    }
-    const bool vertical = taskbarHost->isVerticalTaskbar();
-    if (vertical == taskbarVertical_)
+    // 每个宿主独立比较：副屏的方向或小任务栏变化同样要更新有效外观、频谱与彩蛋。
+    bool compactChanged = false;
+    bool verticalChanged = false;
+    forEachHost([&](TaskbarHost* host) {
+        auto& cached = taskbarOrientations_[host];
+        const bool compact = host->isCompactTaskbar();
+        const bool vertical = host->isVerticalTaskbar();
+        compactChanged = compactChanged || compact != cached.compact;
+        verticalChanged = verticalChanged || vertical != cached.vertical;
+        cached = {vertical, compact};
+        if (host == taskbarHost.get()) {
+            taskbarCompact_ = compact;
+            taskbarVertical_ = vertical;
+        }
+    });
+    if (!verticalChanged) {
+        if (compactChanged) {
+            syncAiEasterEggs();
+            refreshSettingsDialog(true);
+        }
         return;
+    }
 
-    taskbarVertical_ = vertical;
     // 方向只影响实际显示与采样，保留用户配置，回到横向后重新应用。
     forEachHost([&](TaskbarHost* host) {
         const auto profile = monitorSettingsForHost(host);
@@ -720,6 +694,11 @@ void App::configureTaskbarHostCallbacks(TaskbarHost* host, bool primary) {
         if (tickOwner == host)
             onFrame();
     });
+    // 排版方向由宿主线程在变化时推送，主线程不再逐帧同步查询宿主；每个宿主都要上报。
+    host->setOrientationChangedCallback([this, host] {
+        if (isLiveTaskbarHost(host))
+            syncTaskbarOrientation();
+    });
     if (primary) {
         host->setStatusTextCycleCompletedCallback(
             [this] { idle_.onStartupTaskSummaryCompleted(); });
@@ -743,7 +722,8 @@ void App::configureTaskbarHostCallbacks(TaskbarHost* host, bool primary) {
             activeMenuMonitorId_ = host->monitorDeviceName();
         showTrayMenu(pt, false);
     });
-    host->setContextMenuCallback([this, host](POINT pt) { showTaskbarMenu(pt, host); });
+    host->setContextMenuCallback(
+        [this, host](TaskbarContextMenuRequest request) { showTaskbarMenu(request, host); });
     host->setAnchorChangedCallback([this, host](TaskbarAnchorSpec anchor) {
         if (isLiveTaskbarHost(host))
             applyTaskbarAnchor(anchor, L"taskbar-position-drag", host, host->monitorDeviceName());
@@ -778,11 +758,17 @@ void App::configureTaskbarHostCallbacks(TaskbarHost* host, bool primary) {
                             ok ? L"ok" : L"unavailable");
         pushAppVolume();
     });
-    host->setSourceOpenCallback([](const std::wstring& source) {
-        const auto result = platform_icon::launchSourceApp(source);
-        runtime_log::writef(L"[action][player] open-source source=%s result=%s", source.c_str(),
-                             platform_icon::appLaunchResultName(result));
+    host->setOtherAppVolumeCallback([this](OtherAppVolumeRequest request) {
+        auto& revision = otherAppVolumeRevisions_[request.key];
+        if (request.revision <= revision)
+            return;
+        revision = request.revision;
+        const bool ok = appVolume_.setOtherVolume(request.key, request.percent, request.muted);
+        runtime_log::writef(L"[action][volume] other set percent=%d muted=%d result=%s",
+                            request.percent, request.muted ? 1 : 0, ok ? L"ok" : L"unavailable");
+        pushAudioMixer();
     });
+    host->setSourceOpenCallback([this](const std::wstring& source) { openSourcePlayer(source); });
     host->setIdleAppOpenCallback([this](const std::wstring& path) { launchIdleApp(path); });
     host->setIdleTaskOpenCallback(
         [this](const IdleTaskInfo& task) { idle_.openTickTickTask(task); });
@@ -980,6 +966,7 @@ TaskbarCreateResult App::createTaskbar(HINSTANCE inst, bool allowOverlap) {
 
         host->setAnchor(profile.anchor());
         host->setAppVolume(appVolumeState_);
+        host->setAudioMixer(audioMixerState_);
     });
     applyFontAppearance();
     syncTaskbarOrientation();
@@ -1010,9 +997,9 @@ TaskbarCreateResult App::createTaskbar(HINSTANCE inst, bool allowOverlap) {
                 recovered = true;
         });
         if (recovered) {
-            // 释放频谱占用后已有足够空间，继续保留宿主但不需要进入无空间状态。
+            // 释放频谱占用后已有足够空间，继续保留宿主但不需要进入无空间状态；
+            // 频谱保持抑制，等空间足以容纳频谱时再恢复。
             taskbarAutoClosedForNoSpace_ = false;
-            taskbarSpectrumSuppressedForNoSpace_ = false;
             cancelTaskbarAutoRestore();
             syncMissingMonitorCheck();
             updateTrayIcon();
@@ -1068,6 +1055,7 @@ void App::destroyTaskbar() {
     auto host = std::move(taskbarHost);
     host.reset();
     taskbarAnchorOptions_.clear();
+    taskbarOrientations_.clear();
     activeTaskbarAnchorMenuSpecs_.clear();
     activeTaskbarDisplayIds_.clear();
     updateTrayIcon();
@@ -1250,8 +1238,8 @@ void App::handleTaskbarNoSpace() {
             anyHostRecovered = true;
     });
     if (anyHostRecovered) {
+        // 频谱保持抑制，等空间足以容纳频谱时由 tryRestoreSpectrumAfterNoSpace 恢复。
         taskbarAutoClosedForNoSpace_ = false;
-        taskbarSpectrumSuppressedForNoSpace_ = false;
         return;
     }
     cancelTaskbarAutoRestore();

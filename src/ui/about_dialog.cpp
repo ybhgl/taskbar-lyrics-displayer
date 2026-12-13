@@ -205,6 +205,9 @@ struct AboutDialog::Impl {
         onCheckResult;
     std::optional<update_service::ReleaseInfo> latestRelease;
     std::shared_ptr<std::atomic_bool> downloadCancel;
+    // 当前窗口的存活令牌：后台检查与下载回调先确认窗口仍在，再分配载荷并投递，
+    // 不单独依赖裸 HWND；每次创建窗口时重新分配，WM_DESTROY 时置否。
+    std::shared_ptr<std::atomic_bool> alive;
     std::wstring downloadedInstallerPath;
 
     fluent::FluentDialogSurface surface;
@@ -259,7 +262,13 @@ struct AboutDialog::Impl {
         } else {
             self = reinterpret_cast<Impl*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         }
-        if (self)
+        if (msg == WM_NCDESTROY) {
+            // 窗口销毁的最后一条消息：清除实例指针，并以真实句柄交给默认处理。
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        // WM_DESTROY 已置空实例句柄，其后的残余消息直接以真实句柄交给默认处理。
+        if (self && self->hwnd)
             return self->handle(msg, wp, lp);
         return DefWindowProcW(h, msg, wp, lp);
     }
@@ -890,6 +899,8 @@ struct AboutDialog::Impl {
             destroy();
             return 0;
         case WM_DESTROY:
+            if (alive)
+                alive->store(false);
             motion.stop();
             releaseNotes.reset();
             discardPendingUpdateResults(hwnd);
@@ -1060,13 +1071,22 @@ struct AboutDialog::Impl {
         HWND target = hwnd;
         const uint64_t requestId = activeRequest;
         update_service::DownloadCallbacks callbacks;
-        callbacks.onProgress = [target, requestId](int percent) {
+        callbacks.onProgress = [target, aliveFlag = alive, requestId](int percent) {
+            if (!aliveFlag->load())
+                return;
             auto* payload = new DownloadProgressPayload{requestId, percent};
             if (!PostMessageW(target, kMsgDownloadProgress, 0, reinterpret_cast<LPARAM>(payload)))
                 delete payload;
         };
-        callbacks.onFinished = [target, requestId](bool success, bool cancelled, std::wstring path,
-                                                     std::wstring detail) {
+        callbacks.onFinished = [target, aliveFlag = alive, requestId](bool success, bool cancelled,
+                                                                       std::wstring path,
+                                                                       std::wstring detail) {
+            // 窗口已关闭时没有接收方，下载完成的临时安装器直接删除。
+            if (!aliveFlag->load()) {
+                if (success && !path.empty())
+                    DeleteFileW(path.c_str());
+                return;
+            }
             auto* payload = new DownloadFinishedPayload{requestId, success, cancelled,
                                                         std::move(path), std::move(detail)};
             if (!PostMessageW(target, kMsgDownloadFinished, 0, reinterpret_cast<LPARAM>(payload))) {
@@ -1121,7 +1141,10 @@ struct AboutDialog::Impl {
                             static_cast<unsigned long long>(activeRequest));
         HWND target = hwnd;
         update_service::requestLatestRelease(
-            activeRequest, updateSource, [target](update_service::UpdateCheckResult result) {
+            activeRequest, updateSource,
+            [target, aliveFlag = alive](update_service::UpdateCheckResult result) {
+                if (!aliveFlag->load())
+                    return;
                 auto* payload = new update_service::UpdateCheckResult(std::move(result));
                 if (!PostMessageW(target, kMsgUpdateReady, 0, reinterpret_cast<LPARAM>(payload)))
                     delete payload;
@@ -1184,6 +1207,7 @@ bool AboutDialog::create(
     impl_->releaseButtonText = L"无可用更新";
     impl_->activeRequest = update_service::nextRequestId();
     impl_->releaseUrl = update_service::updateSourceReleasePage(impl_->updateSource);
+    impl_->alive = std::make_shared<std::atomic_bool>(true);
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

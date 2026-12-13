@@ -4,7 +4,8 @@
 #include <array>
 #include <cstdint>
 
-// 歌词光晕/描边的双槽 GPU 缓存，独立管理资源与失效代次。
+// 歌词光晕/描边的 GPU 缓存，独立管理资源与失效代次。转场时新旧主行与透明歌词条的
+// 新旧第二行可能同帧带效果，保留四个槽位，避免同帧布局互相驱逐。
 class LyricTextEffectsCache {
 public:
     LyricTextEffectsCache() = default;
@@ -32,7 +33,7 @@ private:
         float h = 0.0f;
         float pad = 0.0f;
     };
-    std::array<TextFxCacheEntry, 2> textFxCaches_{};
+    std::array<TextFxCacheEntry, 4> textFxCaches_{};
     uint64_t textFxUse_ = 0;
     uint64_t textFxGen_ = 0;
 };

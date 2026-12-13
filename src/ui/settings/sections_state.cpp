@@ -28,13 +28,15 @@ bool SettingsSections::isScopeRow(int id) const {
 }
 
 // 只在受当前配置显示器影响的页面显示；单显示器时没有可切换的对象，整条隐藏。
+// 展示模式页按显示器分别保存，其余页面为全局配置，按当前配置显示器判断能否调整。
 bool SettingsSections::monitorScopeVisible(int page) const {
     return state.multiMonitorConnected &&
            (page == kTaskbarModePage || page == kSpectrumPage || page == kLyricsPage ||
-            page == kAiPage);
+            page == kAiPage || page == kMediaPopupPage || page == kFloatingCardPage ||
+            page == kCoverBackgroundPage || page == kIdlePage || page == kSongToastPage);
 }
 
-// 「在此显示器显示」和同步只属于展示模式；频谱、歌词与 AI 页仅切换要按哪台显示器的模式配置。
+// 「在此显示器显示」和同步只属于展示模式；其余页面仅切换要按哪台显示器的模式配置。
 bool SettingsSections::scopeRowOnPage(int page, int id) const {
     if (!monitorScopeVisible(page) || !isScopeRow(id))
         return false;
@@ -45,14 +47,23 @@ bool SettingsSections::minimalModeActive() const {
     return state.renderMode == kRenderModeMinimal;
 }
 
+bool SettingsSections::albumGlowCoversBackdrop() const {
+    return !minimalModeActive() &&
+           state.taskbarBackground == static_cast<int>(TaskbarBackground::AlbumGlow);
+}
+
 void SettingsSections::updateFloatingCardRowsEnabled() {
     const auto* controls = findRow(kIdHoverControls);
     const auto* style = findRow(kIdHoverControlStyle);
     const auto* background = findRow(kIdFloatingCardBackground);
-    const bool mediaCardEnabled = controls && controls->checked && style && style->selected == 1;
+    // 歌词面板不展开媒体卡片，只有空闲内容卡片。
+    const bool mediaCardEnabled = state.editingMonitorHoverControlsEditable && controls &&
+                                  controls->checked && style && style->selected == 1;
+    // 沉浸与 Dock 模式不展开任何卡片，按当前配置显示器的模式判断。
     const bool cardEnabled =
-        !minimalModeActive() && (state.idleTextEnabled || state.quickStartEnabled ||
-                                state.tickTickEnabled || mediaCardEnabled);
+        !minimalModeActive() && state.editingMonitorInlineLayout &&
+        (state.idleTextEnabled || state.quickStartEnabled || state.tickTickEnabled ||
+         mediaCardEnabled);
     const bool frosted = cardEnabled && background && background->selected == 1;
     if (auto* row = findRow(kIdFloatingCardTrigger))
         row->enabled = cardEnabled;
@@ -70,8 +81,10 @@ bool SettingsSections::backgroundWaveActive() const {
     const auto* spectrum = findRow(kIdSpectrum);
     const auto* style = findRow(kIdSpectrumStyle);
     const auto* background = findRow(kIdSpectrumBackground);
-    return spectrum && spectrum->checked && style && style->selected == 2 && background &&
-           background->checked;
+    // 频谱行的可用态即当前配置显示器能否显示频谱（悬浮、低渲染等置灰但保留勾选），
+    // 不显示频谱时背景波浪不占用背景层。
+    return spectrum && spectrum->enabled && spectrum->checked && style &&
+           style->selected == 2 && background && background->checked;
 }
 
 bool SettingsSections::spectrumBackgroundAvailable() const {
@@ -80,13 +93,47 @@ bool SettingsSections::spectrumBackgroundAvailable() const {
     return spectrum && spectrum->checked && style && style->selected == 2;
 }
 
-void SettingsSections::updateProgressBackgroundRowsEnabled() {
-    const bool available = !minimalModeActive() && !backgroundWaveActive();
+void SettingsSections::updateCoverBackgroundRowsEnabled() {
+    const bool minimal = minimalModeActive();
+    const bool monitorActive = !state.multiMonitorConnected || state.monitorEnabled;
+    // 透明歌词条不显示封面与歌曲信息；歌词面板沿用用户的显示开关。
+    const bool songInfo = state.editingMonitorSongInfoEditable;
+    const auto* albumCover = findRow(kIdAlbumCover);
+    const bool coverOn = albumCover && albumCover->checked;
+    if (auto* row = findRow(kIdSongInfo))
+        row->enabled = songInfo;
+    if (auto* row = findRow(kIdAlbumCover))
+        row->enabled = songInfo;
+    if (auto* row = findRow(kIdPlatformIcon))
+        row->enabled = songInfo && coverOn;
+    if (auto* row = findRow(kIdCoverEffect))
+        row->enabled = songInfo && coverOn && !minimal;
+    // 沉浸与 Dock 模式只绘制动态凝光与动态背景，封面模糊、纯色和进度背景需要内嵌或悬浮模式。
+    const bool contentBackground = !minimal && state.editingMonitorInlineLayout;
+    const bool progressAvailable = contentBackground && !backgroundWaveActive();
+    const auto* progress = findRow(kIdProgressBackground);
     if (auto* row = findRow(kIdProgressBackground))
-        row->enabled = available;
+        row->enabled = progressAvailable;
     if (auto* row = findRow(kIdProgressBackgroundOpacity))
-        row->enabled =
-            available && findRow(kIdProgressBackground) && findRow(kIdProgressBackground)->checked;
+        row->enabled = progressAvailable && progress && progress->checked;
+    const auto* background = findRow(kIdTaskbarBackground);
+    if (auto* row = findRow(kIdTaskbarBackground)) {
+        row->enabled = !minimal && monitorActive;
+        row->optionEnabled.assign(row->options.size(), true);
+        for (const auto option : {TaskbarBackground::CoverBlur, TaskbarBackground::Solid}) {
+            const auto index = static_cast<size_t>(option);
+            if (index < row->optionEnabled.size())
+                row->optionEnabled[index] = state.editingMonitorInlineLayout;
+        }
+    }
+    if (auto* row = findRow(kIdCoverBackgroundOpacity))
+        row->enabled = contentBackground && background &&
+                       background->selected == static_cast<int>(TaskbarBackground::CoverBlur);
+    const auto* idleBackground = findRow(kIdIdleQuoteBackground);
+    if (auto* row = findRow(kIdIdleQuoteBackground))
+        row->enabled = !minimal && monitorActive;
+    if (auto* row = findRow(kIdIdleQuoteBackgroundScope))
+        row->enabled = !minimal && monitorActive && idleBackground && idleBackground->selected != 0;
 }
 
 void SettingsSections::updateBackgroundAdjustmentPresentation() {
@@ -114,6 +161,7 @@ void SettingsSections::updateImmersiveRowsEnabled() {
     const bool immersiveEnabled = hasTaskbar && !vertical;
     const bool appBarEnabled = monitorActive && selectedMode == 2;
     const bool floatingEnabled = monitorActive && selectedMode == 3;
+    const bool backdropAdjustable = state.backgroundBlurSupported && !albumGlowCoversBackdrop();
     if (auto* row = findRow(kIdTaskbarMonitor)) {
         row->enabled = state.multiMonitorConnected;
         row->controlText = monitorScopeText(state, monitorActive);
@@ -148,13 +196,30 @@ void SettingsSections::updateImmersiveRowsEnabled() {
         row->enabled = floatingEnabled;
     {
         const auto* style = findRow(kIdFloatingStyle);
-        const bool capsule = style && style->selected == 1;
+        const int selectedStyle = style ? style->selected : 0;
+        const bool bar = selectedStyle == 0;
+        const bool capsule = selectedStyle == 1;
+        const bool panel = selectedStyle == 2;
         if (auto* row = findRow(kIdFloatingBarScale))
-            row->enabled = floatingEnabled && !capsule;
+            row->enabled = floatingEnabled && bar;
+        for (const int id : {kIdFloatingBarSecondaryScale, kIdFloatingBarSecondaryEffects}) {
+            if (auto* row = findRow(id))
+                row->enabled = floatingEnabled && bar;
+        }
         if (auto* row = findRow(kIdFloatingCapsuleAutoHide))
             row->enabled = floatingEnabled && capsule;
         if (auto* row = findRow(kIdFloatingCapsuleOrientation))
             row->enabled = floatingEnabled && capsule;
+        for (const int id : {kIdFloatingPanelScale, kIdFloatingPanelLines,
+                             kIdFloatingPanelControls, kIdFloatingPanelArrangement,
+                             kIdFloatingPanelTiltPreset,
+                             kIdFloatingPanelYaw, kIdFloatingPanelPitch}) {
+            if (auto* row = findRow(id))
+                row->enabled = floatingEnabled && panel;
+        }
+        const auto* arrangement = findRow(kIdFloatingPanelArrangement);
+        if (auto* row = findRow(kIdFloatingPanelFanCurvature))
+            row->enabled = floatingEnabled && panel && arrangement && arrangement->selected == 1;
     }
     for (const int id : {kIdFloatingBackgroundOpacity, kIdFloatingInvertBackground,
                          kIdFloatingTopmost, kIdFloatingIgnoreFullscreen, kIdFloatingLocked}) {
@@ -164,22 +229,22 @@ void SettingsSections::updateImmersiveRowsEnabled() {
     if (auto* row = findRow(kIdImmersiveBackgroundAdjustment)) {
         row->selected = std::clamp(state.immersiveBackgroundAdjustment, 0, 1);
         row->enabled =
-            monitorActive && selectedMode == 1 && immersiveEnabled && state.backgroundBlurSupported;
+            monitorActive && selectedMode == 1 && immersiveEnabled && backdropAdjustable;
     }
     if (auto* row = findRow(kIdDockBackgroundAdjustment)) {
         row->selected = std::clamp(state.dockBackgroundAdjustment, 0, 1);
-        row->enabled = appBarEnabled && state.backgroundBlurSupported;
+        row->enabled = appBarEnabled && backdropAdjustable;
     }
     if (auto* row = findRow(kIdImmersiveBackgroundBlur)) {
         row->enabled =
-            monitorActive && selectedMode == 1 && immersiveEnabled && state.backgroundBlurSupported;
+            monitorActive && selectedMode == 1 && immersiveEnabled && backdropAdjustable;
         row->hint = backgroundAdjustmentHint(state.backgroundBlurSupported);
         row->showHint = !row->hint.empty();
         row->minHeight = kRowTallH;
         row->height = row->minHeight;
     }
     if (auto* row = findRow(kIdDockBackgroundBlur)) {
-        row->enabled = appBarEnabled && state.backgroundBlurSupported;
+        row->enabled = appBarEnabled && backdropAdjustable;
         row->hint = backgroundAdjustmentHint(state.backgroundBlurSupported);
         row->showHint = !row->hint.empty();
         row->minHeight = kRowTallH;
@@ -207,6 +272,8 @@ void SettingsSections::updateImmersiveRowsEnabled() {
         row->enabled = embeddedResources;
     }
     if (auto* row = findRow(kIdEmbeddedMaxWidth)) {
+        row->minValue = kEmbeddedMaxWidthMinimum;
+        row->maxValue = kEmbeddedMaxWidthMaximum;
         row->value = clampEmbeddedMaxWidth(state.embeddedMaxWidth);
         row->enabled = embeddedResources && !state.embeddedAutoWidth;
     }
@@ -263,23 +330,28 @@ void SettingsSections::syncResourceMetricsRow(bool enabled, bool appBarEnabled) 
 }
 
 void SettingsSections::updateMediaControlRowsEnabled() {
-    const bool anyEmbedded = state.anyEmbeddedHostActive;
-    const bool anyHorizontalEmbedded = state.anyHorizontalEmbeddedHostActive;
+    // 按当前配置显示器的模式判断；沉浸与 Dock 模式使用固定播放控件，歌词面板使用面板自身的开关。
+    const bool inlineLayout = state.editingMonitorHoverControlsEditable;
+    const bool horizontalInline = state.editingMonitorHorizontalInline;
     const bool minimal = minimalModeActive();
     auto* controls = findRow(kIdHoverControls);
     if (controls)
-        controls->enabled = anyEmbedded;
+        controls->enabled = inlineLayout;
     auto* style = findRow(kIdHoverControlStyle);
     if (style)
-        style->enabled = anyEmbedded && controls && controls->checked && !minimal;
+        style->enabled = inlineLayout && controls && controls->checked && !minimal;
     if (auto* inlineMode = findRow(kIdInlineControlDisplayMode)) {
         const bool forcedHoverByMinimal = minimal && state.hoverControlStyle == 1;
-        inlineMode->selected = (!anyHorizontalEmbedded || forcedHoverByMinimal)
+        inlineMode->selected = (!horizontalInline || forcedHoverByMinimal)
                                    ? 0
                                    : std::clamp(state.inlineControlDisplayMode, 0, 1);
-        inlineMode->enabled = anyHorizontalEmbedded && controls && controls->checked &&
+        inlineMode->enabled = horizontalInline && controls && controls->checked &&
                               state.hoverControlStyle == 0;
     }
+    // 歌词面板只属于媒体卡片：需要开启播放控件并选择「媒体卡片」。
+    if (auto* lyricPanel = findRow(kIdFloatingCardLyricPanel))
+        lyricPanel->enabled = inlineLayout && !minimal && controls && controls->checked &&
+                              state.hoverControlStyle == 1;
 }
 
 void SettingsSections::updateIdleAppsRowHeight() {
@@ -343,6 +415,21 @@ void SettingsSections::updateIdleQuoteSourceRow() {
     }
 }
 
+// 列表行本身始终可用，各项的按钮与开关按插件状态单独启用。
+void SettingsSections::updatePluginRows() {
+    auto* row = findRow(kIdPlugins);
+    if (!row)
+        return;
+    const size_t slots = std::max<size_t>(1, state.plugins.size());
+    row->minHeight = kIdleAppsListTop + static_cast<float>(slots) * kIdleAppItemH;
+    row->height = row->minHeight;
+    row->enabled = true;
+    // 插件名称只用于设置搜索匹配，列表项由绘制器按状态绘制。
+    row->options.clear();
+    for (const auto& plugin : state.plugins)
+        row->options.push_back(plugin.name);
+}
+
 void SettingsSections::updateCacheCleanupRow() {
     if (auto* row = findRow(kIdCacheCleanup)) {
         row->hint = state.cacheCleanupStatus.empty()
@@ -381,6 +468,9 @@ int SettingsSections::idleTextMode() const {
 
 void SettingsSections::updateIdleRowsEnabled() {
     const bool quoteEnabled = state.idleTextEnabled && idleTextMode() == 0;
+    // 快捷启动出现在悬浮卡片与 Dock 快捷应用按钮中，沉浸模式不显示。
+    const bool quickStartAvailable =
+        !minimalModeActive() && state.editingMonitorQuickStartEditable;
     if (auto* row = findRow(kIdIdleQuote)) {
         row->selected = idleTextMode();
         row->enabled = state.idleTextEnabled;
@@ -390,17 +480,13 @@ void SettingsSections::updateIdleRowsEnabled() {
     if (auto* row = findRow(kIdIdleQuoteRefreshInterval))
         row->enabled = quoteEnabled;
     if (auto* row = findRow(kIdIdleQuoteAlignment))
-        row->enabled = quoteEnabled && !state.verticalTaskbar;
+        row->enabled = quoteEnabled && state.editingMonitorIdleQuoteAlignmentEditable;
     if (auto* row = findRow(kIdIdleCustomWelcome))
         row->enabled = state.idleTextEnabled && idleTextMode() == 1;
-    if (auto* row = findRow(kIdIdleQuoteBackground))
-        row->enabled = !minimalModeActive();
-    if (auto* row = findRow(kIdIdleQuoteBackgroundScope))
-        row->enabled = !minimalModeActive() && state.idleQuoteBackground != 0;
     if (auto* row = findRow(kIdIdleApps))
-        row->enabled = !minimalModeActive() && state.quickStartEnabled;
+        row->enabled = quickStartAvailable && state.quickStartEnabled;
     if (auto* row = findRow(kIdQuickStartEnabled))
-        row->enabled = !minimalModeActive();
+        row->enabled = quickStartAvailable;
     if (auto* row = findRow(kIdResourceDoubleClickLaunch))
         row->enabled = state.resourceMonitorActive;
     if (auto* row = findRow(kIdResourceLaunchApp))
@@ -412,7 +498,7 @@ void SettingsSections::updateCompactLyricRows() {
 }
 
 void SettingsSections::syncIdleRows(const SettingsState& s) {
-    const bool vertical = s.verticalTaskbar;
+    const bool vertical = s.editingMonitorLayoutVertical;
     if (auto* row = findRow(kIdIdleTextEnabled))
         row->checked = s.idleTextEnabled;
     if (auto* row = findRow(kIdQuickStartEnabled))
@@ -448,18 +534,14 @@ void SettingsSections::syncDisplayRows(const SettingsState& s) {
         row->checked = s.songInfoVisible;
     if (auto* row = findRow(kIdAlbumCover))
         row->checked = s.albumCoverVisible;
-    if (auto* row = findRow(kIdPlatformIcon)) {
+    if (auto* row = findRow(kIdPlatformIcon))
         row->checked = s.platformIconVisible;
-        row->enabled = s.albumCoverVisible;
-    }
-    if (auto* row = findRow(kIdCoverEffect)) {
+    if (auto* row = findRow(kIdCoverEffect))
         row->selected = minimal ? 0 : static_cast<int>(s.coverEffect);
-        row->enabled = s.albumCoverVisible && !minimal;
-    }
     if (auto* row = findRow(kIdTaskbarContextMenu))
         row->checked = s.taskbarContextMenu;
-    if (auto* row = findRow(kIdDockPetVisible))
-        row->checked = s.dockPetVisible;
+    if (auto* row = findRow(kIdPetVisible))
+        row->checked = s.petVisible;
 }
 
 void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {
@@ -476,9 +558,35 @@ void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {
     if (auto* row = findRow(kIdAppBarEdge))
         row->selected = std::clamp(s.appBarEdge, 0, 1);
     if (auto* row = findRow(kIdFloatingStyle))
-        row->selected = std::clamp(s.floatingStyle, 0, 1);
+        row->selected = std::clamp(s.floatingStyle, 0, 2);
     if (auto* row = findRow(kIdFloatingBarScale))
         row->value = std::clamp(s.floatingBarScale, kFloatingBarScaleMin, kFloatingBarScaleMax);
+    if (auto* row = findRow(kIdFloatingBarSecondaryScale))
+        row->value = std::clamp(s.floatingBarSecondaryScale, kFloatingBarSecondaryScaleMin,
+                                kFloatingBarSecondaryScaleMax);
+    if (auto* row = findRow(kIdFloatingBarSecondaryEffects))
+        row->checked = s.floatingBarSecondaryEffects;
+    if (auto* row = findRow(kIdFloatingPanelScale))
+        row->value =
+            std::clamp(s.floatingPanelScale, kFloatingPanelScaleMin, kFloatingPanelScaleMax);
+    if (auto* row = findRow(kIdFloatingPanelLines))
+        row->value =
+            std::clamp(s.floatingPanelLines, kFloatingPanelLinesMin, kFloatingPanelLinesMax);
+    if (auto* row = findRow(kIdFloatingPanelArrangement))
+        row->selected = std::clamp(s.floatingPanelArrangement, 0, 1);
+    if (auto* row = findRow(kIdFloatingPanelControls))
+        row->checked = s.floatingPanelControls;
+    if (auto* row = findRow(kIdFloatingPanelFanCurvature))
+        row->value = std::clamp(s.floatingPanelFanCurvature, kFloatingPanelFanCurvatureMin,
+                                kFloatingPanelFanCurvatureMax);
+    if (auto* row = findRow(kIdFloatingPanelTiltPreset))
+        row->selected = -1;
+    if (auto* row = findRow(kIdFloatingPanelYaw))
+        row->value =
+            std::clamp(s.floatingPanelYaw, -kFloatingPanelTiltMax, kFloatingPanelTiltMax);
+    if (auto* row = findRow(kIdFloatingPanelPitch))
+        row->value =
+            std::clamp(s.floatingPanelPitch, -kFloatingPanelTiltMax, kFloatingPanelTiltMax);
     if (auto* row = findRow(kIdFloatingBackgroundOpacity))
         row->value = std::clamp(s.floatingBackgroundOpacity, 0, 100);
     if (auto* row = findRow(kIdFloatingCapsuleAutoHide))
@@ -522,19 +630,15 @@ void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {
 
 void SettingsSections::syncBackgroundRows(const SettingsState& s) {
     const bool minimal = s.renderMode == kRenderModeMinimal;
-    if (auto* row = findRow(kIdTaskbarBackground)) {
-        row->selected = minimal ? 0 : std::clamp(s.taskbarBackground, 0, 2);
-        row->enabled = !minimal;
-    }
-    if (auto* row = findRow(kIdCoverBackgroundOpacity)) {
+    if (auto* row = findRow(kIdTaskbarBackground))
+        row->selected = minimal ? 0 : std::clamp(s.taskbarBackground, 0, 3);
+    if (auto* row = findRow(kIdCoverBackgroundOpacity))
         row->value = std::clamp(s.coverBackgroundOpacity, 0, 100);
-        row->enabled = !minimal && s.taskbarBackground == 1;
-    }
     if (auto* row = findRow(kIdProgressBackground))
         row->checked = minimal ? false : s.progressBackground;
     if (auto* row = findRow(kIdProgressBackgroundOpacity))
         row->value = std::clamp(s.progressBackgroundOpacity, 0, 100);
-    updateProgressBackgroundRowsEnabled();
+    updateCoverBackgroundRowsEnabled();
 }
 
 void SettingsSections::syncMediaControlRows(const SettingsState& s) {
@@ -545,6 +649,10 @@ void SettingsSections::syncMediaControlRows(const SettingsState& s) {
         row->selected = minimal ? 0 : s.hoverControlStyle;
     if (auto* row = findRow(kIdInlineControlDisplayMode))
         row->selected = std::clamp(s.inlineControlDisplayMode, 0, 1);
+    if (auto* row = findRow(kIdShowOtherAppVolumes))
+        row->checked = s.showOtherAppVolumes;
+    if (auto* row = findRow(kIdFloatingCardLyricPanel))
+        row->checked = s.floatingCardLyricPanel;
     updateMediaControlRowsEnabled();
 }
 
@@ -552,7 +660,7 @@ void SettingsSections::syncFloatingCardRows(const SettingsState& s) {
     if (auto* row = findRow(kIdFloatingCardTrigger))
         row->selected = std::clamp(s.floatingCardTrigger, 0, 1);
     if (auto* row = findRow(kIdFloatingCardBackground))
-        row->selected = std::clamp(s.floatingCardBackground, 0, 1);
+        row->selected = std::clamp(s.floatingCardBackground, 0, 2);
     if (auto* row = findRow(kIdFloatingCardBackgroundColor))
         row->controlText = colorText(s.floatingCardBackgroundColor);
     if (auto* row = findRow(kIdFloatingCardFollowAlbum))
@@ -565,8 +673,15 @@ void SettingsSections::syncFloatingCardRows(const SettingsState& s) {
 
 void SettingsSections::syncSongToastRows(const SettingsState& s) {
     const bool minimal = s.renderMode == kRenderModeMinimal;
-    if (auto* row = findRow(kIdSongTransitionEnabled))
+    const bool transitionAvailable = !minimal && s.editingMonitorSongTransitionAvailable;
+    if (auto* row = findRow(kIdSongTransitionEnabled)) {
         row->checked = s.songTransitionEnabled;
+        row->enabled = transitionAvailable;
+    }
+    if (auto* row = findRow(kIdSongTransitionStyle)) {
+        row->selected = std::clamp(s.songTransitionStyle, 0, 4);
+        row->enabled = transitionAvailable && s.songTransitionEnabled;
+    }
     if (auto* row = findRow(kIdSongToast)) {
         row->checked = minimal ? false : s.songToastEnabled;
         row->enabled = !minimal;
@@ -653,6 +768,13 @@ void SettingsSections::syncPlayerRows(const SettingsState& s) {
         row->height = row->minHeight;
         row->enabled = s.genericSmtcEnabled && mode != 0;
     }
+    if (auto* row = findRow(kIdPlayerOpenRules)) {
+        row->minHeight = kIdleAppsBaseH +
+                         static_cast<float>(std::max<size_t>(1, s.playerOpenRules.size())) *
+                             kIdleAppItemH;
+        row->height = row->minHeight;
+    }
+    updatePluginRows();
 }
 
 void SettingsSections::update(const SettingsState& s) {

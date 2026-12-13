@@ -31,7 +31,8 @@ std::string lyricField(const nlohmann::json& root, const char* name) {
     const auto it = root.find(name);
     if (it == root.end() || !it->is_object())
         return {};
-    return it->value("lyric", std::string());
+    const auto lyric = it->find("lyric");
+    return lyric != it->end() && lyric->is_string() ? lyric->get<std::string>() : std::string();
 }
 
 } // namespace
@@ -160,48 +161,53 @@ bool searchNeteaseSongs(CURL* curl, const std::wstring& query, int maxN,
     std::string body;
     if (!httpGet(curl, url, "https://music.163.com/", body, request))
         return false;
-    auto root = nlohmann::json::parse(body, nullptr, false);
-    if (root.is_discarded() || !root.is_object())
-        return false;
-    auto resultIt = root.find("result");
-    if (resultIt == root.end() || !resultIt->is_object())
-        return false;
-    auto songsIt = resultIt->find("songs");
-    if (songsIt == resultIt->end() || !songsIt->is_array())
-        return false;
+    try {
+        auto root = nlohmann::json::parse(body, nullptr, false);
+        if (root.is_discarded() || !root.is_object())
+            return false;
+        auto resultIt = root.find("result");
+        if (resultIt == root.end() || !resultIt->is_object())
+            return false;
+        auto songsIt = resultIt->find("songs");
+        if (songsIt == resultIt->end() || !songsIt->is_array())
+            return false;
 
-    for (const auto& item : *songsIt) {
-        if (!item.is_object())
-            continue;
-        NeteaseSong song;
-        auto idIt = item.find("id");
-        if (idIt != item.end())
-            song.id = jsonString(*idIt);
-        song.name = toWide(item.value("name", std::string()));
-        if (song.name.empty() || song.id.empty())
-            continue;
+        for (const auto& item : *songsIt) {
+            if (!item.is_object())
+                continue;
+            NeteaseSong song;
+            auto idIt = item.find("id");
+            if (idIt != item.end())
+                song.id = jsonString(*idIt);
+            song.name = toWide(item.value("name", std::string()));
+            if (song.name.empty() || song.id.empty())
+                continue;
 
-        auto artistsIt = item.find("ar");
-        if (artistsIt != item.end() && artistsIt->is_array()) {
-            for (const auto& artist : *artistsIt) {
-                if (!artist.is_object())
-                    continue;
-                const std::wstring name = toWide(artist.value("name", std::string()));
-                if (!name.empty()) {
-                    if (!song.singer.empty())
-                        song.singer += L'/';
-                    song.singer += name;
+            auto artistsIt = item.find("ar");
+            if (artistsIt != item.end() && artistsIt->is_array()) {
+                for (const auto& artist : *artistsIt) {
+                    if (!artist.is_object())
+                        continue;
+                    const std::wstring name = toWide(artist.value("name", std::string()));
+                    if (!name.empty()) {
+                        if (!song.singer.empty())
+                            song.singer += L'/';
+                        song.singer += name;
+                    }
                 }
             }
+            song.durationMs = static_cast<int64_t>(item.value("dt", 0LL));
+            if (song.durationMs <= 0)
+                song.durationMs = static_cast<int64_t>(item.value("duration", 0LL));
+            out.push_back(std::move(song));
+            if (static_cast<int>(out.size()) >= maxN)
+                break;
         }
-        song.durationMs = static_cast<int64_t>(item.value("dt", 0LL));
-        if (song.durationMs <= 0)
-            song.durationMs = static_cast<int64_t>(item.value("duration", 0LL));
-        out.push_back(std::move(song));
-        if (static_cast<int>(out.size()) >= maxN)
-            break;
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        out.clear();
+        return false;
     }
-    return true;
 }
 
 bool downloadNeteaseLyric(CURL* curl, const std::wstring& songId,

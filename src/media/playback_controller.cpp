@@ -3,6 +3,7 @@
 #include "media/track_identity.h"
 #include "logging/runtime_logger.h"
 #include "lyric/simulated_karaoke.h"
+#include "lyric/word_timing.h"
 #include "util/dominant_color.h"
 #include <algorithm>
 #include <utility>
@@ -41,6 +42,8 @@ const wchar_t* playerName(SmtcPlayerType player) {
         return L"Spotify";
     case SmtcPlayerType::SaltPlayer:
         return L"Salt Player";
+    case SmtcPlayerType::KuGou:
+        return L"KuGou";
     case SmtcPlayerType::Generic:
         return L"Generic SMTC";
     default:
@@ -196,8 +199,9 @@ TrackChange PlaybackController::updateTrack(const SmtcSnapshot& snap) {
                 ++state_.requestGeneration_;
             }
         } else if (snap.player == SmtcPlayerType::Spotify ||
+                   snap.player == SmtcPlayerType::KuGou ||
                    snap.player == SmtcPlayerType::Generic) {
-            // Spotify 与 Generic 会话均来自 SMTC 快照，无切歌事件批合并问题，直接请求；
+            // Spotify、酷狗音乐与 Generic 会话均来自 SMTC 快照，无切歌事件批合并问题，直接请求；
             // 不能落入下方 QQ 防抖分支（onLyricDebounce 只放行 QQ/椒盐）。
             cancelLyricDebounce();
             if (!snap.title.empty()) {
@@ -268,6 +272,7 @@ void PlaybackController::applyManualLyrics(LyricResult result, const SmtcSnapsho
     cancelLyricDebounce(); // 防止挂起的切歌防抖请求到点后覆盖手动选择
     releaseCurrentLyrics();
     state_.currentLyrics_ = std::move(result.lines);
+    lyric_timing::repairWordTimings(state_.currentLyrics_);
     beginSecondaryForNewLyrics();
     state_.currentLyricsFromLocal_ = false;
     state_.currentLyricsFromManual_ = true;
@@ -296,13 +301,15 @@ void PlaybackController::applyManualLyrics(LyricResult result, const SmtcSnapsho
 bool PlaybackController::extractAlbumColor() {
     if (state_.hasAlbumColor_ || !state_.lastCover_ || state_.lastCover_->empty())
         return false;
-    auto color = extractDominantColor(*state_.lastCover_);
-    if (!color)
+    const auto colors = extractAlbumColors(*state_.lastCover_);
+    if (!colors)
         return false;
-    state_.albumColor_ = *color;
+    const COLORREF color = colors->dominant;
+    state_.albumColor_ = color;
+    state_.albumPalette_ = colors->palette;
     state_.hasAlbumColor_ = true;
-    runtime_log::writef(L"[color] album dominant: #%02X%02X%02X : %s", GetRValue(*color),
-                        GetGValue(*color), GetBValue(*color), state_.currentKey.c_str());
+    runtime_log::writef(L"[color] album dominant: #%02X%02X%02X : %s", GetRValue(color),
+                        GetGValue(color), GetBValue(color), state_.currentKey.c_str());
     return true;
 }
 
@@ -469,6 +476,7 @@ void PlaybackController::dispatchLyricRequest(const SmtcSnapshot& snap, bool for
         using Source = LyricProvider::RequestSource;
         const Source source = snap.player == SmtcPlayerType::SaltPlayer ? Source::SaltPlayer
                               : snap.player == SmtcPlayerType::Spotify  ? Source::Spotify
+                              : snap.player == SmtcPlayerType::KuGou    ? Source::KuGou
                               : snap.player == SmtcPlayerType::Generic  ? Source::Generic
                                                                         : Source::Default;
         provider.requestAsync(snap.title, snap.artist, durationMs, postLyricResult, source,
@@ -542,6 +550,8 @@ void PlaybackController::onLyricReady(std::unique_ptr<LyricPayload> payload) {
     state_.lyricDiagnostics_ = payload->result.diagnostics;
     if (payload->result.ok) {
         state_.currentLyrics_ = std::move(payload->result.lines);
+        // 各来源的逐字时间轴在进入展示前统一修复缺失或过短的词，缓存与手动歌词文件保持原始数据。
+        lyric_timing::repairWordTimings(state_.currentLyrics_);
         beginSecondaryForNewLyrics();
         state_.currentLyricsFromLocal_ = payload->result.fromLocal;
         state_.currentLyricsFromManual_ = payload->result.fromManual;

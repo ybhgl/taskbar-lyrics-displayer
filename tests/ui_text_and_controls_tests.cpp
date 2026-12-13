@@ -38,6 +38,42 @@ TEST_CASE("text_edit_buffer.selection_digits_limit_and_undo") {
     EXPECT_EQ(buffer.text, std::wstring(L"120"));
 }
 
+TEST_CASE("text_edit_buffer.digits_with_leading_minus") {
+    fluent::TextEditBuffer buffer;
+    constexpr fluent::TextEditOptions signedOpts{
+        .digitsOnly = true,
+        .allowLeadingMinus = true,
+        .printableOnly = false,
+        .maxLength = 3,
+        .allowUndo = false,
+    };
+    constexpr fluent::TextEditOptions unsignedOpts{
+        .digitsOnly = true,
+        .printableOnly = false,
+        .maxLength = 3,
+        .allowUndo = false,
+    };
+
+    buffer.reset(L"24", true);
+    EXPECT_FALSE(buffer.replaceSelection(L"-24", unsignedOpts));
+    EXPECT_TRUE(buffer.replaceSelection(L"-24", signedOpts));
+    EXPECT_EQ(buffer.text, std::wstring(L"-24"));
+
+    buffer.reset(L"24");
+    buffer.moveCaret(1, false);
+    EXPECT_FALSE(buffer.replaceSelection(L"-", signedOpts));
+    buffer.moveCaret(0, false);
+    EXPECT_TRUE(buffer.replaceSelection(L"-", signedOpts));
+    EXPECT_EQ(buffer.text, std::wstring(L"-24"));
+    buffer.moveCaret(0, false);
+    EXPECT_FALSE(buffer.replaceSelection(L"-", signedOpts));
+
+    buffer.reset(L"-2");
+    buffer.moveCaret(0, false);
+    EXPECT_FALSE(buffer.replaceSelection(L"1", signedOpts));
+    EXPECT_EQ(buffer.text, std::wstring(L"-2"));
+}
+
 TEST_CASE("text_edit_buffer.printable_filtering_caret_navigation_and_deletion") {
     fluent::TextEditBuffer buffer;
     constexpr fluent::TextEditOptions searchOpts{

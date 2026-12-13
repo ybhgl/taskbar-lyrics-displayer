@@ -91,6 +91,7 @@ struct AppSettings {
     TaskbarAnchorEdge taskbarAnchorEdge_ = TaskbarAnchorEdge::End;
     TaskbarViewMode taskbarViewMode_ = TaskbarViewMode::Embedded;
     bool songTransitionEnabled_ = true;
+    SongTransitionStyle songTransitionStyle_ = SongTransitionStyle::Slide;
     std::wstring taskbarMonitorId_;
     AppBarEdge appBarEdge_ = AppBarEdge::Top;
     int immersiveBackgroundBlur_ = 88;
@@ -112,15 +113,18 @@ struct AppSettings {
     ResourcePlacement dockResourcePlacement_ = ResourcePlacement::End; // 仅内嵌模式生效
     DockResourceOrder dockResourceOrder_ = defaultDockResourceOrder(); // 指标显示顺序
     bool taskbarContextMenuEnabled_ = true;
+    bool petVisible_ = false; // 伴听宠物：沉浸、Dock 任务栏与媒体卡片，默认关闭（本分支偏好）
     bool hoverPlaybackControls_ = true;
     HoverControlStyle hoverControlStyle_ = HoverControlStyle::Inline;
     InlineControlDisplayMode inlineControlDisplayMode_ = InlineControlDisplayMode::Hover;
+    bool showOtherAppVolumes_ = false; // 音量浮窗与媒体卡片音量面板同时列出其他正在播放的应用
     MediaPopupTrigger floatingCardTrigger_ = MediaPopupTrigger::Hover;
     MediaPopupBackground floatingCardBackground_ = MediaPopupBackground::Solid;
     bool floatingCardBackgroundColorCustomized_ = false;
     COLORREF floatingCardBackgroundColor_ = RGB(255, 255, 255);
     bool floatingCardFollowAlbum_ = false;
     bool floatingCardAutoTextContrast_ = true;
+    bool floatingCardLyricPanel_ = false; // 媒体卡片控制行显示歌词面板按钮
     bool songToastEnabled_ = false;
     int songToastDurationSec_ = 4;
     bool songToastSkipFullscreen_ = true; // 前台有全屏应用时不弹出
@@ -168,12 +172,11 @@ struct AppSettings {
     uint32_t lyricEffects_ = 0;
     bool lyricPlayedGradient_ = false;
     bool simulateWordByWordLyrics_ = false;
+    bool convertTraditionalChinese_ = false; // 歌曲信息与歌词的繁体字转为简体显示
     LyricAlignment lyricAlignment_ = LyricAlignment::Left;
     LyricAlignment idleQuoteAlignment_ = LyricAlignment::Left;
     bool songInfoVisible_ = true;
     bool albumCoverVisible_ = true;
-    // 桌宠：Dock/沉浸任务栏与媒体卡片里的小宠物是否显示，默认关闭。
-    bool dockPetVisible_ = false;
     // 双击资源监视区域启动指定应用（默认关闭）。
     bool resourceDoubleClickLaunch_ = false;
     std::wstring resourceLaunchApp_;
@@ -190,6 +193,13 @@ struct AppSettings {
     GenericSmtcFilterMode genericSmtcFilterMode_ = GenericSmtcFilterMode::All;
     std::vector<GenericSmtcAppRule> genericSmtcAllowList_;
     std::vector<GenericSmtcAppRule> genericSmtcBlockList_;
+    // 点击专辑封面时改为运行指定程序的播放器，未命中时按默认方式打开播放器。
+    std::vector<PlayerOpenRule> playerOpenRules_;
+    // 酷狗进度插件的启用偏好；是否已安装以插件文件为准，不保存。
+    bool kugouTimelinePluginEnabled_ = false;
+    // 播放酷狗音乐时的插件提示各只发出一次：未安装时提示安装，已安装但关闭时提示开启。
+    bool kugouPluginInstallPrompted_ = false;
+    bool kugouPluginEnablePrompted_ = false;
     std::wstring logDirectory_;
     int logRetentionDays_ = 30;
     // 按显示器设备名保存的展示模式与模式专属效果；空时沿用上方全局字段向后兼容。

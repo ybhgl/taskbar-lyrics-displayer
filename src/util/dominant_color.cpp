@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstring>
+#include <iterator>
 
 namespace {
 
@@ -17,6 +18,15 @@ constexpr int kBucketCount = 4096;
 // 过暗的颜色也会适当提亮，避免在深/浅任务栏上看不清
 constexpr float kMinLightness = 0.35f;
 constexpr float kMaxLightness = 0.45f;
+
+// 凝光调色板：明度落在可发光又不刺眼的区间，有色相的颜色补足饱和度。
+constexpr float kGlowMinLightness = 0.40f;
+constexpr float kGlowMaxLightness = 0.62f;
+constexpr float kGlowMinSaturation = 0.45f;
+constexpr float kGlowChromaticSaturation = 0.12f;
+// 桶中心 RGB 欧氏距离的平方下限，约等于各通道相差 3~4 个量化桶。
+constexpr int kPaletteMinDistanceSq = 56 * 56;
+constexpr int kChromaticChroma = 24;
 
 void rgbToHsl(int ri, int gi, int bi, float& h, float& s, float& l) {
     const float r = ri / 255.0f, g = gi / 255.0f, b = bi / 255.0f;
@@ -62,9 +72,91 @@ COLORREF hslToRgb(float h, float s, float l) {
                static_cast<int>(b * 255.0f + 0.5f));
 }
 
+COLORREF bucketColor(int index) {
+    return RGB((((index >> 8) & 0xF) << 4) + 8, (((index >> 4) & 0xF) << 4) + 8,
+               ((index & 0xF) << 4) + 8);
+}
+
+int colorChroma(COLORREF color) {
+    const int r = GetRValue(color), g = GetGValue(color), b = GetBValue(color);
+    return std::max({r, g, b}) - std::min({r, g, b});
+}
+
+int colorDistanceSq(COLORREF a, COLORREF b) {
+    const int dr = GetRValue(a) - GetRValue(b);
+    const int dg = GetGValue(a) - GetGValue(b);
+    const int db = GetBValue(a) - GetBValue(b);
+    return dr * dr + dg * dg + db * db;
+}
+
+// step 为 0 时只把颜色调成发光色调；其余槽位按色相与明度偏移补足同色系变化。
+COLORREF glowTone(COLORREF color, size_t step) {
+    constexpr float kHueShift[] = {0.0f, 0.06f, -0.06f, 0.11f};
+    constexpr float kLightnessShift[] = {0.0f, -0.06f, 0.06f, 0.0f};
+    float h = 0.0f, s = 0.0f, l = 0.0f;
+    rgbToHsl(GetRValue(color), GetGValue(color), GetBValue(color), h, s, l);
+    const size_t slot = step % std::size(kHueShift);
+    h = std::fmod(h + kHueShift[slot] + 1.0f, 1.0f);
+    if (s >= kGlowChromaticSaturation)
+        s = std::max(s, kGlowMinSaturation);
+    l = std::clamp(l + kLightnessShift[slot], kGlowMinLightness, kGlowMaxLightness);
+    return hslToRgb(h, s, l);
+}
+
+AlbumPalette buildGlowPalette(const uint32_t* buckets, int bucketCount, COLORREF fallback) {
+    std::vector<int> order;
+    uint32_t total = 0;
+    for (int i = 0; i < bucketCount; ++i) {
+        if (buckets[i] == 0)
+            continue;
+        order.push_back(i);
+        total += buckets[i];
+    }
+    std::sort(order.begin(), order.end(),
+              [buckets](int a, int b) { return buckets[a] > buckets[b]; });
+
+    AlbumPalette palette{};
+    size_t picked = 0;
+    // 先挑有色相的颜色，再用面积更大的中性色补位；相近颜色只保留面积最大的一个。
+    auto pick = [&](bool chromaticOnly, uint32_t minCount) {
+        for (int index : order) {
+            if (picked >= palette.size() || buckets[index] < minCount)
+                return;
+            const COLORREF color = bucketColor(index);
+            if (chromaticOnly && colorChroma(color) < kChromaticChroma)
+                continue;
+            const auto pickedEnd = palette.begin() + static_cast<std::ptrdiff_t>(picked);
+            const bool distinct =
+                std::all_of(palette.begin(), pickedEnd, [color](COLORREF chosen) {
+                    return colorDistanceSq(chosen, color) >= kPaletteMinDistanceSq;
+                });
+            if (distinct)
+                palette[picked++] = color;
+        }
+    };
+    pick(true, std::max(1u, total / 100));
+    pick(false, std::max(1u, total / 50));
+    if (picked == 0)
+        return deriveAlbumPalette(fallback);
+
+    const size_t sourceCount = picked;
+    for (size_t i = 0; i < sourceCount; ++i)
+        palette[i] = glowTone(palette[i], 0);
+    for (size_t i = sourceCount; i < palette.size(); ++i)
+        palette[i] = glowTone(palette[i % sourceCount], i);
+    return palette;
+}
+
 } // namespace
 
-std::optional<COLORREF> extractDominantColor(const std::vector<uint8_t>& imageBytes) {
+AlbumPalette deriveAlbumPalette(COLORREF base) {
+    AlbumPalette palette{};
+    for (size_t i = 0; i < palette.size(); ++i)
+        palette[i] = glowTone(base, i);
+    return palette;
+}
+
+std::optional<AlbumColors> extractAlbumColors(const std::vector<uint8_t>& imageBytes) {
     if (imageBytes.empty())
         return std::nullopt;
 
@@ -168,5 +260,6 @@ std::optional<COLORREF> extractDominantColor(const std::vector<uint8_t>& imageBy
     float hh, ss, ll;
     rgbToHsl(r, g, b, hh, ss, ll);
     ll = std::clamp(ll, kMinLightness, kMaxLightness);
-    return hslToRgb(hh, ss, ll);
+    const COLORREF dominant = hslToRgb(hh, ss, ll);
+    return AlbumColors{dominant, buildGlowPalette(buckets, kBucketCount, dominant)};
 }

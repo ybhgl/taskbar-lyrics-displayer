@@ -9,6 +9,7 @@
 #include "ui/ui_dispatcher.h"
 
 #include <array>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -33,6 +34,13 @@ enum class FloatingToolAction {
     OpenSettings,
 };
 
+// 任务栏右键菜单请求：打开时宿主线程按值附带方向状态，主线程构建菜单时不再同步等待宿主线程。
+struct TaskbarContextMenuRequest {
+    POINT screenPoint{};
+    bool verticalTaskbar = false;       // 同 isVerticalTaskbar()
+    bool verticalSystemTaskbar = false; // 同 isVerticalSystemTaskbar()
+};
+
 // 任务栏渲染模式：极简模式只关闭附加视觉与弹窗，不改变歌词刷新策略。
 // 数值保持与 settings.json 中已有的 0/1/2 语义一致，Minimal 追加为 3。
 
@@ -51,6 +59,9 @@ public:
 
     void setTickCallback(std::function<void()> cb) override;
     void setCloseCallback(std::function<void()> cb);
+    // 宿主线程检测到竖向排版或小任务栏状态变化时在主线程回调，最多保留一个待处理请求；
+    // 回调内用 isVerticalTaskbar / isCompactTaskbar 读取权威值。
+    void setOrientationChangedCallback(std::function<void()> cb);
     void applyAppearance(const TaskbarAppearance& appearance);
     void applyPresentationFrame(const PresentationFrame& frame) override;
     void applyPlaybackPatch(const PlaybackPatch& patch) override;
@@ -60,12 +71,14 @@ public:
     void setImmersiveExitCallback(std::function<void()> cb);
     void setAppVolume(const AppVolumeState& state) override;
     void setAppVolumeCallback(std::function<void(AppVolumeRequest)> cb) override;
+    void setAudioMixer(const AudioMixerState& state) override;
+    void setOtherAppVolumeCallback(std::function<void(OtherAppVolumeRequest)> cb) override;
     void setSourceOpenCallback(std::function<void(const std::wstring&)> cb);
     void setIdleAppOpenCallback(std::function<void(const std::wstring&)> cb);
     void setIdleTaskOpenCallback(std::function<void(const IdleTaskInfo&)> cb);
     void setIdleTaskCompleteCallback(std::function<void(const IdleTaskInfo&)> cb);
     void setMediaPopupOpenedCallback(std::function<void()> cb);
-    void setContextMenuCallback(std::function<void(POINT)> cb);
+    void setContextMenuCallback(std::function<void(TaskbarContextMenuRequest)> cb);
     void setImmersiveMenuCallback(std::function<void(POINT)> cb);
     // Dock 模式快捷应用按钮：显示每日一言“快捷启动”配置中的应用；沉浸模式不显示。
     void setDockQuickAppsCallback(std::function<void(POINT)> cb);
@@ -82,6 +95,8 @@ public:
     void setVisibilitySuppressed(bool on);
     TaskbarPlacementStatus refreshPlacement();
     TaskbarPlacementStatus placementStatus() const;
+    // 显示频谱后的空间判定；当前已无法放置时返回 Unavailable。
+    TaskbarPlacementStatus spectrumPlacementStatus() const;
     bool isDisplayed() const;
 
     std::vector<LyricLine> lyrics() const override;
@@ -92,6 +107,7 @@ public:
     // 系统任务栏本身是否位于左右两侧，与悬浮窗口方向无关；用于判断沉浸模式是否可用。
     bool isVerticalSystemTaskbar() const;
     bool isCompactTaskbar() const;
+    // 仅主线程调用；返回创建时确定的目标显示器设备名，不同步等待宿主线程。
     std::wstring monitorDeviceName() const;
     int currentLine() const override;
     std::wstring statusText() const override;
@@ -152,4 +168,6 @@ private:
     std::unique_ptr<UiDispatcher> callbacks_;
     std::unique_ptr<UiThread> thread_;
     std::shared_ptr<Impl> impl_;
+    // 创建时在 invoke 内（主线程同步等待期间）写入、之后只在主线程读取的目标显示器设备名。
+    mutable std::wstring monitorDeviceName_;
 };

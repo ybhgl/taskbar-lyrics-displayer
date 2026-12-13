@@ -64,6 +64,8 @@ bool writeCustomLocalOrderOverride(const std::filesystem::path& orderPath, bool 
 std::wstring builtinPlayerRuleSourceId(SmtcPlayerType player);
 SmtcPlayerType parseBuiltinPlayerRuleSourceId(const std::wstring& sourceId);
 GenericSmtcAppRule makeBuiltinPlayerRule(SmtcPlayerType player);
+bool matchesPlayerRule(SmtcPlayerType player, const std::wstring& sourceId,
+                       const AudioSessionTarget& target, const GenericSmtcAppRule& rule);
 bool matchesCustomLocalPlayerRules(SmtcPlayerType player, const std::wstring& sourceId,
                                    const AudioSessionTarget& target,
                                    const std::vector<GenericSmtcAppRule>& rules);

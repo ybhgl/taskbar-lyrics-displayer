@@ -217,7 +217,13 @@ struct FontPickerDialog::Impl {
         } else {
             self = reinterpret_cast<Impl*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         }
-        if (self)
+        if (msg == WM_NCDESTROY) {
+            // 窗口销毁的最后一条消息：清除实例指针，并以真实句柄交给默认处理。
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        // WM_DESTROY 已置空实例句柄，其后的残余消息直接以真实句柄交给默认处理。
+        if (self && self->hwnd)
             return self->handle(msg, wp, lp);
         return DefWindowProcW(h, msg, wp, lp);
     }

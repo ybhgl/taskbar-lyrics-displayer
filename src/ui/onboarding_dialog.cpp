@@ -73,7 +73,7 @@ constexpr std::array<const wchar_t*, 4> kModeDescs = {
     L"嵌入任务栏的空闲区域并自动避开任务栏图标，占用空间最少，适合大多数用户。",
     L"覆盖整条任务栏并居中显示歌词，鼠标移入时淡出，把任务栏让给你操作。",
     L"在屏幕顶部或底部预留一条独立的歌词栏，右侧显示频谱和资源监视。",
-    L"以可拖动的透明歌词条或胶囊悬浮在桌面上，不依赖任务栏。"};
+    L"以可拖动的透明歌词条、胶囊或多行歌词面板悬浮在桌面上，不依赖任务栏。"};
 
 constexpr std::array<const wchar_t*, 4> kPresetNames = {L"简洁", L"标准（推荐）", L"丰富特效",
                                                         L"省资源"};
@@ -255,8 +255,8 @@ struct OnboardingDialog::Impl {
                               : L"正在播放《" + state.trackTitle + L"》，任务栏会显示这首歌的歌词。";
             cards.push_back(std::move(status));
             cards.push_back({kCardBuiltinPlayers, CardKind::Info,
-                             L"QQ 音乐、汽水音乐、Spotify、椒盐音乐",
-                             L"打开并播放歌曲即可识别，无需额外配置。"});
+                             L"QQ 音乐、汽水音乐、Spotify、椒盐音乐、酷狗音乐",
+                             L"打开并播放歌曲即可识别。酷狗音乐需在设置的「识别播放器」页安装进度插件，歌词才会随播放滚动。"});
             cards.push_back({kCardNetease, CardKind::Link, L"网易云音乐",
                              L"需要先安装 BetterNCM 和 InfLink-rs 插件，点击打开文档中心查看配置方法。"});
             Card generic{kCardGenericSmtc, CardKind::Toggle, L"浏览器和其他播放器",

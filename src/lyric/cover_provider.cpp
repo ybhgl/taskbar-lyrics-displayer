@@ -2,6 +2,8 @@
 
 #include "app_info.h"
 #include "logging/runtime_logger.h"
+#include "util/background_threads.h"
+#include "util/text_encoding.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -26,13 +28,7 @@ constexpr char kUserAgent[] =
 constexpr char kQqReferer[] = "https://y.qq.com/";
 constexpr char kNeteaseReferer[] = "https://music.163.com/";
 
-std::string toUtf8(const std::wstring& w) {
-    if (w.empty()) return {};
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s(n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
-    return s;
-}
+using text_encoding::toUtf8;
 
 size_t curlWrite(char* ptr, size_t size, size_t nmemb, void* userdata) {
     auto* out = static_cast<std::vector<uint8_t>*>(userdata);
@@ -215,60 +211,32 @@ std::string musicBrainzReleaseGroup(CURL* curl, const std::wstring& album,
 } // namespace
 
 struct CoverProvider::Impl {
-    struct Worker {
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
-    };
-
     std::atomic<uint64_t> generation{0};
     std::mutex mtx;
-    std::vector<Worker> workers;
+    BackgroundThreads threads;
 
     using Fetch = std::function<std::shared_ptr<const std::vector<uint8_t>>()>;
 
     ~Impl() {
         // 先置退出标志：在途 curl 下载经进度回调立即中断
         g_shutdown.store(true);
-        for (auto& w : workers)
-            if (w.thread.joinable()) w.thread.join();
-    }
-
-    // 回收已结束的线程：在每次新请求入口顺手清理，向量规模稳定在并发中的请求数
-    void sweepFinished() {
-        std::erase_if(workers, [](Worker& w) {
-            if (w.done->load()) {
-                w.thread.join();
-                return true;
-            }
-            return false;
-        });
+        threads.stopAndJoin();
     }
 
     void request(Fetch fetch, ReadyCallback cb) {
         const uint64_t gen = ++generation;
         Impl* impl = this;
-        Worker worker;
-        auto done = worker.done;
-        worker.thread = std::thread(
-            [impl, gen, fetch = std::move(fetch), cb = std::move(cb), done]() mutable {
-                struct Flag {
-                    std::shared_ptr<std::atomic<bool>> d;
-                    ~Flag() { d->store(true); }
-                } flag{done};
-
-                auto cover = fetch ? fetch() : nullptr;
-                {
-                    std::lock_guard<std::mutex> lk(impl->mtx);
-                    // 被替换的请求已取消，不能把它当成下载失败继续查询下一来源。
-                    if (impl->generation != gen)
-                        return;
-                }
-                if (cb) cb(std::move(cover));
-            });
-
-        std::lock_guard<std::mutex> lk(mtx);
-        sweepFinished();
-        workers.push_back(std::move(worker));
+        threads.start([impl, gen, fetch = std::move(fetch), cb = std::move(cb)](
+                          const std::atomic<bool>&) mutable {
+            auto cover = fetch ? fetch() : nullptr;
+            {
+                std::lock_guard<std::mutex> lk(impl->mtx);
+                // 被替换的请求已取消，不能把它当成下载失败继续查询下一来源。
+                if (impl->generation != gen)
+                    return;
+            }
+            if (cb) cb(std::move(cover));
+        });
     }
 };
 
@@ -331,7 +299,7 @@ void CoverProvider::requestNeteaseAsync(const std::wstring& songId, ReadyCallbac
                                 : song.contains("al") && song["al"].is_object() ? &song["al"]
                                                                                   : nullptr;
             if (album)
-                imageUrl = album->value("picUrl", std::string());
+                imageUrl = jsonText(*album, "picUrl");
         }
         if (imageUrl.starts_with("//"))
             imageUrl.insert(0, "https:");

@@ -7,6 +7,8 @@
   <asmv3:application>
     <asmv3:windowsSettings>
       <dpiAwareness xmlns="http://schemas.microsoft.com/SMI/2016/WindowsSettings">PerMonitorV2</dpiAwareness>
+      <!-- Segment Heap：Windows 10 2004（19041）起生效，降低小对象分配的碎片与常驻私有内存；旧系统忽略此项 -->
+      <heapType xmlns="http://schemas.microsoft.com/SMI/2020/WindowsSettings">SegmentHeap</heapType>
     </asmv3:windowsSettings>
   </asmv3:application>
   <!-- comctl32 v6：让 EDIT 等真控件获得主题化渲染 -->

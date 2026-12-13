@@ -247,9 +247,12 @@ TEST_CASE("presentation_model.scene_resolution_lead_time_and_transition_retentio
     EXPECT_EQ(firstLine.currentLine, 0);
     EXPECT_EQ(firstLine.lineSelectionPositionMs, 1100);
 
-    const auto& colored = model.updateAlbumColor(RGB(120, 104, 88));
+    const AlbumPalette palette{RGB(120, 104, 88), RGB(90, 120, 160), RGB(160, 90, 120),
+                               RGB(100, 150, 110)};
+    const auto& colored = model.updateAlbumColor(RGB(120, 104, 88), palette);
     EXPECT_TRUE(colored.media.hasDominantColor);
     EXPECT_EQ(colored.media.dominantColor, RGB(120, 104, 88));
+    EXPECT_TRUE(colored.media.albumPalette == palette);
 }
 
 TEST_CASE("playback_controller.stale_payload_rejection_and_duration_completion") {

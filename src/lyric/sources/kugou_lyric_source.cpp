@@ -60,21 +60,26 @@ bool kugouSearchLyric(CURL* curl, const std::string& hash, int64_t durationMs,
     std::string body;
     if (!httpGet(curl, url, nullptr, body))
         return false;
-    auto j = nlohmann::json::parse(body, nullptr, false);
-    if (j.is_discarded())
+    try {
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (j.is_discarded())
+            return false;
+        auto& cands = j["candidates"];
+        if (!cands.is_array())
+            return false;
+        for (auto& c : cands) {
+            std::string id = c.value("id", std::string());
+            std::string accesskey = c.value("accesskey", std::string());
+            if (!id.empty() && !accesskey.empty())
+                out.emplace_back(std::move(id), std::move(accesskey));
+            if (out.size() >= 3)
+                break;
+        }
+        return !out.empty();
+    } catch (const nlohmann::json::exception&) {
+        out.clear();
         return false;
-    auto& cands = j["candidates"];
-    if (!cands.is_array())
-        return false;
-    for (auto& c : cands) {
-        std::string id = c.value("id", std::string());
-        std::string accesskey = c.value("accesskey", std::string());
-        if (!id.empty() && !accesskey.empty())
-            out.emplace_back(std::move(id), std::move(accesskey));
-        if (out.size() >= 3)
-            break;
     }
-    return !out.empty();
 }
 
 bool kugouDownloadKrc(CURL* curl, const std::string& id, const std::string& accesskey,
@@ -84,12 +89,14 @@ bool kugouDownloadKrc(CURL* curl, const std::string& id, const std::string& acce
     std::string body;
     if (!httpGet(curl, url, nullptr, body))
         return false;
-    auto j = nlohmann::json::parse(body, nullptr, false);
-    if (j.is_discarded())
-        return false;
     std::string krcText;
-    if (!krcDecode(j.value("content", std::string()), krcText))
+    try {
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (j.is_discarded() || !krcDecode(j.value("content", std::string()), krcText))
+            return false;
+    } catch (const nlohmann::json::exception&) {
         return false;
+    }
     return parseKrc(krcText, out);
 }
 
@@ -133,6 +140,8 @@ bool parseKrc(std::string content, std::vector<LyricLine>& out) {
     replaceAll(content, "&amp;", "&");
 
     std::vector<LyricLine> lines;
+    std::vector<size_t> lineRows; // lines[i] 在原始时间行中的序号，用于对齐 lyricContent
+    size_t timedRows = 0;
     std::string languagePayload;
     std::istringstream ss(content);
     std::string raw;
@@ -157,6 +166,7 @@ bool parseKrc(std::string content, std::vector<LyricLine>& out) {
         const long long lineStart = std::strtoll(header.c_str(), &end, 10);
         if (end != header.c_str() + comma)
             continue;
+        const size_t row = timedRows++;
         const long long lineDuration = std::strtoll(header.c_str() + comma + 1, nullptr, 10);
 
         // 逐字 token：<偏移,时长,0>文本
@@ -210,29 +220,33 @@ bool parseKrc(std::string content, std::vector<LyricLine>& out) {
         if (text.empty())
             continue;
         lines.push_back({static_cast<int64_t>(lineStart), text, std::move(chars)});
+        lineRows.push_back(row);
     }
     if (lines.empty())
         return false;
-    std::sort(lines.begin(), lines.end(),
-              [](const LyricLine& a, const LyricLine& b) { return a.ms < b.ms; });
     // KRC 的 language 元数据是 Base64 JSON；type=0 为音译，type=1 为翻译，
-    // lyricContent 按主歌词行号对应，不另带时间戳。
+    // lyricContent 按原始时间行（含空行）的顺序对应，不另带时间戳，须在排序前对齐。
     if (!languagePayload.empty()) {
-        auto lang = nlohmann::json::parse(base64Decode(languagePayload), nullptr, false);
-        if (!lang.is_discarded() && lang["content"].is_array()) {
-            for (const auto& block : lang["content"]) {
-                const int type = block.value("type", -1);
+        const auto lang = nlohmann::json::parse(base64Decode(languagePayload), nullptr, false);
+        const auto contentBlocks = lang.find("content");
+        if (contentBlocks != lang.end() && contentBlocks->is_array()) {
+            for (const auto& block : *contentBlocks) {
+                const auto typeIt = block.find("type");
+                const int type = typeIt != block.end() && typeIt->is_number_integer()
+                                     ? typeIt->get<int>()
+                                     : -1;
                 if (type != 0 && type != 1)
                     continue;
-                const auto& contentLines = block["lyricContent"];
-                if (!contentLines.is_array())
+                const auto contentIt = block.find("lyricContent");
+                if (contentIt == block.end() || !contentIt->is_array())
                     continue;
-                const size_t count = std::min(lines.size(), contentLines.size());
-                for (size_t i = 0; i < count; ++i) {
-                    if (!contentLines[i].is_array())
+                const auto& contentLines = *contentIt;
+                for (size_t i = 0; i < lines.size(); ++i) {
+                    const size_t contentRow = lineRows[i];
+                    if (contentRow >= contentLines.size() || !contentLines[contentRow].is_array())
                         continue;
                     std::wstring text;
-                    for (const auto& token : contentLines[i]) {
+                    for (const auto& token : contentLines[contentRow]) {
                         if (!token.is_string())
                             continue;
                         std::wstring part = toWide(token.get<std::string>());
@@ -250,6 +264,8 @@ bool parseKrc(std::string content, std::vector<LyricLine>& out) {
             }
         }
     }
+    std::stable_sort(lines.begin(), lines.end(),
+                     [](const LyricLine& a, const LyricLine& b) { return a.ms < b.ms; });
     out = std::move(lines);
     return true;
 }
@@ -270,25 +286,30 @@ bool kugouSearchSongs(CURL* curl, const std::wstring& title, const std::wstring&
     std::string body;
     if (!httpGet(curl, url, nullptr, body))
         return false;
-    auto j = nlohmann::json::parse(body, nullptr, false);
-    if (j.is_discarded())
+    try {
+        auto j = nlohmann::json::parse(body, nullptr, false);
+        if (j.is_discarded())
+            return false;
+        auto& info = j["data"]["info"];
+        if (!info.is_array())
+            return false;
+        for (auto& s : info) {
+            KugouSong song;
+            song.hash = s.value("hash", std::string());
+            if (song.hash.empty())
+                continue;
+            song.name = toWide(s.value("songname", std::string()));
+            song.singer = toWide(s.value("singername", std::string()));
+            song.durationMs = static_cast<int64_t>(s.value("duration", 0)) * 1000;
+            out.push_back(std::move(song));
+            if (static_cast<int>(out.size()) >= maxN)
+                break;
+        }
+        return true;
+    } catch (const nlohmann::json::exception&) {
+        out.clear();
         return false;
-    auto& info = j["data"]["info"];
-    if (!info.is_array())
-        return false;
-    for (auto& s : info) {
-        KugouSong song;
-        song.hash = s.value("hash", std::string());
-        if (song.hash.empty())
-            continue;
-        song.name = toWide(s.value("songname", std::string()));
-        song.singer = toWide(s.value("singername", std::string()));
-        song.durationMs = static_cast<int64_t>(s.value("duration", 0)) * 1000;
-        out.push_back(std::move(song));
-        if (static_cast<int>(out.size()) >= maxN)
-            break;
     }
-    return true;
 }
 
 std::vector<std::pair<int, const KugouSong*>> rankKugouCandidates(

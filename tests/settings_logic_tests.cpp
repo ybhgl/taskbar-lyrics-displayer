@@ -187,7 +187,6 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
     original.fontWeight_ = 550;
     original.embeddedAutoWidth_ = false;
     original.embeddedMaxWidth_ = 640;
-    original.dockPetVisible_ = true;
     original.resourceDoubleClickLaunch_ = true;
     original.resourceLaunchApp_ = L"D:\\Apps\\player.exe";
     original.taskbarPosition_ = 1;
@@ -216,6 +215,7 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
         {L"", L"foobar2000.exe", L"", L"foobar2000"},
     };
     original.aiTrackMatchEnabled_ = true;
+    original.petVisible_ = true;
     original.aiTrackMatchFirstPlayers_ = {
         {L"", L"msedge.exe", L"", L"Microsoft Edge"},
     };
@@ -232,7 +232,6 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
     EXPECT_EQ(loaded.fontWeight_, 550);
     EXPECT_FALSE(loaded.embeddedAutoWidth_);
     EXPECT_EQ(loaded.embeddedMaxWidth_, 640);
-    EXPECT_TRUE(loaded.dockPetVisible_);
     EXPECT_TRUE(loaded.resourceDoubleClickLaunch_);
     EXPECT_EQ(loaded.resourceLaunchApp_, std::wstring(L"D:\\Apps\\player.exe"));
     EXPECT_EQ(loaded.taskbarPosition_, 1);
@@ -247,6 +246,7 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
     EXPECT_EQ(loaded.lyricEffects_, original.lyricEffects_);
     EXPECT_EQ(loaded.idleCustomWelcome_, std::wstring(L"欢迎回来"));
     EXPECT_EQ(loaded.logRetentionDays_, 14);
+    EXPECT_TRUE(loaded.petVisible_);
     EXPECT_TRUE(loaded.fullscreenRenderModeEnabled_);
     EXPECT_EQ(loaded.fullscreenRenderMode_, RenderMode::Low);
     EXPECT_EQ(loaded.fullscreenRenderModeMonitorId_, std::wstring(L"\\\\.\\DISPLAY2"));
@@ -271,6 +271,7 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
         {"logRetentionDays", -10},
         {"idleCustomWelcome", "   \t  "},
         {"idleApps", nlohmann::json::array({"C:\\app1.exe", {{"path", "C:\\app2.exe"}, {"customName", "App2"}}})},
+        {"dockPetVisible", true},
     };
     AppSettings migrated;
     migrated.readJson(legacy, true, migrateLegacyLog);
@@ -289,6 +290,9 @@ TEST_CASE("app_settings.json_roundtrip_and_legacy_migrations") {
     EXPECT_FALSE(migrated.fullscreenRenderModeEnabled_);
     EXPECT_EQ(migrated.fullscreenRenderMode_, RenderMode::Stopped);
     EXPECT_EQ(migrated.fullscreenRenderModeMonitorId_, std::wstring(L"all"));
+    // 旧版键 dockPetVisible 迁移到 petVisible；两键皆无时按本分支偏好默认关闭。
+    EXPECT_TRUE(migrated.petVisible_);
+    EXPECT_FALSE(AppSettings{}.petVisible_);
 }
 
 TEST_CASE("app_settings.font_weight_defaults_and_legacy_migration") {

@@ -229,6 +229,7 @@ bool IdleController::hasCachedData() const {
 }
 
 void IdleController::clearCachedData() {
+    const bool idleQuoteWasLoading = state_.idleQuoteLoading_;
     settings_.idleQuoteCacheSource_.clear();
     settings_.idleQuoteCachePeriod_.clear();
     settings_.idleQuoteCacheText_.clear();
@@ -238,13 +239,19 @@ void IdleController::clearCachedData() {
     settings_.holidayCalendarUpdatedAt_ = 0;
     settings_.holidayCalendar_.clear();
     // 清除上次请求记录，并递增代次作废在途请求，确保清除后按既有刷新时机重新获取。
+    // 被作废请求的进行中标志同步复位，否则旧回调被丢弃后后续请求会一直被拦截。
     ++state_.idleQuoteRequestGeneration_;
     ++state_.holidayRequestGeneration_;
     state_.idleQuoteRequestKey_.clear();
     state_.idleQuoteAttemptKey_.clear();
+    state_.idleQuoteLoading_ = false;
+    state_.holidayRequestInFlight_ = false;
     state_.holidayRequestYear_ = 0;
     state_.holidayRequestAttemptAt_ = 0;
     save_();
+    // 加载中的每日一言已清空显示内容，重新发起本周期的请求，避免停留在获取失败的文案。
+    if (idleQuoteWasLoading)
+        refreshIdleQuote(false);
 }
 
 IdleDayType IdleController::todayDayType() const {
@@ -653,6 +660,9 @@ void IdleController::completeTickTickTask(const IdleTaskInfo& task) {
 
     ++state_.tickTickRequestGeneration_;
     const uint64_t generation = state_.tickTickRequestGeneration_;
+    // 同一代次也作废了在途的任务同步，其进行中标志必须一起复位。
+    state_.tickTickTasksLoading_ = false;
+    state_.tickTickConnecting_ = false;
     state_.tickTickCompletingTaskId_ = task.id;
     state_.tickTickStatus_ = L"正在完成任务…";
     refreshSettings_();

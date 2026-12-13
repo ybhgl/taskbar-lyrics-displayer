@@ -112,6 +112,8 @@ struct PagePaintState {
     bool playbackScene;
     bool idlePanelManual;
     const media_popup_detail::LayerTransition& categoryTransition;
+    // 封面翻转转场期间主表面不画封面，新封面由合成覆盖层承载。
+    bool coverHidden;
 };
 struct PagePaintContext {
     IDWriteFactory* factory;
@@ -179,6 +181,15 @@ void drawMediaTitles(const PagePaintContext& context, ID2D1DeviceContext* rt, fl
 void drawMediaPet(const PagePaintContext& context, ID2D1DeviceContext* rt, float w);
 void drawMediaContent(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
                       bool useCachedLayers);
+// 媒体页来源行以下的内容（封面、标题、宠物、进度与播放按钮）。
+void drawMediaBody(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
+                   bool useCachedLayers);
+// drawMediaBody 的两部分：播放按钮以上的歌曲信息与进度，以及播放按钮。
+// 歌词面板打开时只保留播放按钮。
+void drawMediaInfo(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
+                   bool useCachedLayers);
+void drawMediaButtons(const PagePaintContext& context, ID2D1DeviceContext* rt,
+                      const OverlayMediaInfo& content);
 void drawMediaSnapshot(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
                        const OverlayMediaInfo& snapshot, bool useCachedLayers);
 void drawSourceIcon(const PagePaintContext& context, ID2D1DeviceContext* rt,

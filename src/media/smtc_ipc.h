@@ -1,6 +1,7 @@
 #pragma once
 
 #include "media/generic_smtc_filter.h"
+#include "media/kugou_timeline_types.h"
 #include "media/smtc/smtc_player_adapter.h"
 
 #include <windows.h>
@@ -23,6 +24,7 @@ enum class MessageType : uint8_t {
     SelectSource = 2,
     Control = 3,
     ThumbnailRequest = 4,
+    KugouTimelineConfig = 5,
     // 子进程 → 主进程
     Ready = 64,
     SessionAttached = 65,
@@ -33,6 +35,7 @@ enum class MessageType : uint8_t {
     Thumbnail = 70,
     ControlResult = 71,
     Log = 72,
+    KugouTimelineStatus = 73,
 };
 
 enum class ControlAction : uint8_t { PlayPause, SkipNext, SkipPrevious, CycleRepeat, Seek };
@@ -167,6 +170,9 @@ Writer encodeObservedGenericSources(const std::vector<std::wstring>& sources);
 Writer encodeThumbnail(const ThumbnailResult& result);
 Writer encodeControlResult(const ControlResult& result);
 Writer encodeLog(const std::wstring& line);
+// 插件可执行文件路径为空表示停用插件。
+Writer encodeKugouTimelineConfig(const std::wstring& executablePath);
+Writer encodeKugouTimelineStatus(KugouTimelineState state);
 
 // 解码负载（不含类型字节），要求恰好读完全部负载。
 bool decodeFilterConfig(const std::vector<uint8_t>& payload, GenericSmtcFilterConfig& config);
@@ -182,6 +188,8 @@ bool decodeObservedGenericSources(const std::vector<uint8_t>& payload,
 bool decodeThumbnail(const std::vector<uint8_t>& payload, ThumbnailResult& result);
 bool decodeControlResult(const std::vector<uint8_t>& payload, ControlResult& result);
 bool decodeLog(const std::vector<uint8_t>& payload, std::wstring& line);
+bool decodeKugouTimelineConfig(const std::vector<uint8_t>& payload, std::wstring& executablePath);
+bool decodeKugouTimelineStatus(const std::vector<uint8_t>& payload, KugouTimelineState& state);
 
 // 阻塞写入一整帧；管道断开时返回 false。
 bool writeFrame(HANDLE pipe, const std::vector<uint8_t>& frame);

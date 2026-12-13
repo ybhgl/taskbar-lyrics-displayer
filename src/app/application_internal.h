@@ -95,6 +95,8 @@ constexpr UINT_PTR kTimerTaskbarDisplayRebuildRetry = 9;
 constexpr UINT_PTR kTimerFullscreenCheck = 10;
 constexpr UINT_PTR kTimerTaskbarMissingMonitorCheck = 11;
 constexpr UINT_PTR kTimerAutoUpdateCheck = 12;
+// 卸载酷狗进度插件时等待插件进程结束后再删除文件，按固定间隔重试。
+constexpr UINT_PTR kTimerKugouPluginRemove = 13;
 constexpr UINT kTaskbarAutoRestoreMs = 1000;
 constexpr UINT kTaskbarDisplayRebuildRetryMs = 500;
 constexpr int kTaskbarDisplayRebuildMaxRetries = 6;
@@ -153,6 +155,7 @@ constexpr UINT kCmdFloatingLocked = 149;
 // 显示器菜单占用 kCmdTaskbarMonitorBase 起的连续编号，新增命令使用其前方空闲编号。
 constexpr UINT kCmdFloatingCapsuleHorizontal = 142;
 constexpr UINT kCmdFloatingCapsuleVertical = 104;
+constexpr UINT kCmdFloatingStylePanel = 103;
 constexpr int kCmdTaskbarMonitorAll = 150;
 constexpr int kCmdTaskbarMonitorBase = 151;
 constexpr int kDockQuickAppCommandBase = 21000;
@@ -262,6 +265,22 @@ private:
     AppVolumeController appVolume_;           // 当前音乐应用的独立音量（音量合成器中该应用的一格）
     AppVolumeState appVolumeState_;           // 最近推送给宿主的音量状态（去重用）
     uint64_t appVolumeRequestRevision_ = 0;    // 主线程最近处理的音量请求版本
+    // 会话事件来自 COM 线程，同一时刻最多投递一条音量变化消息。
+    std::shared_ptr<std::atomic_bool> appVolumeChangePending_ =
+        std::make_shared<std::atomic_bool>(false);
+    AudioMixerState audioMixerState_;          // 最近推送给宿主的其他应用音量（去重用）
+    // 其他应用：主线程最近处理的请求版本，以及按分组键缓存的展示名与图标（仅保留仍在列表中的应用）
+    std::unordered_map<std::wstring, uint64_t> otherAppVolumeRevisions_;
+    struct OtherAppIdentity {
+        bool resolved = false;
+        std::wstring exePath;
+        std::wstring sessionName;
+        std::wstring name;
+        std::shared_ptr<const std::vector<uint8_t>> iconPixels;
+        unsigned iconWidth = 0;
+        unsigned iconHeight = 0;
+    };
+    std::unordered_map<std::wstring, OtherAppIdentity> otherAppIdentities_;
     std::unique_ptr<TaskbarHost> taskbarHost; // 具体类型：歌词描边光晕是任务栏独有接口
     std::vector<std::unique_ptr<TaskbarHost>> additionalTaskbarHosts_;
     std::vector<std::wstring> activeTaskbarDisplayIds_;
@@ -272,6 +291,12 @@ private:
     std::function<std::vector<fluent::FluentMenuItem>()> mainMenuRebuild_;
     std::vector<std::pair<int, std::wstring>> taskbarMonitorMenuItems_;
     std::unordered_map<const TaskbarHost*, std::vector<TaskbarAnchorOption>> taskbarAnchorOptions_;
+    // 各宿主最近一次同步的排版方向与小任务栏状态，供 syncTaskbarOrientation 判断变化；随宿主一同清空。
+    struct TaskbarOrientationState {
+        bool vertical = false;
+        bool compact = false;
+    };
+    std::unordered_map<const TaskbarHost*, TaskbarOrientationState> taskbarOrientations_;
     std::vector<TaskbarAnchorSpec> activeTaskbarAnchorMenuSpecs_;
     std::vector<std::wstring> playbackSourceMenuIds_;
     bool taskbarAllowOverlap_ = false;
@@ -346,11 +371,26 @@ private:
     std::thread cacheUsageThread_;
     std::thread cacheCleanupThread_;
 
+    // 酷狗进度插件：随安装包附带在程序目录，安装时复制到用户配置目录。是否附带、
+    // 是否已安装以插件文件为准，启动及安装、卸载后重新读取；运行状态由 SMTC 子进程回报，
+    // 安装与卸载结果仅本次运行显示。
+    bool kugouPluginBundled_ = false;
+    bool kugouPluginInstalled_ = false;
+    std::wstring kugouPluginVersion_;
+    bool kugouPluginRemoving_ = false;
+    int kugouPluginRemoveAttempts_ = 0;
+    KugouTimelineState kugouTimelineState_ = KugouTimelineState::Disabled;
+    std::wstring kugouPluginActionStatus_;
+
     bool backgroundBlurSettingsSavePending_ = false;
     bool immersiveBackgroundBlurLogPending_ = false;
     bool dockBackgroundBlurLogPending_ = false;
     bool floatingSliderLogPending_ = false;
     bool embeddedLengthLogPending_ = false;
+    bool spectrumOpacityLogPending_ = false;
+    bool progressBackgroundOpacityLogPending_ = false;
+    bool coverBackgroundOpacityLogPending_ = false;
+    bool songToastDurationLogPending_ = false;
     // 切歌弹窗（灵动岛）：主屏幕中下方短暂弹出歌曲信息，固定鼠标穿透
     std::unique_ptr<SongToast> songToast_;
     // 渲染模式：0 正常；1 低渲染（~30fps，降低 GPU/CPU 占用）；2 完全停止；
@@ -364,6 +404,8 @@ private:
     bool taskbarVertical_ = false; // 当前任务栏是否为左右侧的竖向布局
     bool taskbarCompact_ = false;
     bool mediaSessionAlive_ = false; // 用于同步依赖播放会话的设置可用态
+    // 最近一次完整处理的 SMTC 快照：只有进度变化的上报据此走逐帧补丁的轻量路径。
+    std::optional<SmtcSnapshot> lastSmtcSnapshot_;
 
     // 频谱（任务栏歌词独有）：开关持久化，开启时捕获线程跟随任务栏宿主启停
     AudioSpectrum spectrum_;
@@ -392,10 +434,15 @@ private:
     std::wstring settingsPath_;
     bool qqLocalLyricsPickerOpen_ = false;
     bool customLocalLyricsPickerOpen_ = false;
+    bool logDirectoryPickerOpen_ = false;
     // 可在设置中增删的播放器规则列表，共用同一套添加菜单和 EXE 选择流程。
-    enum class PlayerRuleList { CustomLocalLyrics, AiTrackMatchFirst };
+    // OpenProgram 为点击封面时的打开方式列表，选好播放器后还需选择要运行的程序。
+    enum class PlayerRuleList { CustomLocalLyrics, AiTrackMatchFirst, OpenProgram };
     bool playerRuleExePickerOpen_ = false;
     PlayerRuleList playerRuleExePickerList_ = PlayerRuleList::CustomLocalLyrics;
+    bool playerOpenProgramPickerOpen_ = false;
+    // 打开方式列表中已选好、正在等待选择程序的播放器。
+    std::optional<GenericSmtcAppRule> pendingPlayerOpenRule_;
     bool idleAppPickerOpen_ = false;
     bool genericSmtcAppPickerOpen_ = false;
 
@@ -432,8 +479,33 @@ private:
     bool updateMonitorSettings(const std::wstring& deviceName,
                                const std::function<void(MonitorTaskbarSettings&)>& mutator);
     bool anyEmbeddedHostConfigured() const;
-    bool anyHorizontalEmbeddedHostConfigured() const;
-    bool anyAlignmentEditableHostConfigured() const;
+    // 设置窗口当前配置显示器的配置与实际环境；设置页可用态和对应保存入口共用同一结果。
+    // 除展示模式外的显示器相关设置均为全局配置，只在该显示器已启用且所用模式支持时允许调整。
+    struct EditingMonitorScope {
+        MonitorTaskbarSettings profile;
+        const TaskbarHost* host = nullptr;
+        bool multiMonitor = false;
+        int otherEnabledCount = 0;
+        bool enabled = true;
+        bool hasTaskbar = true;
+        bool vertical = false;
+        bool layoutVertical = false; // 竖排布局：竖向任务栏（Dock 除外）或竖向胶囊
+        bool compact = false;        // 小任务栏
+        bool floatingCapsule = false;
+        // 以下均要求该显示器已启用
+        bool inlineLayout = false; // 内嵌或悬浮：内嵌控件、悬浮卡片与内容背景
+        bool quickStartEditable = false; // 内嵌、悬浮或 Dock：悬浮卡片或 Dock 快捷应用入口
+        bool hoverControlsEditable = false; // 媒体控件页的播放控件设置（歌词面板改用自身开关）
+        bool horizontalInline = false;
+        bool alignmentEditable = false;
+        bool songInfoEditable = false;           // 透明歌词条以外显示封面与歌曲信息
+        bool doubleLineEditable = false;         // 横排、非歌词面板且不是小任务栏
+        bool idleQuoteAlignmentEditable = false; // 横排、非透明歌词条与歌词面板
+        bool easterEggsAvailable = false;        // 横排、非小任务栏、非胶囊与歌词面板
+        bool songTransitionAvailable = false;    // 悬浮模式仅媒体卡片播放切歌动画
+        bool spectrumAvailable = false;          // 非悬浮且横排
+    };
+    EditingMonitorScope editingMonitorScope() const;
     bool editingMonitorAllowsSpectrum() const;
 
     std::wstring taskbarDisplayLabel(const TaskbarDisplayInfo& display) const;
@@ -526,6 +598,7 @@ private:
     void applyTaskbarViewMode(int mode);
     void applyTaskbarViewModeForMonitor(const std::wstring& deviceName, int mode);
     void applySongTransitionEnabled(bool on);
+    void applySongTransitionStyle(int style);
 
     void applyAppBarEdge(int edge);
     void applyAppBarEdgeForMonitor(const std::wstring& deviceName, int edge);
@@ -545,6 +618,16 @@ private:
     void applyFloatingLocked(const std::wstring& deviceName, bool on);
     // 滑块只作用于设置窗口当前编辑的显示器，拖动期间合并保存。
     void applyFloatingBarScale(int percent);
+    void applyFloatingBarSecondaryScale(int percent);
+    void applyFloatingBarSecondaryEffects(bool on);
+    void applyFloatingPanelScale(int percent);
+    void applyFloatingPanelLines(int lines);
+    void applyFloatingPanelPitch(int degrees);
+    void applyFloatingPanelYaw(int degrees);
+    void applyFloatingPanelTiltPreset(int preset);
+    void applyFloatingPanelArrangement(int arrangement);
+    void applyFloatingPanelControls(bool on);
+    void applyFloatingPanelFanCurvature(int percent);
     // 按当前配置显示器的任务栏方向写入内嵌宽度或高度百分比；拖动期间合并保存。
     void applyEmbeddedLength(int percent);
     void applyFloatingBackgroundOpacity(int percent);
@@ -555,6 +638,7 @@ private:
     void applyDockBackgroundBlur(int percent);
 
     void scheduleBackgroundBlurSettingsSave(bool immersive);
+    void scheduleSliderSettingsSave(bool& logPending);
 
     void flushBackgroundBlurSettingsSave();
 
@@ -567,7 +651,6 @@ private:
     void applyEmbeddedResourceMonitor(bool on);
     // 内嵌内容长度策略：自动跟随任务栏最大空白区，或使用用户设定的最大长度。
     void applyEmbeddedWidthPolicy(bool autoWidth, int maxWidthDip);
-    void applyDockPetVisible(bool on);
     void applyResourceDoubleClickLaunch(bool on);
     void onResourceLaunchAppPicked(const std::wstring& path);
     void pushResourceLaunchTarget();
@@ -641,6 +724,8 @@ private:
 
     void applyTaskbarContextMenu(bool on);
 
+    void applyPetVisible(bool on);
+
     void applyHoverControlStyle(int style);
 
     void applyInlineControlDisplayMode(int mode);
@@ -653,11 +738,15 @@ private:
 
     void applyFloatingCardAutoTextContrast(bool on);
 
+    void applyFloatingCardLyricPanel(bool on);
+
     void applySongToastEnabled(bool on);
 
     void applySongToastDuration(int seconds);
 
     void applySongToastSkipFullscreen(bool on);
+
+    void applyShowOtherAppVolumes(bool on);
 
     void applySongToastFollowMouseMonitor(bool follow);
 
@@ -756,6 +845,8 @@ private:
     void fetchAiModels();
     void onAiModelListReady(std::unique_ptr<AiModelListPayload> payload);
     void resetAiServiceStatus();
+    // 已打开的手动搜索窗口按当前 AI 开关与服务配置撤下预览、作废在途请求。
+    void syncManualSearchAi();
     void testAiConnection();
     void onAiConnectionTestReady(std::unique_ptr<AiConnectionTestPayload> payload);
 
@@ -769,14 +860,31 @@ private:
 
     void syncCustomLocalLyricsScopeToProvider();
 
-    // 当前不可编辑时返回空（自定义本地歌词需选择“仅指定播放器”）。
+    // 当前不可编辑时返回空（自定义本地歌词需选择“仅指定播放器”）；打开方式列表另含程序路径，同样返回空。
     std::vector<GenericSmtcAppRule>* editablePlayerRuleList(PlayerRuleList list);
+
+    // 列表中已有的播放器，用于添加时的已添加标记与数量限制；不可编辑时返回空。
+    std::optional<std::vector<GenericSmtcAppRule>> playerRuleListPlayers(PlayerRuleList list) const;
+
+    // 校验数量与重复后加入列表；打开方式列表先记下播放器，选好程序后才加入。
+    void commitPlayerRule(PlayerRuleList list, GenericSmtcAppRule rule);
 
     void onPlayerRuleListChanged(PlayerRuleList list);
 
     void showAddPlayerRuleMenu(PlayerRuleList list);
 
+    void startExePicker(UINT message, const wchar_t* title, const wchar_t* logName);
+
     void pickPlayerRuleExe(PlayerRuleList list);
+
+    void pickPlayerOpenProgram(GenericSmtcAppRule player);
+
+    void addPlayerOpenRule(const std::wstring& programPath);
+
+    void removePlayerOpenRule(int index);
+
+    // 点击封面打开播放器：命中打开方式列表时运行指定程序，否则按默认方式唤醒播放器。
+    void openSourcePlayer(const std::wstring& source);
 
     void addPlayerRuleBuiltin(PlayerRuleList list, SmtcPlayerType player);
 
@@ -805,6 +913,24 @@ private:
     void removeGenericSmtcRule(int index);
 
     void prepareGenericSmtcRuleIcons(std::vector<GenericSmtcAppRule>& rules) const;
+    void prepareGenericSmtcRuleIcon(GenericSmtcAppRule& rule) const;
+
+    std::wstring kugouTimelinePluginPath() const;
+    std::wstring bundledKugouTimelinePluginPath() const;
+    void refreshKugouTimelinePluginInstall();
+    bool copyBundledKugouTimelinePlugin(const wchar_t* trigger);
+    void applyInstallerKugouTimelinePluginRequest();
+    void syncKugouTimelinePluginToMonitor();
+    std::wstring kugouTimelinePluginStatusText() const;
+    SettingsPluginInfo kugouTimelinePluginInfo() const;
+    void applyKugouTimelinePluginEnabled(bool on);
+    void installKugouTimelinePlugin();
+    void uninstallKugouTimelinePlugin();
+    void onKugouTimelinePluginRemoveTimer();
+    void onKugouTimelineStatusChanged();
+    // 播放酷狗音乐且插件未安装或已关闭时，各发出一次系统通知提示。
+    void maybePromptKugouTimelinePlugin(const SmtcSnapshot& snap);
+    void revealKugouTimelinePluginSetting();
 
     void refreshIdleWelcome();
 
@@ -869,6 +995,9 @@ private:
 
     // 读取当前音乐应用的会话音量并推送给各宿主；状态未变时跳过
     void pushAppVolume();
+    // 读取其他应用的会话音量并推送给各宿主；设置关闭时推送空列表，状态未变时跳过
+    void pushAudioMixer();
+    const OtherAppIdentity& otherAppIdentity(const AppVolumeController::OtherSessionGroup& group);
 
     // SMTC 来源播放器切换时更新音量控制目标进程；无会话时清空（音量不可用）
     void syncAppVolumeTarget(const SmtcSnapshot& snap);
@@ -891,12 +1020,13 @@ private:
     bool createAppMessageWindow(HINSTANCE inst);
     void destroyTray();
     void updateTrayIcon();
-    std::vector<fluent::FluentMenuItem> buildMenuItems(bool fullTrayMenu,
-                                                       const TaskbarHost* menuHost,
-                                                       bool includePlaybackSources);
+    // menuHostVerticalSystemTaskbar 为菜单请求携带的 menuHost 系统任务栏方向；为空时同步查询宿主。
+    std::vector<fluent::FluentMenuItem> buildMenuItems(
+        bool fullTrayMenu, const TaskbarHost* menuHost, bool includePlaybackSources,
+        std::optional<bool> menuHostVerticalSystemTaskbar = std::nullopt);
     void showTrayMenu();
     void showTrayMenu(POINT screenPt, bool includePlaybackSources = true);
-    void showTaskbarMenu(POINT screenPt, const TaskbarHost* menuHost = nullptr);
+    void showTaskbarMenu(const TaskbarContextMenuRequest& request, const TaskbarHost* menuHost);
     void refreshMainMenu();
     void showDockQuickApps(POINT screenPt);
     std::vector<fluent::FluentMenuItem> buildDockQuickAppItems();
@@ -926,6 +1056,11 @@ private:
     void notifyUpdateAvailable(const std::wstring& latestVersion);
     void previewUpdateNotification(bool useSystemNotification);
     void showUpdateSystemNotification(const std::wstring& latestVersion, bool preview = false);
+    // 托盘气泡通知只有一个点击入口，记录最后发出的类型用于分流。
+    enum class TrayNotificationKind { Update, KugouPlugin };
+    TrayNotificationKind trayNotificationKind_ = TrayNotificationKind::Update;
+    bool showTrayNotification(TrayNotificationKind kind, const std::wstring& title,
+                              const std::wstring& body);
     void showUpdatePrompt(const std::wstring& latestVersion, bool preview = false);
     void onTaskbarPlacementStatus(TaskbarPlacementStatus status);
     void handleTaskbarNoSpace();
@@ -948,6 +1083,7 @@ private:
     void pickQqLocalLyricsPath();
     void applyQqLocalLyricsPath(const std::wstring& path);
     void pickCustomLocalLyricsPath();
+    void pickLogDirectory();
     void applyCustomLocalLyricsPath(const std::wstring& path);
     void applyTickTickEnabled(bool enabled);
     void disconnectTickTick();

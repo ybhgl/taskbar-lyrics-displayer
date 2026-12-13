@@ -1,4 +1,5 @@
 #include "update/update_service.h"
+#include "util/text_encoding.h"
 
 #include <windows.h>
 #include <winhttp.h>
@@ -18,29 +19,8 @@ namespace {
 
 std::atomic<uint64_t> gNextRequestId{0};
 
-std::wstring wideOf(const std::string& s) {
-    if (s.empty())
-        return {};
-    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
-    if (n <= 0)
-        return {};
-    std::wstring w(n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
-    return w;
-}
-
-std::string utf8Of(const std::wstring& w) {
-    if (w.empty())
-        return {};
-    const int size = WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()),
-                                         nullptr, 0, nullptr, nullptr);
-    if (size <= 0)
-        return {};
-    std::string s(size, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.data(), static_cast<int>(w.size()), s.data(), size,
-                        nullptr, nullptr);
-    return s;
-}
+using text_encoding::toUtf8;
+using text_encoding::toWide;
 
 std::wstring trimProxyValue(std::wstring value) {
     const size_t begin = value.find_first_not_of(L" \t");
@@ -319,8 +299,8 @@ std::string proxyUrlForCurl(const std::wstring& value) {
     if (proxy.empty())
         return {};
     if (proxy.find(L"://") != std::wstring::npos)
-        return utf8Of(proxy);
-    return "http://" + utf8Of(proxy);
+        return toUtf8(proxy);
+    return "http://" + toUtf8(proxy);
 }
 
 std::string systemProxyForUrl(const std::wstring& url) {
@@ -391,16 +371,16 @@ UpdateCheckResult parseLatestReleaseResponse(uint64_t requestId, UpdateSource so
 
     const std::string versionTag = json["tag_name"].get<std::string>();
     ReleaseInfo latestRelease;
-    latestRelease.version = wideOf(versionTag);
+    latestRelease.version = toWide(versionTag);
     // Gitee v5 的 latest Release 响应可能没有 html_url，使用已知发布页作为回退。
     if (json.contains("html_url") && json["html_url"].is_string())
-        latestRelease.releaseUrl = wideOf(json["html_url"].get<std::string>());
+        latestRelease.releaseUrl = toWide(json["html_url"].get<std::string>());
     else
         latestRelease.releaseUrl = updateSourceReleasePage(source);
     if (json.contains("published_at") && json["published_at"].is_string())
-        latestRelease.publishedAt = wideOf(json["published_at"].get<std::string>());
+        latestRelease.publishedAt = toWide(json["published_at"].get<std::string>());
     if (json.contains("body") && json["body"].is_string())
-        latestRelease.body = wideOf(json["body"].get<std::string>());
+        latestRelease.body = toWide(json["body"].get<std::string>());
 
     std::string installerVersion = versionTag;
     if (!installerVersion.empty() &&
@@ -416,9 +396,9 @@ UpdateCheckResult parseLatestReleaseResponse(uint64_t requestId, UpdateSource so
                 !asset.contains("browser_download_url") ||
                 !asset["browser_download_url"].is_string())
                 continue;
-            latestRelease.installerName = wideOf(asset["name"].get<std::string>());
+            latestRelease.installerName = toWide(asset["name"].get<std::string>());
             latestRelease.installerUrl =
-                wideOf(asset["browser_download_url"].get<std::string>());
+                toWide(asset["browser_download_url"].get<std::string>());
             if (asset.contains("size") && asset["size"].is_number_integer())
                 latestRelease.installerSize = asset["size"].get<int64_t>();
             break;
@@ -514,7 +494,7 @@ void requestLatestRelease(uint64_t requestId, UpdateSource source,
 
         if (rc != CURLE_OK) {
             publish(UpdateCheckResult{requestId, UpdateState::Failed, {}, {},
-                                      L"网络请求失败：" + wideOf(curl_easy_strerror(rc)),
+                                      L"网络请求失败：" + toWide(curl_easy_strerror(rc)),
                                       std::nullopt, {}});
             return;
         }
@@ -537,7 +517,7 @@ void downloadInstaller(std::wstring url, std::wstring outputPath, int64_t expect
                 callbacks.onFinished(success, wasCancelled, std::move(path), std::move(detail));
         };
 
-        const std::string urlUtf8 = utf8Of(url);
+        const std::string urlUtf8 = toUtf8(url);
         if (urlUtf8.empty()) {
             DeleteFileW(outputPath.c_str());
             finish(false, false, {}, L"更新安装器下载地址无效");
@@ -596,7 +576,7 @@ void downloadInstaller(std::wstring url, std::wstring outputPath, int64_t expect
         }
         if (rc != CURLE_OK) {
             DeleteFileW(outputPath.c_str());
-            finish(false, false, {}, L"下载失败：" + wideOf(curl_easy_strerror(rc)));
+            finish(false, false, {}, L"下载失败：" + toWide(curl_easy_strerror(rc)));
             return;
         }
         if (responseCode < 200 || responseCode >= 300) {

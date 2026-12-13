@@ -36,14 +36,17 @@ constexpr int kIdToggleGlobal = 420;
 constexpr int kIdOk = 421;
 constexpr int kIdCancel = 422;
 constexpr int kIdAlphaValueEdit = 423;
+constexpr int kIdSwatchSecondary = 424;
+constexpr int kIdToggleSecondary = 425;
 
 constexpr int kAlphaMin = 5;
 constexpr int kAlphaMax = 100;
+constexpr int kOptionRows = 6;
 
 constexpr float kOptionsWidth = 340.0f;
 constexpr float kPreviewHeight = 96.0f;
-constexpr float kOptionsHeight =
-    16.0f + 5.0f * fluent::metrics::controlHeight + 4.0f * fluent::metrics::controlGap + 16.0f;
+constexpr float kOptionsHeight = 16.0f + kOptionRows * fluent::metrics::controlHeight +
+                                 (kOptionRows - 1) * fluent::metrics::controlGap + 16.0f;
 constexpr float kMinClientWidthDip =
     fluent::metrics::pagePadding + kOptionsWidth + fluent::metrics::pagePadding;
 constexpr float kMinClientHeightDip =
@@ -56,6 +59,7 @@ constexpr UINT_PTR kAlphaEditSubclassId = 1;
 constexpr UINT_PTR kMotionTimer = 0x4C02;
 
 const wchar_t kSampleText[] = L"我是你爸爸，养你这么大";
+const wchar_t kSecondarySampleText[] = L"翻译 / 罗马音示例";
 
 // 与任务栏 drawScrollingText 保持一致的光晕/描边参数。
 constexpr float kGlowOffset = 2.4f;
@@ -63,20 +67,25 @@ constexpr float kOutlineOffset = 1.2f;
 constexpr float kGlowAlpha = 0.28f;
 constexpr float kOutlineAlpha = 0.50f;
 constexpr float kPlayedRatio = 0.55f;
+// 与任务栏辅助歌词字号比例及未自定义时的主题弱化色保持一致。
+constexpr float kSecondaryFontRatio = 0.78f / fluent::font_sizes::taskbar::mainScale;
+constexpr float kSecondaryGap = 1.0f;
 
 constexpr DWORD kDialogStyle = WS_CAPTION | WS_SYSMENU | WS_THICKFRAME;
 constexpr DWORD kDialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
 
-const std::array<int, 4> kSwatchIds = {
+const std::array<int, 5> kSwatchIds = {
     kIdSwatchUnplayed,
     kIdSwatchPlayed,
     kIdSwatchGlow,
     kIdSwatchOutline,
+    kIdSwatchSecondary,
 };
 
-const std::array<int, 2> kToggleIds = {
+const std::array<int, 3> kToggleIds = {
     kIdToggleGlow,
     kIdToggleOutline,
+    kIdToggleSecondary,
 };
 
 bool parseBoundedInteger(const std::wstring& text, int minValue, int maxValue, int& value) {
@@ -142,9 +151,9 @@ struct FontColorDialog::Impl {
     D2D1_RECT_F globalToggleRect{};
     D2D1_RECT_F tabDarkRect{};
     D2D1_RECT_F tabLightRect{};
-    std::array<D2D1_RECT_F, 5> labelRects{};
-    std::array<D2D1_RECT_F, 4> swatchRects{};
-    std::array<D2D1_RECT_F, 2> toggleRects{};
+    std::array<D2D1_RECT_F, kOptionRows> labelRects{};
+    std::array<D2D1_RECT_F, 5> swatchRects{};
+    std::array<D2D1_RECT_F, 3> toggleRects{};
 
     int activeTab = 0; // 0 深色模式，1 浅色模式
     int hoverId = 0;
@@ -192,7 +201,13 @@ struct FontColorDialog::Impl {
         } else {
             self = reinterpret_cast<Impl*>(GetWindowLongPtrW(h, GWLP_USERDATA));
         }
-        if (self)
+        if (msg == WM_NCDESTROY) {
+            // 窗口销毁的最后一条消息：清除实例指针，并以真实句柄交给默认处理。
+            SetWindowLongPtrW(h, GWLP_USERDATA, 0);
+            return DefWindowProcW(h, msg, wp, lp);
+        }
+        // WM_DESTROY 已置空实例句柄，其后的残余消息直接以真实句柄交给默认处理。
+        if (self && self->hwnd)
             return self->handle(msg, wp, lp);
         return DefWindowProcW(h, msg, wp, lp);
     }
@@ -228,6 +243,8 @@ struct FontColorDialog::Impl {
             return theme.unplayed;
         case kIdSwatchGlow:
             return theme.glowColor;
+        case kIdSwatchSecondary:
+            return theme.secondaryColor;
         default:
             return theme.outlineColor;
         }
@@ -241,6 +258,8 @@ struct FontColorDialog::Impl {
             return L"未播放字体颜色";
         case kIdSwatchGlow:
             return L"光晕颜色";
+        case kIdSwatchSecondary:
+            return L"辅助歌词颜色";
         default:
             return L"描边颜色";
         }
@@ -356,19 +375,24 @@ struct FontColorDialog::Impl {
 
         const wchar_t* family =
             state.fontFamily.empty() ? kDefaultUiFontFamily : state.fontFamily.c_str();
-        IDWriteTextFormat* format = nullptr;
-        if (FAILED(
-                dwrite->CreateTextFormat(family, nullptr, dwriteWeightOf(state.fontWeight),
-                                         dwriteStyleOf(state.fontStyle), DWRITE_FONT_STRETCH_NORMAL,
-                                         std::max(1.0f, state.lyricFontSize), L"zh-cn", &format)) ||
-            !format) {
+        const auto createFormat = [&](float size) -> IDWriteTextFormat* {
+            IDWriteTextFormat* created = nullptr;
+            if (FAILED(dwrite->CreateTextFormat(family, nullptr, dwriteWeightOf(state.fontWeight),
+                                                dwriteStyleOf(state.fontStyle),
+                                                DWRITE_FONT_STRETCH_NORMAL, std::max(1.0f, size),
+                                                L"zh-cn", &created)) ||
+                !created)
+                return nullptr;
+            if (state.fontFamily.empty())
+                fluent::applyUiFontFallback(created);
+            created->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            created->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+            created->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+            return created;
+        };
+        IDWriteTextFormat* format = createFormat(state.lyricFontSize);
+        if (!format)
             return;
-        }
-        if (state.fontFamily.empty())
-            fluent::applyUiFontFallback(format);
-        format->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
-        format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-        format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
 
         const float panelW = std::max(1.0f, previewRect.right - previewRect.left);
         const float panelH = std::max(1.0f, previewRect.bottom - previewRect.top);
@@ -385,9 +409,24 @@ struct FontColorDialog::Impl {
             return;
         }
 
-        const D2D1_POINT_2F origin = D2D1::Point2F(previewRect.left, previewRect.top);
+        // 主行与辅助歌词行组成一个整体在预览区内垂直居中；两个布局都按整块预览区居中排版，
+        // 只需各自错开另一行高度的一半。
+        IDWriteTextFormat* secondaryFormat =
+            createFormat(state.lyricFontSize * kSecondaryFontRatio);
+        IDWriteTextLayout* secondaryLayout =
+            secondaryFormat
+                ? painter.textLayout(kSecondarySampleText, secondaryFormat, panelW, panelH)
+                : nullptr;
+        DWRITE_TEXT_METRICS secondaryMetrics{};
+        if (secondaryLayout && FAILED(secondaryLayout->GetMetrics(&secondaryMetrics)))
+            secondaryLayout = nullptr;
+        const float mainShift =
+            secondaryLayout ? -(secondaryMetrics.height + kSecondaryGap) * 0.5f : 0.0f;
+        const float secondaryShift = (metrics.height + kSecondaryGap) * 0.5f;
+
+        const D2D1_POINT_2F origin = D2D1::Point2F(previewRect.left, previewRect.top + mainShift);
         const float textX = previewRect.left + (panelW - metrics.width) * 0.5f;
-        const float textY = previewRect.top + (panelH - metrics.height) * 0.5f;
+        const float textY = previewRect.top + (panelH - metrics.height) * 0.5f + mainShift;
         const D2D1_RECT_F panelClip =
             D2D1::RectF(previewRect.left + 1.0f, previewRect.top + 1.0f, previewRect.right - 1.0f,
                         previewRect.bottom - 1.0f);
@@ -432,7 +471,18 @@ struct FontColorDialog::Impl {
             painter.drawTextLayout(layout, origin, fluent::toD2D(theme.played));
             target->PopAxisAlignedClip();
         }
+        if (secondaryLayout) {
+            D2D1_COLOR_F secondaryColor = darkPreview ? D2D1::ColorF(1.00f, 1.00f, 1.00f, 0.65f)
+                                                      : D2D1::ColorF(0.30f, 0.30f, 0.30f, 0.75f);
+            if (theme.secondaryCustom)
+                secondaryColor = fluent::toD2D(theme.secondaryColor);
+            painter.drawTextLayout(secondaryLayout,
+                                   D2D1::Point2F(previewRect.left, previewRect.top + secondaryShift),
+                                   secondaryColor);
+        }
         target->PopAxisAlignedClip();
+        if (secondaryFormat)
+            secondaryFormat->Release();
         format->Release();
     }
 
@@ -447,8 +497,9 @@ struct FontColorDialog::Impl {
         painter.fillRoundRect(p.cardFill, optionsRect, fluent::metrics::cardRadius);
         painter.strokeRoundRect(p.cardStroke, optionsRect, 1.0f, fluent::metrics::cardRadius);
 
-        const std::array<const wchar_t*, 5> labels = {
-            L"未播放字体颜色", L"已播放字体颜色", L"未播放不透明度", L"光晕颜色", L"描边颜色",
+        const std::array<const wchar_t*, kOptionRows> labels = {
+            L"未播放字体颜色", L"已播放字体颜色", L"未播放不透明度",
+            L"光晕颜色",       L"描边颜色",       L"辅助歌词颜色",
         };
         for (size_t i = 0; i < labels.size(); ++i)
             painter.drawText(labels[i], painter.textFormat(fluent::font_sizes::label, 400), labelRects[i], p.text);
@@ -458,8 +509,10 @@ struct FontColorDialog::Impl {
         drawAlphaSlider(painter);
         drawSwatch(painter, swatchRects[2], theme.glowColor, kIdSwatchGlow);
         drawSwatch(painter, swatchRects[3], theme.outlineColor, kIdSwatchOutline);
+        drawSwatch(painter, swatchRects[4], theme.secondaryColor, kIdSwatchSecondary);
         drawToggle(painter, toggleRects[0], theme.glowOn, kIdToggleGlow);
         drawToggle(painter, toggleRects[1], theme.outlineOn, kIdToggleOutline);
+        drawToggle(painter, toggleRects[2], theme.secondaryCustom, kIdToggleSecondary);
 
         wchar_t alphaText[8];
         swprintf_s(alphaText, L"%d%%", std::clamp(theme.unplayedAlphaPct, kAlphaMin, kAlphaMax));
@@ -499,13 +552,14 @@ struct FontColorDialog::Impl {
 
     std::vector<int> focusOrder() const {
         if (state.global) {
-            return {kIdToggleGlobal, kIdSwatchUnplayed, kIdSwatchPlayed,  kIdAlphaSlider,
-                    kIdToggleGlow,   kIdSwatchGlow,     kIdToggleOutline, kIdSwatchOutline,
-                    kIdOk,           kIdCancel};
+            return {kIdToggleGlobal,    kIdSwatchUnplayed, kIdSwatchPlayed,  kIdAlphaSlider,
+                    kIdToggleGlow,      kIdSwatchGlow,     kIdToggleOutline, kIdSwatchOutline,
+                    kIdToggleSecondary, kIdSwatchSecondary, kIdOk,           kIdCancel};
         }
-        return {kIdToggleGlobal,  kIdTabDark,       kIdTabLight,   kIdSwatchUnplayed,
-                kIdSwatchPlayed,  kIdAlphaSlider,   kIdToggleGlow, kIdSwatchGlow,
-                kIdToggleOutline, kIdSwatchOutline, kIdOk,         kIdCancel};
+        return {kIdToggleGlobal,    kIdTabDark,         kIdTabLight,   kIdSwatchUnplayed,
+                kIdSwatchPlayed,    kIdAlphaSlider,     kIdToggleGlow, kIdSwatchGlow,
+                kIdToggleOutline,   kIdSwatchOutline,   kIdToggleSecondary,
+                kIdSwatchSecondary, kIdOk,              kIdCancel};
     }
 
     void focusStep(int direction) {
@@ -675,6 +729,7 @@ struct FontColorDialog::Impl {
         case kIdSwatchPlayed:
         case kIdSwatchGlow:
         case kIdSwatchOutline:
+        case kIdSwatchSecondary:
             openPicker(id);
             break;
         case kIdToggleGlow:
@@ -682,6 +737,9 @@ struct FontColorDialog::Impl {
             break;
         case kIdToggleOutline:
             flipToggle(kIdToggleOutline, activeThemeState().outlineOn);
+            break;
+        case kIdToggleSecondary:
+            flipToggle(kIdToggleSecondary, activeThemeState().secondaryCustom);
             break;
         case kIdOk:
             applyAndClose();
@@ -959,10 +1017,11 @@ struct FontColorDialog::Impl {
             optionsY = tabsRect.bottom + fluent::metrics::sectionGap;
         }
 
-        const float optionsH = cardPad + 5.0f * rowH + 4.0f * rowGap + cardPad;
+        const float optionsH =
+            cardPad + kOptionRows * rowH + (kOptionRows - 1) * rowGap + cardPad;
         optionsRect = D2D1::RectF(pad, optionsY, std::max(pad, w - pad), optionsY + optionsH);
 
-        for (int i = 0; i < 5; ++i) {
+        for (int i = 0; i < kOptionRows; ++i) {
             const float y = optionsY + cardPad + i * (rowH + rowGap);
             labelRects[i] = D2D1::RectF(labelX, y + (rowH - labelH) * 0.5f, labelX + labelW,
                                         y + (rowH - labelH) * 0.5f + labelH);
@@ -986,14 +1045,21 @@ struct FontColorDialog::Impl {
 
         const float glowY = optionsY + cardPad + 3.0f * (rowH + rowGap);
         const float outlineY = optionsY + cardPad + 4.0f * (rowH + rowGap);
+        const float secondaryY = optionsY + cardPad + 5.0f * (rowH + rowGap);
         swatchRects[2] = D2D1::RectF(swatchX, glowY + (rowH - swatchH) * 0.5f, swatchX + swatchW,
                                      glowY + (rowH - swatchH) * 0.5f + swatchH);
         swatchRects[3] = D2D1::RectF(swatchX, outlineY + (rowH - swatchH) * 0.5f, swatchX + swatchW,
                                      outlineY + (rowH - swatchH) * 0.5f + swatchH);
+        swatchRects[4] =
+            D2D1::RectF(swatchX, secondaryY + (rowH - swatchH) * 0.5f, swatchX + swatchW,
+                        secondaryY + (rowH - swatchH) * 0.5f + swatchH);
         toggleRects[0] = D2D1::RectF(toggleX, glowY + (rowH - toggleH) * 0.5f, toggleX + toggleW,
                                      glowY + (rowH - toggleH) * 0.5f + toggleH);
         toggleRects[1] = D2D1::RectF(toggleX, outlineY + (rowH - toggleH) * 0.5f, toggleX + toggleW,
                                      outlineY + (rowH - toggleH) * 0.5f + toggleH);
+        toggleRects[2] =
+            D2D1::RectF(toggleX, secondaryY + (rowH - toggleH) * 0.5f, toggleX + toggleW,
+                        secondaryY + (rowH - toggleH) * 0.5f + toggleH);
 
         const float buttonH = fluent::metrics::controlHeight;
         const float buttonY = h - pad - buttonH;

@@ -75,6 +75,10 @@ public:
     void setApplyCallback(ApplyCallback cb);
     // 需在 create 之前设置。
     void setAiServices(ManualSearchAiServices services);
+    // AI 开关或服务配置变化后重新读取可用性：停用时撤下预览中的 AI 结果并作废在途请求。
+    void syncAiSettings();
+    // 清除 AI 缓存前调用：按缓存类别取消在途的 AI 辅助歌词 / AI 填充请求，保留已展示的预览。
+    void cancelAiRequests(bool secondary, bool trackMatch);
 
 private:
     struct Impl;

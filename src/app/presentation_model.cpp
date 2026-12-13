@@ -1,5 +1,6 @@
 #include "app/presentation_model.h"
 #include "settings/app_settings.h"
+#include "lyric/chinese_simplify.h"
 #include "media/playback_controller.h"
 #include "media/player_source.h"
 
@@ -21,13 +22,24 @@ const wchar_t* notRunningStatus(const PlaybackState& playback) {
         return L"Spotify 未运行";
     if (playback.lastPlayer_ == SmtcPlayerType::SaltPlayer)
         return L"椒盐音乐未运行";
+    if (playback.lastPlayer_ == SmtcPlayerType::KuGou)
+        return L"酷狗音乐未运行";
     if (playback.lastPlayer_ == SmtcPlayerType::Generic)
         return L"播放器未运行";
     return playback.lastPlayer_ == SmtcPlayerType::NetEase ? L"网易云音乐未运行" : L"QQ 音乐未运行";
 }
 
+// 歌名、歌手或专辑含假名时视为日文歌曲，曲目信息保留原文。
+void simplifyTrackText(const std::wstring& album, std::wstring& title, std::wstring& artist) {
+    if (chinese_simplify::containsKana(title) || chinese_simplify::containsKana(artist) ||
+        chinese_simplify::containsKana(album))
+        return;
+    title = chinese_simplify::convert(title);
+    artist = chinese_simplify::convert(artist);
+}
+
 OverlayMediaInfo makeMediaInfo(const SmtcSnapshot& snap, const PlaybackState& playback,
-                               const PresentationFrame& previous) {
+                               const PresentationFrame& previous, bool simplifyText) {
     OverlayMediaInfo mi;
     const bool retainPrevious = snap.sessionAlive && snap.title.empty() && snap.artist.empty() &&
                                 previous.frameRevision != 0 &&
@@ -45,6 +57,8 @@ OverlayMediaInfo makeMediaInfo(const SmtcSnapshot& snap, const PlaybackState& pl
             mi.artist += L" · ";
             mi.artist += snap.album;
         }
+        if (simplifyText)
+            simplifyTrackText(snap.album, mi.title, mi.artist);
         mi.sourceAppUserModelId = snap.sourceAppUserModelId;
     }
     mi.sessionGeneration = snap.sessionGeneration;
@@ -56,6 +70,7 @@ OverlayMediaInfo makeMediaInfo(const SmtcSnapshot& snap, const PlaybackState& pl
         mi.thumbnail = playback.lastCover_;
     mi.hasDominantColor = playback.hasAlbumColor_;
     mi.dominantColor = playback.albumColor_;
+    mi.albumPalette = playback.albumPalette_;
     // QQ 切歌时旧时间线会暂时残留，不能把上一首的总时长带进媒体卡片。
     mi.durationMs = !snap.timelineStale && snap.durationMs > 0 ? snap.durationMs : 0;
     mi.canPrev = snap.canPrev;
@@ -122,13 +137,17 @@ void fillPresentationFrame(PresentationFrame& frame, const SmtcSnapshot& snap,
     const bool idleVisible = idle.presentation.hasContent() || alwaysIdleBar ||
                              idle.summaryActive || (idle.summaryPending && idle.tasksEnabled);
     frame.scene = displaySceneFor(snap, settings, playback, idleVisible);
-    frame.media = makeMediaInfo(snap, playback, frame);
+    frame.media = makeMediaInfo(snap, playback, frame, settings.convertTraditionalChinese_);
     frame.idle = idle.presentation;
-    if (copyLyrics)
+    if (copyLyrics) {
         frame.lyrics = playback.currentLyrics_;
+        if (settings.convertTraditionalChinese_)
+            chinese_simplify::convertLines(frame.lyrics);
+    }
     frame.actualPositionMs = snap.positionMs;
     frame.lineSelectionPositionMs = lyricSelectionPosition(snap, frame.lyrics);
     frame.currentLine = LyricProvider::findLine(frame.lyrics, frame.lineSelectionPositionMs);
+    frame.positionSampledAtMs = snap.sampledAtMs;
     frame.visible = snap.sessionAlive || idleVisible;
     frame.animateTransition = animateTransition;
     frame.durationOnlyUpdate = durationOnlyUpdate;
@@ -144,8 +163,11 @@ void fillPresentationFrame(PresentationFrame& frame, const SmtcSnapshot& snap,
     else if (player_source::usesMetadataLyricPath(snap.player) ||
              (player_source::showsTrackInfoBeforeLyrics(snap.player) &&
               (playback.lyricLoading_ || !playback.currentLyrics_.empty()))) {
-        frame.statusText = snap.title.empty() ? playback.currentTitle : snap.title;
-        const auto& artist = snap.artist.empty() ? playback.currentArtist : snap.artist;
+        std::wstring title = snap.title.empty() ? playback.currentTitle : snap.title;
+        std::wstring artist = snap.artist.empty() ? playback.currentArtist : snap.artist;
+        if (settings.convertTraditionalChinese_)
+            simplifyTrackText(snap.album, title, artist);
+        frame.statusText = std::move(title);
         if (!artist.empty())
             frame.statusText += L" - " + artist;
         frame.statusTextIsTrackInfo = !frame.statusText.empty();
@@ -184,6 +206,7 @@ PlaybackPatch PresentationModel::updatePlayback(const SmtcSnapshot& snap) {
     frame_.actualPositionMs = snap.positionMs;
     frame_.lineSelectionPositionMs = lyricSelectionPosition(snap, frame_.lyrics);
     frame_.currentLine = LyricProvider::findLine(frame_.lyrics, frame_.lineSelectionPositionMs);
+    frame_.positionSampledAtMs = snap.sampledAtMs;
     frame_.media.playing = snap.status == PlaybackStatus::Playing;
     PlaybackPatch playback;
     playback.frameRevision = frame_.frameRevision;
@@ -192,12 +215,15 @@ PlaybackPatch PresentationModel::updatePlayback(const SmtcSnapshot& snap) {
     playback.lineSelectionPositionMs = frame_.lineSelectionPositionMs;
     playback.currentLine = frame_.currentLine;
     playback.playing = frame_.media.playing;
+    playback.positionSampledAtMs = frame_.positionSampledAtMs;
     return playback;
 }
 
-const PresentationFrame& PresentationModel::updateAlbumColor(COLORREF color) {
+const PresentationFrame& PresentationModel::updateAlbumColor(COLORREF color,
+                                                             const AlbumPalette& palette) {
     frame_.media.hasDominantColor = true;
     frame_.media.dominantColor = color;
+    frame_.media.albumPalette = palette;
     frame_.frameRevision = ++revision_;
     frame_.animateTransition = false;
     return frame_;

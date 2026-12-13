@@ -4,9 +4,9 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Windows 任务栏歌词 — 把歌词嵌入 Windows 任务栏</title>
-  <meta name="description" content="把 QQ 音乐、网易云音乐、汽水音乐、Spotify 和椒盐音乐的歌词嵌入 Windows 10/11 任务栏：五源歌词匹配、逐字高亮、播放控制、音频频谱、资源监视和每日一言。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时，秉持工具软件应尽可能少占内存的原则。">
+  <meta name="description" content="把 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐的歌词嵌入 Windows 10/11 任务栏：五源歌词匹配、逐字高亮、播放控制、音频频谱、资源监视和每日一言。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时，秉持工具软件应尽可能少占内存的原则。">
   <meta property="og:title" content="Windows 任务栏歌词">
-  <meta property="og:description" content="支持 QQ 音乐、网易云音乐、汽水音乐、Spotify 和椒盐音乐，五源歌词匹配、逐字跟唱、音频频谱与资源监视。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时，秉持工具软件应尽可能少占内存的原则。">
+  <meta property="og:description" content="支持 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐，五源歌词匹配、逐字跟唱、音频频谱与资源监视。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时，秉持工具软件应尽可能少占内存的原则。">
   <meta property="og:type" content="website">
   <meta property="og:image" content="assets/img/social-preview.png">
   <link rel="icon" type="image/png" href="assets/img/logo.png">
@@ -74,7 +74,7 @@
       <div class="container">
         <h1>把歌词嵌入<br><span class="accent">Windows 任务栏</span></h1>
         <p class="hero-sub">
-          支持 QQ 音乐、网易云音乐、汽水音乐、Spotify 和椒盐音乐，滚动歌词、逐字高亮、播放控制、音频频谱、每日一言<br>
+          支持 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐，滚动歌词、逐字高亮、播放控制、音频频谱、每日一言<br>
           C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时
         </p>
         <div class="hero-actions">
@@ -97,7 +97,7 @@
     <!-- 亮点条 -->
     <section class="highlights">
       <div class="container highlights-grid">
-        <div class="hl reveal"><strong>C++ 原生</strong><span>无 Electron、WebView 和 .NET/WPF 运行时，日常使用占用内存20~80MB<sup class="feature-footnote"><a href="#memory-note" aria-label="查看内存占用说明">1</a></sup></span></div>
+        <div class="hl reveal"><strong>C++ 原生</strong><span>无 Electron、WebView 和 .NET/WPF 运行时，日常使用占用内存20~90MB<sup class="feature-footnote"><a href="#memory-note" aria-label="查看内存占用说明">1</a></sup></span></div>
         <div class="hl reveal"><strong>多播放器支持</strong><span>可自动识别或手动选择播放来源，开启通用 SMTC 后也可识别浏览器等应用</span></div>
         <div class="hl reveal"><strong>逐字高亮</strong><span>逐字歌词平滑填充，逐行歌词可按行时长模拟逐字推进</span></div>
         <div class="hl reveal"><strong>音频频谱</strong><span>只捕获当前播放器的音频，不受其他软件发声影响</span></div>
@@ -113,7 +113,7 @@
           <div class="feature-text">
             <h2>任务栏内嵌歌词</h2>
             <p>窗口作为任务栏的子窗口，外观贴近 Windows 11 原生媒体卡片：左侧圆角封面 + 歌名/歌手，右侧当前行歌词，超长自动滚动。支持任务栏上、下、左、右四边布局，侧边任务栏可在歌词上方显示歌名、歌手和专辑，歌词源提供的翻译或罗马音可在原词左侧竖排；支持在任务栏多个可用空闲区域定位并自动避开小组件、搜索框与其他任务栏插件。</p>
-            <p>点击任务栏中的专辑封面，即可打开当前歌曲对应的音乐应用，无需先展开媒体卡片。</p>
+            <p>点击任务栏中的专辑封面，即可打开当前歌曲对应的音乐应用，无需先展开媒体卡片；最小化到托盘后无法唤醒的播放器，可在设置中指定点击时运行的程序。</p>
           </div>
           <figure class="shot" data-shot="feature-lyrics.png">
             <img src="assets/img/feature-lyrics.png" alt="任务栏内嵌歌词：封面、歌曲信息与滚动歌词显示在 Windows 11 任务栏上" width="2172" height="724">
@@ -145,7 +145,8 @@
         <div class="feature-row reverse reveal">
           <div class="feature-text">
             <h2>悬浮媒体卡片与播放控制</h2>
-            <p>可直接将内嵌播放控件以悬浮或常驻方式显示在任务栏中，也可悬浮或点击展开独立媒体卡片：封面、进度条、上一首/播放暂停/下一首一应俱全；受支持的播放器在媒体卡片中可点击进度条跳转，在内嵌控件、沉浸与 Dock 模式下也提供独立进度图标与单行磨砂进度浮窗（支持拖动与滚轮微调），并可直接切换顺序播放、单曲循环与随机播放模式。磨砂玻璃背景可跟随专辑主色渐变，并依据背景明暗自动适配文字颜色。还能单独调节音乐应用的音量，不影响系统主音量。</p>
+            <p>可直接将内嵌播放控件以悬浮或常驻方式显示在任务栏中，也可悬浮或点击展开独立媒体卡片：封面、进度条、上一首/播放暂停/下一首一应俱全；受支持的播放器在媒体卡片中可点击进度条跳转，在内嵌控件、沉浸与 Dock 模式下也提供独立进度图标与单行磨砂进度浮窗（支持拖动与滚轮微调），并可直接切换顺序播放、单曲循环与随机播放模式。磨砂玻璃背景可跟随专辑主色渐变，并依据背景明暗自动适配文字颜色。还能单独调节音乐应用的音量，不影响系统主音量；开启「音量控制显示其他应用」后，音量浮窗和媒体卡片中还会列出其他正在播放的应用，逐个调节音量或静音。</p>
+            <p>开启「媒体卡片歌词面板」后，可在媒体卡片中展开歌词列表，当前句居中并随播放滚动；播放器支持跳转进度时，点击任意一句即可跳到该处。</p>
             <p>同时打开多个播放器时，可从「播放来源」菜单指定播放器。媒体卡片样式和常驻内嵌控件支持在歌词或频谱区域滚轮切换，内嵌控件、Dock 和沉浸模式也提供双箭头按钮。<a href="docs.html#settings-controls">查看播放来源切换方法</a></p>
           </div>
           <figure class="shot" data-shot="feature-media-card.png">
@@ -156,7 +157,7 @@
         <div class="feature-row reveal">
           <div class="feature-text">
             <h2>切歌浮窗与动态背景</h2>
-            <p>切歌时屏幕中下方弹出封面与歌曲信息，磨砂半透明、滑入滑出，可设置停留时长与位置。任务栏内容另有落叶、星星、二进制、流光粒子四种动态背景，以及按播放进度填充的专辑色进度背景，层叠效果自由组合。</p>
+            <p>切歌时屏幕中下方弹出封面与歌曲信息，磨砂半透明、滑入滑出，可设置停留时长与位置。任务栏和媒体卡片中的内容可选滑入、缩放、淡化、擦除或封面翻转五种切歌动画。任务栏内容另有从专辑封面取色、随播放缓慢流动的动态凝光背景，落叶、星星、二进制、流光粒子四种动态背景，以及按播放进度填充的专辑色进度背景，层叠效果自由组合。</p>
           </div>
           <figure class="shot" data-shot="feature-toast.png">
             <img src="assets/img/feature-toast.png" alt="切歌浮窗：屏幕中下方弹出封面与歌曲信息" width="1672" height="941">
@@ -183,7 +184,7 @@
         <div class="explore-grid">
           <div class="explore-item reveal">
             <h3>手动搜索歌词</h3>
-            <p>支持本地目录候选与汽水音乐、网易云音乐、酷狗、QQ 音乐、LRCLIB 五个在线歌词源跨播放器通用，本地与原生来源优先。支持繁体匹配简体，搜索结果按来源分组，可预览并微调进度，选定版本按平台保存。</p>
+            <p>支持本地目录候选与汽水音乐、网易云音乐、酷狗、QQ 音乐、LRCLIB 五个在线歌词源跨播放器通用，本地与原生来源优先。支持繁体匹配简体，还可开启「繁体转简体显示」把繁体歌名、歌手和歌词转为简体显示。搜索结果按来源分组，可预览并微调进度，选定版本按平台保存。</p>
           </div>
           <div class="explore-item reveal">
             <h3>本地歌词支持</h3>
@@ -219,7 +220,7 @@
           </div>
           <div class="explore-item reveal">
             <h3>桌面悬浮歌词</h3>
-            <p>透明歌词条或胶囊悬浮在桌面上，不依赖任务栏。胶囊可横排或竖排，贴边后折叠为只显示一句歌词的灵动岛；支持缩放、背景反转、置顶和鼠标穿透锁定。<a href="docs.html#settings-floating">查看悬浮模式 →</a></p>
+            <p>透明歌词条、胶囊或多行歌词面板悬浮在桌面上，不依赖任务栏。胶囊可横排或竖排，贴边后折叠为只显示一句歌词的灵动岛；歌词面板滚动显示 3～9 行歌词，可平行或扇形排列，并左右转向、上下仰俯出空间感；支持缩放、背景反转、置顶和鼠标穿透锁定。<a href="docs.html#settings-floating">查看悬浮模式 →</a></p>
           </div>
           <div class="explore-item reveal">
             <h3>AI 辅助服务</h3>
@@ -273,7 +274,7 @@
             <p>右键托盘图标进入设置：主题、字体、频谱、悬浮卡片、切歌弹窗、每日一言，都可以自由定制。</p>
           </div>
         </div>
-        <p class="quickstart-note reveal">QQ 音乐需开启「显示系统媒体传输控件（SMTC）」；汽水音乐、Spotify 和椒盐音乐使用原生 SMTC；网易云音乐需安装 <a href="https://github.com/std-microblock/BetterNCM-Installer/releases/latest" target="_blank" rel="noopener">BetterNCM</a> 与 <a href="https://github.com/apoint123/inflink-rs/releases/latest" target="_blank" rel="noopener">InfLink-rs</a> 插件，详见 <a href="docs.html#players">播放器配置文档</a>。</p>
+        <p class="quickstart-note reveal">QQ 音乐需开启「显示系统媒体传输控件（SMTC）」；汽水音乐、Spotify 和椒盐音乐使用原生 SMTC；网易云音乐需安装 <a href="https://github.com/std-microblock/BetterNCM-Installer/releases/latest" target="_blank" rel="noopener">BetterNCM</a> 与 <a href="https://github.com/apoint123/inflink-rs/releases/latest" target="_blank" rel="noopener">InfLink-rs</a> 插件；酷狗音乐需在设置中安装随软件附带的进度插件，详见 <a href="docs.html#players">播放器配置文档</a>。</p>
         <p class="quickstart-note reveal"><a href="docs.html">打开文档中心，查看完整使用指南 →</a></p>
       </div>
     </section>
@@ -292,7 +293,7 @@
       <div class="container">
         <div class="site-notice-inner">
           <ol class="site-notice-list">
-            <li id="memory-note">20~80 MB 仅指任务栏歌词核心功能在后台常驻运行时的日常内存占用（具体随是否开启音频频谱、动态背景、歌词特效、封面模糊及沉浸／Dock 多显示器模式而波动），不包括打开设置、字体选择、字体颜色、手动搜索歌词、关于或运行日志等图形界面后的情况；上述独立窗口开启后会初始化额外的 Mica 与 Direct2D／DirectWrite 绘制表面及预览、字体枚举或日志缓存，关闭窗口后对应界面资源即会释放。</li>
+            <li id="memory-note">20~90 MB 仅指任务栏歌词核心功能在后台常驻运行时的日常内存占用（具体随是否开启音频频谱、动态背景、歌词特效、封面模糊及沉浸／Dock 多显示器模式而波动），不包括打开设置、字体选择、字体颜色、手动搜索歌词、关于或运行日志等图形界面后的情况；上述独立窗口开启后会初始化额外的 Mica 与 Direct2D／DirectWrite 绘制表面及预览、字体枚举或日志缓存，关闭窗口后对应界面资源即会释放。</li>
             <li id="windows10-note">Windows 10 22H2 任务栏防遮挡可能无法正常工作；沉浸模式与 Dock 模式尚未在 Windows 10 22H2 实机验证。</li>
           </ol>
         </div>

@@ -160,8 +160,10 @@ LayoutMetrics horizontalLayout(const HorizontalLayoutInput& input) {
         // 这样切换封面不会改变歌词的中心锚点，也不会给控件留下无意义的空洞。
         m.leftW = input.albumCoverVisible ? input.coverSlotWidth : 0.0f;
     } else {
+        // 压缩宽度下按比例分到的左侧栏可能比封面窄，至少保留封面槽，避免封面压进歌词区。
         m.leftW = input.leadingOffset +
-                  (input.songInfoVisible ? contentW * kLeftRatio : input.coverSlotWidth);
+                  (input.songInfoVisible ? std::max(contentW * kLeftRatio, input.coverSlotWidth)
+                                         : input.coverSlotWidth);
     }
     m.rightW = std::max(1.0f, m.w - m.leftW - m.immersiveControlsW);
     return m;

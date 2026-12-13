@@ -1,0 +1,33 @@
+#pragma code_page(65001)
+#include <winver.h>
+
+// PluginId 与 PluginProtocol 供主程序安装时校验，修改协议时同步更新 kugou_timeline_protocol.h。
+VS_VERSION_INFO VERSIONINFO
+    FILEVERSION 1,0,0,0
+    PRODUCTVERSION 1,0,0,0
+    FILEFLAGSMASK 0x3fL
+    FILEFLAGS 0x0L
+    FILEOS VOS_NT_WINDOWS32
+    FILETYPE VFT_APP
+    FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "000004b0"
+        BEGIN
+            VALUE "CompanyName", "H0308\0"
+            VALUE "FileDescription", "Windows 任务栏歌词 · 酷狗音乐进度插件\0"
+            VALUE "FileVersion", "1.0.0.0\0"
+            VALUE "InternalName", "kugou-timeline\0"
+            VALUE "OriginalFilename", "kugou-timeline.exe\0"
+            VALUE "ProductName", "Windows 任务栏歌词\0"
+            VALUE "ProductVersion", "1.0.0\0"
+            VALUE "PluginId", "kugou-timeline\0"
+            VALUE "PluginProtocol", "1\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0000, 1200
+    END
+END

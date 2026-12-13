@@ -25,26 +25,36 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
     // 胶囊高度有限：星尘跟唱需要下沉歌词的空间，歌词彩蛋需要背景区域，均临时停用并保留偏好。
     const bool floatingCapsule = monitor && monitor->viewMode == TaskbarViewMode::Floating &&
                                  monitor->floating.style == FloatingStyle::Capsule;
+    // 歌词面板自行排布多行歌词：双行歌词与背景彩蛋临时停用，每日一言跟随歌词对齐，
+    // 封面与歌曲信息沿用用户的显示开关，均不改写用户偏好。
+    const bool floatingPanel = monitor && monitor->viewMode == TaskbarViewMode::Floating &&
+                               monitor->floating.style == FloatingStyle::LyricPanel;
+    // 扇形面板的圆心在歌词区一侧，居中没有明确的转动方向：保存的居中偏好临时按左对齐显示。
+    const bool fanPanel =
+        floatingPanel && monitor->floating.panelArrangement == FloatingPanelArrangement::Fan;
     TaskbarAppearance result;
     result.frameRate = settings.frameRate_;
     result.secondaryLyricMode = {
         settings.secondaryLyricEnabled_ && !settings.preferRomanization_,
         settings.secondaryLyricEnabled_ && settings.preferRomanization_};
-    result.doubleLineLyrics = vertical ? false : settings.doubleLineLyricsEnabled_;
+    result.doubleLineLyrics = vertical || floatingPanel ? false : settings.doubleLineLyricsEnabled_;
     result.lyricEffects =
         floatingCapsule ? settings.lyricEffects_ & ~lyricEffectBit(LyricEffect::Stardust)
                         : settings.lyricEffects_;
-    result.lyricEasterEggs =
-        !floatingCapsule && settings.aiServiceEnabled_ && settings.aiEasterEggsEnabled_;
+    result.lyricEasterEggs = !floatingCapsule && !floatingPanel && settings.aiServiceEnabled_ &&
+                             settings.aiEasterEggsEnabled_;
     result.lyricEggFestival = result.lyricEasterEggs ? context.festival : LyricEggFestival::None;
     result.lyricPlayedGradient = settings.lyricPlayedGradient_;
     result.simulateWordByWordLyrics = minimal ? false : settings.simulateWordByWordLyrics_;
     result.lyricAlignment = vertical      ? LyricAlignment::Left
                             : floatingBar ? LyricAlignment::Center
-                                          : settings.lyricAlignment_;
-    result.idleQuoteAlignment = vertical      ? LyricAlignment::Left
-                                : floatingBar ? LyricAlignment::Center
-                                              : settings.idleQuoteAlignment_;
+                            : fanPanel && settings.lyricAlignment_ == LyricAlignment::Center
+                                ? LyricAlignment::Left
+                                : settings.lyricAlignment_;
+    result.idleQuoteAlignment = vertical        ? LyricAlignment::Left
+                                : floatingBar   ? LyricAlignment::Center
+                                : floatingPanel ? result.lyricAlignment
+                                                : settings.idleQuoteAlignment_;
     result.songInfoVisible = !floatingBar && settings.songInfoVisible_;
     result.controlsOnHover = settings.hoverPlaybackControls_;
     result.hoverControlStyle = minimal ? HoverControlStyle::Inline : settings.hoverControlStyle_;
@@ -62,6 +72,7 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
         minimal ? IdleQuoteBackgroundScope::None : settings.idleQuoteBackgroundScope_;
     result.floatingCardFollowAlbum = settings.floatingCardFollowAlbum_;
     result.floatingCardAutoTextContrast = settings.floatingCardAutoTextContrast_;
+    result.floatingCardLyricPanel = settings.floatingCardLyricPanel_;
     result.albumCoverEffect = minimal ? AlbumCoverEffect::Default : settings.albumCoverEffect_;
     result.spectrumStyle = vertical ? SpectrumStyle::Default : settings.spectrumStyle_;
     result.spectrumColor = {settings.spectrumColor_, !vertical && settings.spectrumCustomColor_,
@@ -107,12 +118,15 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
                              kEmbeddedVerticalLengthPercentMin, kEmbeddedVerticalLengthPercentMax)
                 : kEmbeddedLengthPercentDefault;
     result.albumCoverVisible = !floatingBar && settings.albumCoverVisible_;
-    result.dockPetVisible = settings.dockPetVisible_;
     result.songTransitionEnabled = settings.songTransitionEnabled_;
+    result.songTransitionStyle = settings.songTransitionStyle_;
     result.platformIconVisible = settings.platformIconVisible_;
     result.contextMenuEnabled = settings.taskbarContextMenuEnabled_;
+    result.petVisible = settings.petVisible_;
     result.fontColors = {context.playedColor, context.lyricAppearance.unplayed,
-                         context.lyricAppearance.unplayedAlphaPct};
+                         context.lyricAppearance.unplayedAlphaPct,
+                         context.lyricAppearance.secondaryColor,
+                         context.lyricAppearance.secondaryCustom};
     result.fontGlow = context.lyricAppearance.glowOn;
     result.fontOutline = context.lyricAppearance.outlineOn;
     result.fontGlowColors = {context.lyricAppearance.glowColor,

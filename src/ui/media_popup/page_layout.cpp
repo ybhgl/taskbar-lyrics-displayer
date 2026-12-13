@@ -166,7 +166,8 @@ IdleListLayout IdlePageLayout::list(float w, float top, const IdlePresentation& 
     return result;
 }
 
-MediaPageLayout mediaPageLayout(float w, float origin, bool hasDuration, bool hasArtist) {
+MediaPageLayout mediaPageLayout(float w, float origin, bool hasDuration, bool hasArtist,
+                                bool petVisible) {
     MediaPageLayout result;
     // 无进度条时保持卡片 224 DIP 总高不变，将封面/文案/伴听宠物与底部按钮向中间收拢，
     // 让上（26 DIP）、中（28 DIP）、下（20 DIP）三段留白均衡自然。
@@ -181,6 +182,8 @@ MediaPageLayout mediaPageLayout(float w, float origin, bool hasDuration, bool ha
         D2D1::RectF(w * 0.5f + 44.0f, buttonTop, w * 0.5f + 80.0f, buttonBottom),
         // 3 播放模式（下一首右侧）：与前三个按钮保持相同的 62 DIP 中心间距
         D2D1::RectF(w * 0.5f + 106.0f, buttonTop, w * 0.5f + 142.0f, buttonBottom)};
+    result.lyricButton =
+        D2D1::RectF(w * 0.5f - 142.0f, buttonTop, w * 0.5f - 106.0f, buttonBottom);
     result.source = D2D1::RectF(kMediaSourceTextLeftDip, kMediaSourceRowTopDip,
                                 kMediaSourceTextRightDip, kMediaSourceRowBottomDip);
     result.sourceHit = D2D1::RectF(8.0f, origin + 8.0f, 220.0f, origin + 40.0f);
@@ -189,11 +192,11 @@ MediaPageLayout mediaPageLayout(float w, float origin, bool hasDuration, bool ha
     const float titleHeight = kMediaTitleBottomDip - kMediaTitleTopDip;
     const float titleTop = hasArtist ? (kMediaTitleTopDip + contentShiftY)
                                      : (coverTop + (kCoverSizeDip - titleHeight) * 0.5f);
+    const float textRight = w - mediaTextRightReserveDip(petVisible);
     result.title =
-        D2D1::RectF(kPopupTextLeftDip, titleTop, w - kMediaTextRightReserveDip,
-                    titleTop + titleHeight);
+        D2D1::RectF(kPopupTextLeftDip, titleTop, textRight, titleTop + titleHeight);
     result.artist = D2D1::RectF(kPopupTextLeftDip, kMediaArtistTopDip + contentShiftY,
-                                w - kMediaTextRightReserveDip, kMediaArtistBottomDip + contentShiftY);
+                                textRight, kMediaArtistBottomDip + contentShiftY);
     result.petTop = kMediaPetLaneTopDip + contentShiftY;
     result.track = D2D1::RectF(20.0f, 148.5f, std::max(21.0f, w - 20.0f), 151.5f);
     result.timeLeft = D2D1::RectF(20.0f, 128.0f, 92.0f, 144.0f);

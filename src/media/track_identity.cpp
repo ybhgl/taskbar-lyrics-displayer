@@ -1,5 +1,6 @@
 #include "media/track_identity.h"
 #include "lyric/lyric_provider.h"
+#include "media/player_source.h"
 
 namespace {
 constexpr wchar_t kSpotifyTrackPrefix[] = L"spotify|";
@@ -17,7 +18,7 @@ std::wstring makeTrackKey(const SmtcSnapshot& snap) {
         return LyricProvider::makeSpotifyKey(snap.title, snap.artist, snap.album, durationMs);
     if (snap.player == SmtcPlayerType::SaltPlayer)
         return LyricProvider::makeSaltPlayerKey(snap.title, snap.artist, snap.album, durationMs);
-    if (snap.player == SmtcPlayerType::Generic)
+    if (player_source::usesGenericLyricIdentity(snap.player))
         return LyricProvider::makeGenericKey(snap.title, snap.artist, snap.album, durationMs);
     const wchar_t* prefix = snap.player == SmtcPlayerType::Soda ? L"soda|" : L"qq|";
     return prefix + LyricProvider::makeKey(snap.title, snap.artist, durationMs);
@@ -33,7 +34,7 @@ bool snapshotMatchesTrackKey(const SmtcSnapshot& snap, const std::wstring& key) 
             return key.empty() || key.starts_with(kSpotifyTrackPrefix);
         if (snap.player == SmtcPlayerType::SaltPlayer)
             return key.empty() || key.starts_with(kSaltPlayerTrackPrefix);
-        if (snap.player == SmtcPlayerType::Generic)
+        if (player_source::usesGenericLyricIdentity(snap.player))
             return key.empty() || key.starts_with(kGenericTrackPrefix);
         return key.empty() || key.starts_with(L"qq|") || key.starts_with(L"soda|");
     }

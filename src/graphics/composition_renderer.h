@@ -7,6 +7,7 @@
 #include <dxgi1_2.h>
 #include <dcomp.h>
 #include <dwrite.h>
+#include <wrl/client.h>
 
 #include <memory>
 #include <cstdint>
@@ -35,12 +36,18 @@ public:
         uint64_t deviceMs = 0;
         uint64_t surfaceMs = 0;
     };
-    bool bind(HWND hwnd, int width, int height, BindTimings* timings = nullptr);
+    // 已知目标显示器时直接传入，避免高频绘制时逐帧查询窗口位置。
+    bool bind(HWND hwnd, int width, int height, BindTimings* timings = nullptr,
+              HMONITOR monitor = nullptr);
 
     // 合成表面绘制：返回的上下文已开始绘制，初始变换包含表面分配偏移。
     // 与 bind()/present() 二选一；结束绘制后调用方更新视觉属性，再统一 commit()。
     bool bindSurface(HWND hwnd, int width, int height, BindTimings* timings = nullptr);
-    ID2D1DeviceContext* beginSurfaceDraw(HWND hwnd, int width, int height);
+    // updateRect 非空时只重画表面中该像素区域，其余像素保留上次内容；绘制被裁剪到该区域。
+    // 表面在本次绑定中被新建（尺寸变化或设备重建）时没有可保留的内容，返回 nullptr，
+    // 调用方改为整面重画。
+    ID2D1DeviceContext* beginSurfaceDraw(HWND hwnd, int width, int height,
+                                         const RECT* updateRect = nullptr);
     bool endSurfaceDraw(ID2D1DeviceContext* dc);
 
     // 每次成功创建窗口级设备链后递增；调用方据此重建设备相关的画刷、位图与图层。
@@ -94,12 +101,21 @@ public:
                                     float clipFromBottom, float clipToBottom,
                                     float durationSec, float fromOpacity = 1.0f,
                                     float toOpacity = 1.0f);
+    // 缩放入场：层定位在原点，以 (centerX, centerY) 物理像素为中心从 fromScale 放大到 1，
+    // 同时从 fromOpacity 淡入；clipRight 大于 0 时固定层的右裁剪边。
+    bool animateTransitionLayerScale(int index, float fromScale, float centerX, float centerY,
+                                     float fromOpacity, float durationSec,
+                                     float clipRight = 0.0f);
     void clearTransitionLayers();
     // 弹出式宿主的根视觉动画：只改变合成器位移和透明度，不触发布局。
     enum class RootAnimationCurve { SmoothStep, EaseOutQuadratic, EaseOutCubic };
     bool animateRoot(float fromX, float toX, float fromY, float toY,
                      float fromOpacity, float toOpacity, float durationSec,
                      RootAnimationCurve curve = RootAnimationCurve::SmoothStep);
+    // 根视觉缩放入场：以 (centerX, centerY)（根视觉坐标，物理像素）为中心从 fromScale
+    // 放大到 1，同时淡入；resetRoot() 撤除缩放。
+    bool animateRootScale(float fromScale, float centerX, float centerY, float fromOpacity,
+                          float durationSec);
     void resetRoot();
     // 直接设置根视觉透明度（取消其上的透明度动画），不改变位移。
     void setRootOpacity(float opacity);
@@ -107,12 +123,38 @@ public:
     bool animateRootScroll(float from, float to, float velocity, float frequency);
     // 给窗口的根视觉设置物理像素圆角裁剪；未调用时根视觉保持矩形。
     bool setRootRoundedClip(float top, float bottom, float cornerRadius);
+    // 根视觉的 3D 投影（物理像素，行向量约定）；nullptr 撤除。记录目标值，根效果组随窗口
+    // 资源重建后自动重新应用，变更随下一次 present()/commit() 提交。
+    bool setRootTransform3D(const D2D1_MATRIX_4X4_F* matrix);
     // 在圆角内容外增加独立阴影层；参数均为物理像素。
     // contentOffsetX/contentOffsetY 为内容区在窗口客户区内的原点，允许靠近任务栏的
     // 一侧收紧窗口边界而不影响其余方向的阴影余量；阴影和内容共用根动画，内容及其
     // 转场层仍受原圆角裁剪。
     bool setRootShadow(int padding, float top, float bottom, float cornerRadius, float opacity,
                        int contentOffsetX, int contentOffsetY);
+
+    // 旧画面覆盖层：在绘制新一帧之前调用 captureOutgoingFrame() 保存当前上屏画面，
+    // 新帧绘制完成后 animateOutgoingFrame() 把它作为最上层合成层盖在新内容上，
+    // 由合成器按刷新率淡出、擦除或翻转。交换链模式读取最近一次 Present 的缓冲；
+    // 合成表面模式直接接管旧表面，下一次绘制改用新表面。覆盖层的挂载与撤除
+    // 都随调用方下一次 present()/commit() 提交。
+    enum class OutgoingFrameEffect { Fade, WipeHorizontal, WipeVertical, Flip };
+    struct OutgoingFrameAnimation {
+        OutgoingFrameEffect effect = OutgoingFrameEffect::Fade;
+        float durationSec = 0.0f;
+        // Flip 专用（物理像素）：旧画面中该区域绕竖轴转出，入场层同位置转入，
+        // 其余部分淡出；区域为空时按 Fade 处理。
+        RECT flipRect{};
+    };
+    // keepFlipInCover：上一段封面翻转尚未收尾、最近上屏的根内容省略了封面时传 true，
+    // 保留上一段的入场封面层叠在旧画面上，使旧画面完整。
+    bool captureOutgoingFrame(bool keepFlipInCover = false);
+    // Flip 入场层：与旧画面同尺寸的透明表面，调用方按窗口坐标（DIP）绘制转入的内容。
+    ID2D1DeviceContext* beginOutgoingFlipInDraw();
+    bool endOutgoingFlipInDraw(ID2D1DeviceContext* dc);
+    bool animateOutgoingFrame(const OutgoingFrameAnimation& animation);
+    void clearOutgoingFrame();
+
     bool commit();
     // 等待上一批 DComposition 命令被合成器处理完，用于交换链与覆盖层交接。
     void waitForCommitCompletion();
@@ -149,13 +191,32 @@ private:
         int height = 0;
     };
 
+    struct OutgoingFrame {
+        Microsoft::WRL::ComPtr<IDCompositionSurface> surface;
+        Microsoft::WRL::ComPtr<IDCompositionSurface> flipInSurface;
+        // 叠在旧画面之上的上一段入场封面（见 captureOutgoingFrame 的 keepFlipInCover）。
+        Microsoft::WRL::ComPtr<IDCompositionSurface> coverPatch;
+        Microsoft::WRL::ComPtr<IDCompositionVisual> container;
+        Microsoft::WRL::ComPtr<IDCompositionVisual> flipOut;
+        Microsoft::WRL::ComPtr<IDCompositionVisual> flipIn;
+        int width = 0;
+        int height = 0;
+    };
+
     bool createFactories();
     bool createDevice();
+    void syncTextRendering(HMONITOR monitor);
+    void prepareSurfaceContext(ID2D1DeviceContext* dc) const;
     bool ensureSwapchain(HWND hwnd, int width, int height);
     void releaseBackBuffer();
     void releaseTransitionLayers();
     bool addSmoothStep(IDCompositionAnimation* animation, double begin, double end, float from,
                        float to);
+    HRESULT createFlipVisual(IDCompositionSurface* content, const RECT* clipRect,
+                             const D2D1_RECT_F& pivot, float fromAngle, float toAngle,
+                             bool visibleFirstHalf, double duration,
+                             Microsoft::WRL::ComPtr<IDCompositionVisual>& out);
+    bool applyRootTransform3D();
 
     ID2D1Factory1* d2d1_ = nullptr;
     IDWriteFactory* dwrite_ = nullptr;
@@ -166,6 +227,7 @@ private:
     uint64_t deviceGeneration_ = 0;
     ID2D1Device* d2dDevice_ = nullptr;
     ID2D1DeviceContext* dc_ = nullptr;
+    HMONITOR textMonitor_ = nullptr;
     IDXGISwapChain1* swapchain_ = nullptr;
     IDCompositionSurface* surface_ = nullptr;
     IDCompositionDevice* dcomp_ = nullptr;
@@ -174,12 +236,18 @@ private:
     IDCompositionRectangleClip* rootClip_ = nullptr;
     IDCompositionEffectGroup* rootOpacity_ = nullptr;
     RootShadow rootShadow_;
+    D2D1_MATRIX_4X4_F rootTransform3D_{};
+    bool rootTransform3DSet_ = false;
     TransitionLayer transitionBackdrop_;
     TransitionLayer transitionLayers_[4];
+    OutgoingFrame outgoing_;
+    // 交换链自创建或改尺寸后至少成功 Present 过一次，最近上屏的缓冲才有完整内容。
+    bool framePresented_ = false;
     ID2D1Bitmap1* backBmp_ = nullptr;
     HWND hwnd_ = nullptr;
     int width_ = 0;
     int height_ = 0;
+    bool surfaceClipPushed_ = false;
     UINT dpi_ = 96;
     bool contentAboveChildren_ = true;
     CompositionRenderer* drawingDeviceSource_ = nullptr;

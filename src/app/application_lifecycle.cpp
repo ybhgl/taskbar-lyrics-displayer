@@ -49,6 +49,8 @@ App::~App() {
     startupUpdateCheck_.reset();
     // 显示线程可能仍读取频谱原子快照；必须在采样器等成员析构前停止宿主。
     destroyTaskbar();
+    // 切歌弹窗线程与宿主线程一样纳入看门狗，必须在看门狗停止前结束。
+    songToast_.reset();
     if (appMessageHwnd_)
         DestroyWindow(std::exchange(appMessageHwnd_, nullptr));
     // 宿主销毁同样可能卡在显示线程上，看门狗需要覆盖到这一步之后再停止。
@@ -124,6 +126,8 @@ void App::requestQuit() {
     cancelTaskbarDisplayRebuildRetry();
     cancelMissingMonitorCheck();
     destroyTaskbar();
+    cancelSongToastCoverWait();
+    songToast_.reset();
     closeUpdatePrompt();
     destroyTray();
     PostQuitMessage(0);
@@ -135,6 +139,7 @@ void App::dispatchAppMessage(const MSG& msg) {
     if (msg.message == kMsgSmtcChanged) {
         onSmtcChanged();
     } else if (msg.message == kMsgAppVolumeChanged) {
+        appVolumeChangePending_->store(false, std::memory_order_release);
         pushAppVolume();
     } else if (msg.message == kMsgLyricReady) {
         playback_.onLyricReady(
@@ -185,12 +190,23 @@ void App::dispatchAppMessage(const MSG& msg) {
         customLocalLyricsPickerOpen_ = false;
         if (payload)
             applyCustomLocalLyricsPath(payload->path);
+    } else if (msg.message == kMsgLogDirectoryReady) {
+        auto payload = std::unique_ptr<QqLocalFolderPayload>(
+            reinterpret_cast<QqLocalFolderPayload*>(msg.lParam));
+        logDirectoryPickerOpen_ = false;
+        if (payload && !payload->path.empty())
+            setLogDirectory(payload->path);
     } else if (msg.message == kMsgPlayerRuleExeReady) {
         auto payload =
             std::unique_ptr<IdleAppPayload>(reinterpret_cast<IdleAppPayload*>(msg.lParam));
         playerRuleExePickerOpen_ = false;
         if (payload && !payload->path.empty())
             addPlayerRuleFromExe(playerRuleExePickerList_, payload->path);
+    } else if (msg.message == kMsgPlayerOpenProgramReady) {
+        auto payload =
+            std::unique_ptr<IdleAppPayload>(reinterpret_cast<IdleAppPayload*>(msg.lParam));
+        playerOpenProgramPickerOpen_ = false;
+        addPlayerOpenRule(payload ? payload->path : std::wstring{});
     } else if (msg.message == kMsgIdleAppReady) {
         auto payload =
             std::unique_ptr<IdleAppPayload>(reinterpret_cast<IdleAppPayload*>(msg.lParam));
@@ -208,6 +224,10 @@ void App::dispatchAppMessage(const MSG& msg) {
         genericSmtcAppPickerOpen_ = false;
         if (payload && !payload->path.empty())
             addGenericSmtcRuleFromExe(payload->path);
+    } else if (msg.message == kMsgKugouTimelineStatus) {
+        onKugouTimelineStatusChanged();
+    } else if (msg.message == kMsgKugouPluginUninstallRequested) {
+        uninstallKugouTimelinePlugin();
     } else if (msg.message == kMsgIdleQuoteReady) {
         idle_.onIdleQuoteReady(
             std::unique_ptr<IdleQuotePayload>(reinterpret_cast<IdleQuotePayload*>(msg.lParam)));
@@ -410,15 +430,25 @@ bool App::initialize(HINSTANCE inst, bool wantTaskbar, bool startedAfterUiHang) 
         return aiTrackMatchOptions(snap, identifyFirst);
     });
     syncGenericSmtcFilterToMonitor();
+    refreshKugouTimelinePluginInstall();
+    applyInstallerKugouTimelinePluginRequest();
+    syncKugouTimelinePluginToMonitor();
     monitor.start(
-        [window = appMessageHwnd_] { PostMessageW(window, kMsgSmtcChanged, 0, 0); });
+        [window = appMessageHwnd_] { PostMessageW(window, kMsgSmtcChanged, 0, 0); },
+        [window = appMessageHwnd_] { PostMessageW(window, kMsgKugouTimelineStatus, 0, 0); });
     idle_.refreshHolidayCalendar(false);
     syncLyricEggFestival();
     idle_.refreshIdleQuote(false);
     idle_.refreshTickTickTasks();
     refreshIdleWelcome();
-    appVolume_.setChangedCallback(
-        [window = appMessageHwnd_] { PostMessageW(window, kMsgAppVolumeChanged, 0, 0); });
+    appVolume_.setChangedCallback([window = appMessageHwnd_, pending = appVolumeChangePending_] {
+        if (pending->exchange(true, std::memory_order_acq_rel))
+            return;
+        if (!PostMessageW(window, kMsgAppVolumeChanged, 0, 0))
+            pending->store(false, std::memory_order_release);
+    });
+    appVolume_.setTrackOthers(settings_.showOtherAppVolumes_);
+    pushAppVolume();
 
     runtime_log::writef(L"%s started, waiting for QQ Music, NetEase Music, Soda Music, Spotify or "
                         L"Salt Player...",

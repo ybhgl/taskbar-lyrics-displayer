@@ -1,5 +1,6 @@
 #pragma once
 #include "model/presentation_update.h"
+#include "model/display_types.h"
 #include "app/messages.h"
 #include "media/smtc_monitor.h"
 #include "lyric/cover_provider.h"
@@ -147,6 +148,7 @@ struct PlaybackState {
     AiTrackMatchState aiTrackMatch_;
     bool hasAlbumColor_ = false; // 当前曲目是否已提取到主色调（切歌后失效）
     COLORREF albumColor_ = RGB(49, 194, 124);
+    AlbumPalette albumPalette_{}; // 与 albumColor_ 同一次提取，仅 hasAlbumColor_ 为真时有效
     std::shared_ptr<const std::vector<uint8_t>>
         lastCover_; // 当前曲目有效封面（SMTC 优先，API 兜底）
     CoverSource lastCoverSource_ = CoverSource::None;

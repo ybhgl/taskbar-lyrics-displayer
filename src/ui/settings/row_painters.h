@@ -4,6 +4,7 @@
 #include "media/generic_smtc_filter.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/settings/artwork.h"
+#include "ui/settings/plugin_info.h"
 #include "ui/settings/row.h"
 #include "ui/settings/slider_editor.h"
 
@@ -40,6 +41,8 @@ struct RowPaintContext {
     // 分段选择器滑块动画：segmentPosition 以选项序号为单位，仅对 segmentMotionId 生效。
     int segmentMotionId = 0;
     float segmentPosition = 0.0f;
+    std::span<const SettingsPluginInfo> plugins;
+    std::span<const PlayerOpenRule> playerOpenRules;
 };
 
 // 行级悬停权重（不区分选项）与选项级悬停权重。
@@ -62,6 +65,8 @@ void drawModeGrid(fluent::FluentDialogSurface::Painter& painter, const RowPaintC
                   Row& row);
 void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
                  const Row& row);
+void drawPluginList(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
+                    const Row& row);
 void drawInfo(fluent::FluentDialogSurface::Painter& painter, const Row& row);
 
 } // namespace settings_ui::row_painters

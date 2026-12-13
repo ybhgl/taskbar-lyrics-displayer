@@ -47,11 +47,13 @@ void writeTimeline(Writer& writer, const smtc::TimelineSample& sample) {
     writer.i64(sample.positionMs);
     writer.i64(sample.durationMs);
     writer.i64(sample.anchorUtcMs);
+    writer.boolean(sample.settled);
 }
 
 bool readTimeline(Reader& reader, smtc::TimelineSample& sample) {
     return reader.boolean(sample.valid) && reader.i64(sample.positionMs) &&
-           reader.i64(sample.durationMs) && reader.i64(sample.anchorUtcMs);
+           reader.i64(sample.durationMs) && reader.i64(sample.anchorUtcMs) &&
+           reader.boolean(sample.settled);
 }
 
 void writeRules(Writer& writer, const std::vector<GenericSmtcAppRule>& rules) {
@@ -441,6 +443,32 @@ Writer encodeLog(const std::wstring& line) {
 
 bool decodeLog(const std::vector<uint8_t>& payload, std::wstring& line) {
     return decodeWhole(payload, [&](Reader& reader) { return reader.text(line); });
+}
+
+Writer encodeKugouTimelineConfig(const std::wstring& executablePath) {
+    Writer writer(MessageType::KugouTimelineConfig);
+    writer.text(executablePath);
+    return writer;
+}
+
+bool decodeKugouTimelineConfig(const std::vector<uint8_t>& payload, std::wstring& executablePath) {
+    return decodeWhole(payload, [&](Reader& reader) { return reader.text(executablePath); });
+}
+
+Writer encodeKugouTimelineStatus(KugouTimelineState state) {
+    Writer writer(MessageType::KugouTimelineStatus);
+    writer.u8(static_cast<uint8_t>(state));
+    return writer;
+}
+
+bool decodeKugouTimelineStatus(const std::vector<uint8_t>& payload, KugouTimelineState& state) {
+    return decodeWhole(payload, [&](Reader& reader) {
+        uint8_t value = 0;
+        if (!reader.u8(value) || value > static_cast<uint8_t>(KugouTimelineState::Failed))
+            return false;
+        state = static_cast<KugouTimelineState>(value);
+        return true;
+    });
 }
 
 bool writeFrame(HANDLE pipe, const std::vector<uint8_t>& frame) {

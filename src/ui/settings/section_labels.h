@@ -91,6 +91,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Vinyl;
     case kIdTaskbarContextMenu:
         return Kind::ContextMenu;
+    case kIdPetVisible:
+        return Kind::MusicNote;
     case kIdProgressBackground:
         return Kind::Progress;
     case kIdTaskbarBackground:
@@ -113,8 +115,6 @@ inline settings_icon::Kind iconForRow(int id) {
     case kIdEmbeddedMaxWidth:
     case kIdEmbeddedLength:
         return Kind::Width;
-    case kIdDockPetVisible:
-        return Kind::Pet;
     case kIdResourceDoubleClickLaunch:
         return Kind::QuickLaunch;
     case kIdResourceLaunchApp:
@@ -123,6 +123,26 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::FloatingBar;
     case kIdFloatingBarScale:
         return Kind::Scale;
+    case kIdFloatingBarSecondaryScale:
+        return Kind::Font;
+    case kIdFloatingBarSecondaryEffects:
+        return Kind::Glow;
+    case kIdFloatingPanelScale:
+        return Kind::Scale;
+    case kIdFloatingPanelLines:
+        return Kind::DoubleLine;
+    case kIdFloatingPanelControls:
+        return Kind::PlayCircle;
+    case kIdFloatingPanelArrangement:
+        return Kind::Order;
+    case kIdFloatingPanelFanCurvature:
+        return Kind::Metronome;
+    case kIdFloatingPanelTiltPreset:
+        return Kind::Cube;
+    case kIdFloatingPanelYaw:
+        return Kind::Position;
+    case kIdFloatingPanelPitch:
+        return Kind::Shapes;
     case kIdFloatingInvertBackground:
         return Kind::Invert;
     case kIdFloatingCapsuleOrientation:
@@ -175,6 +195,10 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Control;
     case kIdInlineControlDisplayMode:
         return Kind::Eye;
+    case kIdShowOtherAppVolumes:
+        return Kind::Apps;
+    case kIdFloatingCardLyricPanel:
+        return Kind::MusicNote;
     // 识别播放器
     case kIdGenericSmtcEnabled:
         return Kind::MediaSession;
@@ -185,6 +209,7 @@ inline settings_icon::Kind iconForRow(int id) {
     case kIdGenericSmtcApps:
     case kIdCustomLocalLyricsPlayers:
     case kIdAiTrackMatchFirstPlayers:
+    case kIdPlayerOpenRules:
         return Kind::Apps;
     // 频谱
     case kIdSpectrum:
@@ -218,6 +243,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::TextColor;
     case kIdSimulateWordByWord:
         return Kind::WordByWord;
+    case kIdConvertTraditionalChinese:
+        return Kind::Font;
     case kIdLyricEffectFirst:
         return Kind::Stardust;
     case kIdLyricEffectFirst + 1:
@@ -275,6 +302,7 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Search;
     // 切歌行为
     case kIdSongTransitionEnabled:
+    case kIdSongTransitionStyle:
         return Kind::Transition;
     case kIdSongToast:
         return Kind::Toast;
@@ -318,6 +346,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Sync;
     case kIdTickTickDisconnect:
         return Kind::Unplug;
+    case kIdPlugins:
+        return Kind::Connect;
     default:
         return Kind::None;
     }

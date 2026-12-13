@@ -50,13 +50,21 @@ void TextEditBuffer::moveCaret(size_t next, bool extend) {
 
 bool TextEditBuffer::replaceSelection(const std::wstring& inserted,
                                       const TextEditOptions& options) {
-    if (options.digitsOnly &&
-        inserted.find_first_not_of(L"0123456789") != std::wstring::npos) {
-        return false;
-    }
-
     const size_t start = selectionStart();
     const size_t end = selectionEnd();
+
+    if (options.digitsOnly) {
+        if (options.allowLeadingMinus) {
+            // 替换后的整段文本须为「可选的前导负号 + 数字」，负号不能出现在中间。
+            std::wstring candidate = text;
+            candidate.replace(start, end - start, inserted);
+            const size_t digitsFrom = !candidate.empty() && candidate.front() == L'-' ? 1 : 0;
+            if (candidate.find_first_not_of(L"0123456789", digitsFrom) != std::wstring::npos)
+                return false;
+        } else if (inserted.find_first_not_of(L"0123456789") != std::wstring::npos) {
+            return false;
+        }
+    }
 
     std::wstring accepted;
     if (options.decimalOnly) {

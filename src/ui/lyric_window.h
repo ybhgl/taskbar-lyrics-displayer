@@ -30,6 +30,7 @@ struct OverlayMediaInfo {
     std::shared_ptr<const std::vector<uint8_t>> thumbnail; // 专辑封面图片字节
     bool hasDominantColor = false;                         // 当前封面是否已提取到专辑主色
     COLORREF dominantColor = RGB(49, 194, 124);            // 媒体卡片动态背景使用的专辑主色
+    AlbumPalette albumPalette{};                           // 动态凝光调色板，与主色同时有效
     int64_t durationMs = 0;                                // 当前歌曲总时长；未知时为 0
     bool canPrev = false;
     bool canPlayPause = false;
@@ -39,6 +40,13 @@ struct OverlayMediaInfo {
     bool canSwitchSource = false;
     int repeatMode = 0;   // 播放模式：0 顺序播放、1 列表循环、2 单曲循环、3 随机播放
     bool playing = false;
+};
+
+// 媒体卡片歌词面板只消费行起始时间与原文，不复制逐字时间轴、翻译等字段。
+struct MediaPopupLyricLine {
+    int64_t ms = 0;
+    std::wstring text;
+    bool operator==(const MediaPopupLyricLine&) const = default;
 };
 
 // 频谱属于高频展示数据，不进入完整展示帧；TaskbarHost 与 AudioSpectrum 共用 12 段。
@@ -53,6 +61,9 @@ struct PlaybackPatch {
     int64_t lineSelectionPositionMs = 0;
     int currentLine = -1;
     bool playing = false;
+    // 主线程采样播放位置时的单调时钟（taskbar_detail::monotonicNowMs）；宿主按它推进进度，
+    // 补丁在宿主线程排队的时间不能让进度回退。
+    uint64_t positionSampledAtMs = 0;
 };
 
 // 高频频谱补丁不复制歌词、媒体信息或状态文字。
@@ -79,6 +90,8 @@ struct PresentationFrame {
     int64_t actualPositionMs = 0;
     int64_t lineSelectionPositionMs = 0;
     int currentLine = -1;
+    // 与 PlaybackPatch::positionSampledAtMs 含义相同。
+    uint64_t positionSampledAtMs = 0;
 
     bool visible = false;
     bool animateTransition = true;
@@ -105,6 +118,9 @@ public:
     // 应用音量：state 由宿主缓存展示；用户请求携带版本，回写沿用该版本。
     virtual void setAppVolume(const AppVolumeState& state) = 0;
     virtual void setAppVolumeCallback(std::function<void(AppVolumeRequest)> cb) = 0;
+    // 其他应用的音量（设置「音量控制显示其他应用」）；请求按应用分组键携带各自版本。
+    virtual void setAudioMixer(const AudioMixerState& state) = 0;
+    virtual void setOtherAppVolumeCallback(std::function<void(OtherAppVolumeRequest)> cb) = 0;
 
     virtual std::vector<LyricLine> lyrics() const = 0;
 

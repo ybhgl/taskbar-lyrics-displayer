@@ -34,7 +34,7 @@ struct CoverStackLayout {
 
 CoverStackLayout coverStackLayout(float coverX, float coverY, float coverSize, float progress);
 
-/// 管理呼吸光晕与叠放卡片的画刷；封面位图与裁剪仍由宿主绘制。
+/// 管理呼吸光晕、叠放卡片与进度环的绘制资源；封面位图与裁剪仍由宿主绘制。
 class TaskbarCoverEffectRenderer {
 public:
     void createBrushes(ID2D1DeviceContext* rt);
@@ -44,9 +44,26 @@ public:
                   COLORREF color, bool lightTheme) const;
     void drawStackBackCards(ID2D1DeviceContext* rt, const CoverStackLayout& layout, float radius,
                             COLORREF color, bool lightTheme) const;
+    /// 进度环沿封面外侧圆角方形描边，从顶部中点顺时针推进；只用于显示。
+    void drawProgressRing(ID2D1DeviceContext* rt, const D2D1_RECT_F& cover, float radius,
+                          float fraction, float dpiScale, COLORREF color, bool lightTheme);
+    /// 每次 render 开始时调用；本帧未画进度环时不再据其请求重绘。
+    void beginFrame() { progressRingDrawn_ = false; }
+    /// 上一帧画过进度环且当前进度已推进至少半个物理像素。
+    bool progressRingOutdated(float fraction) const;
 
 private:
+    bool rebuildProgressRing(ID2D1DeviceContext* rt, const D2D1_RECT_F& ring, float radius,
+                             float fraction);
+
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brush_;
+    Microsoft::WRL::ComPtr<ID2D1StrokeStyle> ringStroke_;
+    Microsoft::WRL::ComPtr<ID2D1PathGeometry> ringPath_;
+    D2D1_RECT_F ringRect_{};
+    float ringRadius_ = 0.0f;
+    float ringFraction_ = -1.0f;
+    float ringPerimeterPx_ = 0.0f;
+    bool progressRingDrawn_ = false;
 };
 
 } // namespace taskbar_detail

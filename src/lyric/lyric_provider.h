@@ -100,9 +100,17 @@ public:
     LyricProvider(const LyricProvider&) = delete;
     LyricProvider& operator=(const LyricProvider&) = delete;
 
-    // 默认／优先在线／优先本地用于 QQ 音乐；Spotify、椒盐音乐与 Generic 使用各自的
-    // 带专辑曲目键走通用在线多源路径，不读取 QQ 本地歌词索引。
-    enum class RequestSource { Default, PreferOnline, PreferLocal, Spotify, SaltPlayer, Generic };
+    // 默认／优先在线／优先本地用于 QQ 音乐；Spotify、椒盐音乐、酷狗音乐与 Generic 使用各自的
+    // 带专辑曲目键走通用在线多源路径，不读取 QQ 本地歌词索引（酷狗音乐沿用 Generic 曲目键）。
+    enum class RequestSource {
+        Default,
+        PreferOnline,
+        PreferLocal,
+        Spotify,
+        SaltPlayer,
+        KuGou,
+        Generic
+    };
 
     // 跨播放器通用的本地/在线顺序偏好，用于单曲手动切换。
     enum class OrderPreference { Default, PreferOnline, PreferLocal };

@@ -69,6 +69,10 @@ inline constexpr float kMediaPetLaneTopDip = 60.0f;
 inline constexpr float kMediaPetLaneHeightDip = 48.0f;
 inline constexpr float kMediaTextRightReserveDip =
     kPopupTextRightPaddingDip + kMediaPetZoneWidthDip + 8.0f;
+// 关闭伴听宠物后标题/歌手延伸到卡片右侧留白处。
+inline constexpr float mediaTextRightReserveDip(bool petVisible) {
+    return petVisible ? kMediaTextRightReserveDip : kPopupTextRightPaddingDip;
+}
 
 enum class IdleQuickTab { QuickStart, TodayTasks };
 } // namespace media_popup_detail

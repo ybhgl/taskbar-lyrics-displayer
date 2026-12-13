@@ -1,6 +1,7 @@
 #include "media/smtc_monitor.h"
 #include "media/player_source.h"
 
+#include "media/smtc/kugou_smtc_adapter.h"
 #include "media/smtc/netease_smtc_adapter.h"
 #include "media/smtc/qq_music_smtc_adapter.h"
 #include "media/smtc/sampled_smtc_adapter.h"
@@ -8,6 +9,7 @@
 #include "media/smtc_host_process.h"
 #include "media/smtc_ipc.h"
 #include "logging/runtime_logger.h"
+#include "logging/ui_timing.h"
 
 #include <algorithm>
 #include <cwchar>
@@ -75,6 +77,7 @@ struct SmtcMonitor::Impl {
     SmtcSnapshot snap;
     SmtcSourceSelection sourceSelection;
     SmtcMonitor::ChangeCallback onChange;
+    SmtcMonitor::ChangeCallback onKugouTimelineStatus;
 
     // 新播放器只需实现一个适配器并在这里注册，监控器本身不再增加播放器分支。
     std::vector<std::unique_ptr<smtc::SmtcPlayerAdapter>> adapters;
@@ -89,11 +92,18 @@ struct SmtcMonitor::Impl {
     GenericSmtcFilterConfig genericFilter;
     std::vector<std::wstring> observedGenericSourceIds;
 
+    // 插件路径在持锁期间编码发送，保证子进程按调用顺序收到最新配置。
+    mutable std::mutex kugouTimelineMtx;
+    std::wstring kugouTimelinePath;
+    KugouTimelineState kugouTimelineState = KugouTimelineState::Disabled;
+
     std::wstring thumbCacheKey_;
     std::shared_ptr<const std::vector<uint8_t>> thumbCache_;
     uint64_t thumbnailGeneration = 0;
     bool thumbnailPending = false;
     int64_t thumbnailRetryAtMs = 0;
+    // 同曲属性刷新后需要重新读取封面；读回前保留已缓存的封面。
+    bool thumbnailRefresh_ = false;
     std::wstring thumbnailRequestTitle_;
     int64_t sampledPositionMs = 0;
     int64_t sampledDurationMs = 0;
@@ -111,6 +121,7 @@ struct SmtcMonitor::Impl {
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::Soda));
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::Spotify));
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::SaltPlayer));
+        adapters.emplace_back(std::make_unique<smtc::KugouSmtcAdapter>());
         adapters.emplace_back(std::make_unique<smtc::SampledSmtcAdapter>(SmtcPlayerType::Generic));
     }
 
@@ -145,6 +156,7 @@ struct SmtcMonitor::Impl {
         snap.sessionGeneration = generation;
         thumbCacheKey_.clear();
         thumbCache_.reset();
+        thumbnailRefresh_ = false;
         ++thumbnailGeneration;
         thumbnailPending = false;
         thumbnailRetryAtMs = 0;
@@ -164,6 +176,12 @@ struct SmtcMonitor::Impl {
     void sendFilterConfig() {
         std::lock_guard<std::mutex> lk(filterMtx);
         auto message = smtc_ipc::encodeFilterConfig(genericFilter);
+        host.send(message);
+    }
+
+    void sendKugouTimelineConfig() {
+        std::lock_guard<std::mutex> lk(kugouTimelineMtx);
+        auto message = smtc_ipc::encodeKugouTimelineConfig(kugouTimelinePath);
         host.send(message);
     }
 
@@ -187,6 +205,8 @@ struct SmtcMonitor::Impl {
             auto message = smtc_ipc::encodeSelectSource(preferred);
             host.send(message);
         }
+        // 插件配置先于过滤配置到达：子进程收到过滤配置后才开始选择会话。
+        sendKugouTimelineConfig();
         sendFilterConfig();
     }
 
@@ -257,6 +277,20 @@ struct SmtcMonitor::Impl {
             if (!smtc_ipc::decodeLog(payload, line))
                 return false;
             runtime_log::writef(L"%s", line.c_str());
+            return true;
+        }
+        case MessageType::KugouTimelineStatus: {
+            KugouTimelineState state = KugouTimelineState::Disabled;
+            if (!smtc_ipc::decodeKugouTimelineStatus(payload, state))
+                return false;
+            bool changed = false;
+            {
+                std::lock_guard<std::mutex> lk(kugouTimelineMtx);
+                changed = kugouTimelineState != state;
+                kugouTimelineState = state;
+            }
+            if (changed && onKugouTimelineStatus)
+                onKugouTimelineStatus();
             return true;
         }
         default:
@@ -476,11 +510,18 @@ struct SmtcMonitor::Impl {
                 }
 
                 const std::wstring key = thumbnailKey(next);
-                // 歌名可能先更新，封面稍后通过同曲目的属性事件补齐。
-                // 属性更新也必须开启新读取代次，不能因已缓存图片而永久跳过。
-                if (key != thumbCacheKey_ || report.mediaPropertiesChanged) {
+                if (key != thumbCacheKey_) {
                     thumbCacheKey_ = key;
                     thumbCache_.reset();
+                    thumbnailRefresh_ = false;
+                    ++thumbnailGeneration;
+                    thumbnailPending = false;
+                    thumbnailRetryAtMs = 0;
+                } else if (report.mediaPropertiesChanged) {
+                    // 歌名可能先更新，封面稍后通过同曲目的属性事件补齐，属性更新必须开启新读取代次。
+                    // QQ 音乐约每分钟重发一次同曲属性：读回前保留已显示的封面，避免快照短暂变为
+                    // 无封面；读回的图片与缓存相同时沿用原对象，不触发展示更新。
+                    thumbnailRefresh_ = true;
                     ++thumbnailGeneration;
                     thumbnailPending = false;
                     thumbnailRetryAtMs = 0;
@@ -503,8 +544,8 @@ struct SmtcMonitor::Impl {
                     runtime_log::writef(L"[smtc] play-mode=%d (0 顺序/1 列表/2 单曲/3 随机)",
                                         next.playMode());
                 snap = std::move(next);
-                if (report.metadataRead && !thumbCache_ && !thumbnailPending &&
-                    smtc::nowUtcMs() >= thumbnailRetryAtMs) {
+                if (report.metadataRead && (!thumbCache_ || thumbnailRefresh_) &&
+                    !thumbnailPending && smtc::nowUtcMs() >= thumbnailRetryAtMs) {
                     needThumbnailCheck = true;
                     thumbnailPending = true;
                     thumbnailRequestTitle_ = snap.title;
@@ -537,12 +578,16 @@ struct SmtcMonitor::Impl {
     void applyThumbnail(const smtc_ipc::ThumbnailResult& result) {
         if (result.outcome == smtc_ipc::ThumbnailOutcome::Missing) {
             std::lock_guard<std::mutex> lk(mtx);
-            if (thumbnailGeneration == result.generation)
+            if (thumbnailGeneration == result.generation) {
                 thumbnailPending = false;
+                // 同曲刷新时会话暂未提供封面：保留已显示的封面，不再反复请求。
+                thumbnailRefresh_ = false;
+            }
             return;
         }
         const size_t bytes = result.bytes ? result.bytes->size() : 0;
         bool changed = false;
+        bool unchanged = false;
         uint64_t currentGeneration = 0;
         std::wstring title;
         {
@@ -553,9 +598,14 @@ struct SmtcMonitor::Impl {
                 thumbnailPending = false;
                 thumbnailRetryAtMs = smtc::nowUtcMs() + 1000;
                 if (result.bytes) {
-                    thumbCache_ = result.bytes;
-                    snap.thumbnail = thumbCache_;
-                    changed = true;
+                    thumbnailRefresh_ = false;
+                    if (thumbCache_ && *thumbCache_ == *result.bytes) {
+                        unchanged = true;
+                    } else {
+                        thumbCache_ = result.bytes;
+                        snap.thumbnail = thumbCache_;
+                        changed = true;
+                    }
                 }
             }
         }
@@ -569,10 +619,10 @@ struct SmtcMonitor::Impl {
         } else {
             runtime_log::writef(
                 L"[cover][smtc] %s sequence=%llu generation=%llu title=\"%s\" bytes=%zu retry-after=%dms",
-                changed ? L"read-committed" : L"retry-scheduled",
+                changed ? L"read-committed" : unchanged ? L"read-unchanged" : L"retry-scheduled",
                 static_cast<unsigned long long>(result.sequence),
                 static_cast<unsigned long long>(result.generation), title.c_str(), bytes,
-                changed ? 0 : 1000);
+                changed || unchanged ? 0 : 1000);
         }
         if (changed)
             notify();
@@ -679,9 +729,10 @@ struct SmtcMonitor::Impl {
 SmtcMonitor::SmtcMonitor() : impl_(std::make_unique<Impl>()) {}
 SmtcMonitor::~SmtcMonitor() = default;
 
-void SmtcMonitor::start(ChangeCallback onChange) {
+void SmtcMonitor::start(ChangeCallback onChange, ChangeCallback onKugouTimelineStatus) {
     writeSmtcControlLog(L"phase=monitor-start");
     impl_->onChange = std::move(onChange);
+    impl_->onKugouTimelineStatus = std::move(onKugouTimelineStatus);
     SmtcHostProcess::Callbacks callbacks;
     callbacks.onLaunched = [impl = impl_.get()] { impl->onHostLaunched(); };
     callbacks.onMessage = [impl = impl_.get()](smtc_ipc::MessageType type,
@@ -710,6 +761,20 @@ void SmtcMonitor::setGenericSmtcEnabled(bool enabled) {
 std::vector<std::wstring> SmtcMonitor::observedGenericSources() const {
     std::lock_guard<std::mutex> lk(impl_->filterMtx);
     return impl_->observedGenericSourceIds;
+}
+
+void SmtcMonitor::setKugouTimelinePlugin(std::wstring executablePath) {
+    std::lock_guard<std::mutex> lk(impl_->kugouTimelineMtx);
+    if (impl_->kugouTimelinePath == executablePath)
+        return;
+    impl_->kugouTimelinePath = std::move(executablePath);
+    auto message = smtc_ipc::encodeKugouTimelineConfig(impl_->kugouTimelinePath);
+    impl_->host.send(message);
+}
+
+KugouTimelineState SmtcMonitor::kugouTimelineState() const {
+    std::lock_guard<std::mutex> lk(impl_->kugouTimelineMtx);
+    return impl_->kugouTimelineState;
 }
 
 SmtcSourceSelection SmtcMonitor::sourceSelection() const {
@@ -741,6 +806,7 @@ SmtcSnapshot SmtcMonitor::snapshot() const {
     std::lock_guard<std::mutex> lk(impl_->mtx);
     SmtcSnapshot source = impl_->snap;
     source.canSwitchSource = impl_->sourceSelection.available.size() > 1;
+    source.sampledAtMs = runtime_log::uiTimeMs();
     if (!source.sessionAlive)
         return source;
     if (auto* adapter = impl_->adapterFor(source.player))

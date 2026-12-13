@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <cwchar>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -334,15 +335,53 @@ std::vector<DWORD> findProcessIds(const std::wstring& processName) {
     return result;
 }
 
-std::wstring uniqueProcessImagePath(const std::vector<DWORD>& processIds) {
-    std::wstring path;
-    for (DWORD pid : processIds) {
-        auto candidate = processImagePath(pid);
-        if (candidate.empty() || (!path.empty() && _wcsicmp(path.c_str(), candidate.c_str()) != 0))
-            return {};
-        path = std::move(candidate);
+struct ProcessImageGroup {
+    std::wstring imagePath;
+    std::vector<DWORD> processIds;
+    bool hasRootProcess = false; // 含有父进程不是同名进程的进程，即用户启动的主进程
+};
+
+// 同名进程可能来自不同路径：酷狗等 CEF 播放器的主进程位于安装目录，渲染、GPU 等子进程位于
+// 版本目录。按可执行文件路径分组，含主进程的分组排在前面。
+std::vector<ProcessImageGroup> groupProcessesByImagePath(const std::wstring& processName) {
+    std::vector<ProcessImageGroup> groups;
+    if (processName.empty())
+        return groups;
+    HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snapshot == INVALID_HANDLE_VALUE)
+        return groups;
+    std::vector<std::pair<DWORD, DWORD>> processes;
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    if (Process32FirstW(snapshot, &entry)) {
+        do {
+            if (_wcsicmp(entry.szExeFile, processName.c_str()) == 0)
+                processes.emplace_back(entry.th32ProcessID, entry.th32ParentProcessID);
+        } while (Process32NextW(snapshot, &entry));
     }
-    return path;
+    CloseHandle(snapshot);
+
+    for (const auto& [pid, parent] : processes) {
+        auto path = processImagePath(pid);
+        if (path.empty())
+            continue;
+        const bool root = std::none_of(processes.begin(), processes.end(),
+                                       [parent = parent](const auto& process) {
+                                           return process.first == parent;
+                                       });
+        auto group = std::find_if(groups.begin(), groups.end(), [&](const auto& existing) {
+            return _wcsicmp(existing.imagePath.c_str(), path.c_str()) == 0;
+        });
+        if (group == groups.end()) {
+            groups.push_back({std::move(path), {}, false});
+            group = std::prev(groups.end());
+        }
+        group->processIds.push_back(pid);
+        group->hasRootProcess = group->hasRootProcess || root;
+    }
+    std::stable_partition(groups.begin(), groups.end(),
+                          [](const auto& group) { return group.hasRootProcess; });
+    return groups;
 }
 
 std::wstring fullPath(const std::wstring& path) {
@@ -1044,17 +1083,15 @@ AppLaunchResult launchSourceApp(const std::wstring& sourceAppUserModelId) {
 
     std::vector<std::wstring> imagePaths;
     for (const auto& candidate : candidates) {
-        const auto processIds = findProcessIds(candidate);
-        auto imagePath = uniqueProcessImagePath(processIds);
-        if (imagePath.empty())
-            continue;
-        if (const auto result = activateExistingWindow(processIds, imagePath))
-            return *result;
-        imagePaths.push_back(std::move(imagePath));
+        for (auto& group : groupProcessesByImagePath(candidate)) {
+            if (const auto result = activateExistingWindow(group.processIds, group.imagePath))
+                return *result;
+            imagePaths.push_back(std::move(group.imagePath));
+        }
     }
 
     // 当前桌面播放器的 SMTC 来源通常是 *.exe；如果找不到可激活的已有窗口，
-    // 再使用已运行进程的真实路径启动/唤醒单实例程序。
+    // 再使用已运行进程的真实路径启动/唤醒单实例程序；含主进程的路径优先。
     for (const auto& path : imagePaths) {
         if (executePath(path))
             return AppLaunchResult::LaunchRequested;

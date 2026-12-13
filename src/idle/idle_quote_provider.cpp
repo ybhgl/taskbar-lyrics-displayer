@@ -1,6 +1,8 @@
 #include "idle_quote_provider.h"
 
 #include "logging/runtime_logger.h"
+#include "util/background_threads.h"
+#include "util/text_encoding.h"
 
 #include <curl/curl.h>
 #include <nlohmann/json.hpp>
@@ -8,9 +10,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <mutex>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -22,28 +22,8 @@ constexpr char kUserAgent[] =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
 
-std::string toUtf8(const std::wstring& value) {
-    if (value.empty())
-        return {};
-    const int length = WideCharToMultiByte(CP_UTF8, 0, value.data(),
-                                           static_cast<int>(value.size()), nullptr, 0,
-                                           nullptr, nullptr);
-    std::string result(static_cast<size_t>(length), '\0');
-    WideCharToMultiByte(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(),
-                        length, nullptr, nullptr);
-    return result;
-}
-
-std::wstring toWide(const std::string& value) {
-    if (value.empty())
-        return {};
-    const int length = MultiByteToWideChar(CP_UTF8, 0, value.data(),
-                                           static_cast<int>(value.size()), nullptr, 0);
-    std::wstring result(static_cast<size_t>(length), L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, value.data(), static_cast<int>(value.size()), result.data(),
-                        length);
-    return result;
-}
+using text_encoding::toUtf8;
+using text_encoding::toWide;
 
 size_t curlWrite(char* data, size_t size, size_t count, void* userdata) {
     auto* output = static_cast<std::string*>(userdata);
@@ -255,31 +235,12 @@ HolidayCalendarResult requestHolidayYear(int year, std::atomic<bool>& shutdown) 
 } // namespace
 
 struct IdleQuoteProvider::Impl {
-    struct Worker {
-        std::thread thread;
-        std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
-    };
-
     std::atomic<bool> shutdown{false};
-    std::mutex mutex;
-    std::vector<Worker> workers;
+    BackgroundThreads threads;
 
     ~Impl() {
         shutdown.store(true);
-        for (auto& worker : workers) {
-            if (worker.thread.joinable())
-                worker.thread.join();
-        }
-    }
-
-    void sweepFinished() {
-        std::erase_if(workers, [](Worker& worker) {
-            if (!worker.done->load())
-                return false;
-            if (worker.thread.joinable())
-                worker.thread.join();
-            return true;
-        });
+        threads.stopAndJoin();
     }
 };
 
@@ -292,14 +253,8 @@ IdleQuoteProvider::~IdleQuoteProvider() = default;
 void IdleQuoteProvider::requestAsync(IdleQuoteSource source, const std::wstring& token,
                                      ReadyCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, source, token, cb = std::move(cb), done]() mutable {
-        struct DoneFlag {
-            std::shared_ptr<std::atomic<bool>> value;
-            ~DoneFlag() { value->store(true); }
-        } doneFlag{done};
-
+    impl->threads.start([impl, source, token, cb = std::move(cb)](
+                            const std::atomic<bool>&) mutable {
         IdleQuoteResult result = requestQuote(source, token, impl->shutdown);
         const wchar_t* sourceName = source == IdleQuoteSource::Jinrishici ? L"jinrishici"
                                     : source == IdleQuoteSource::Netease   ? L"netease"
@@ -309,30 +264,15 @@ void IdleQuoteProvider::requestAsync(IdleQuoteSource source, const std::wstring&
         if (!impl->shutdown.load() && cb)
             cb(std::move(result));
     });
-
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }
 
 void IdleQuoteProvider::requestHolidayYearAsync(int year, HolidayReadyCallback cb) {
     Impl* impl = impl_.get();
-    Impl::Worker worker;
-    auto done = worker.done;
-    worker.thread = std::thread([impl, year, cb = std::move(cb), done]() mutable {
-        struct DoneFlag {
-            std::shared_ptr<std::atomic<bool>> value;
-            ~DoneFlag() { value->store(true); }
-        } doneFlag{done};
-
+    impl->threads.start([impl, year, cb = std::move(cb)](const std::atomic<bool>&) mutable {
         HolidayCalendarResult result = requestHolidayYear(year, impl->shutdown);
         runtime_log::writef(L"[holiday] year=%d result=%s", year,
                             result.ok ? L"success" : L"failed");
         if (!impl->shutdown.load() && cb)
             cb(std::move(result));
     });
-
-    std::lock_guard<std::mutex> lock(impl_->mutex);
-    impl_->sweepFinished();
-    impl_->workers.push_back(std::move(worker));
 }

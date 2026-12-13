@@ -12,7 +12,7 @@ public:
     ~BitmapRenderer();
 
     bool initialize();
-    void setDpi(UINT dpi);
+    void setWindowDpi(HWND hwnd, UINT dpi);
 
     ID2D1DCRenderTarget* renderTarget();
     ID2D1Factory* d2d() const;
@@ -50,5 +50,6 @@ private:
     int bmpW_ = 0;
     int bmpH_ = 0;
     UINT dpi_ = 96;
+    HMONITOR textMonitor_ = nullptr;
     bool rtBound_ = false;
 };

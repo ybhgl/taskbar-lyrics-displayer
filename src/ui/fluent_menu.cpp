@@ -296,7 +296,7 @@ struct MenuWnd {
         if (!renderer.initialize())
             return;
         UINT dpi = GetDpiForWindow(hwnd);
-        renderer.setDpi(dpi);
+        renderer.setWindowDpi(hwnd, dpi);
         auto* rt = renderer.renderTarget();
         if (!rt)
             return;

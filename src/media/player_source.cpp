@@ -19,6 +19,9 @@ constexpr const wchar_t* kSpotifyProcesses[] = {L"Spotify.exe"};
 // 由 isSaltPlayerPackageSession 按前后缀匹配；Steam 版等非打包版本直接以进程名作为会话标识。
 constexpr const wchar_t* kSaltSessionIds[] = {L"Salt Player for Windows.exe"};
 constexpr const wchar_t* kSaltProcesses[] = {L"Salt Player for Windows.exe"};
+// 酷狗音乐为 CEF 多进程结构，所有进程同名；会话标识固定为 kugou。
+constexpr const wchar_t* kKugouSessionIds[] = {L"kugou"};
+constexpr const wchar_t* kKugouProcesses[] = {L"KuGou.exe"};
 
 constexpr Definition kDefinitions[] = {
     {SmtcPlayerType::QQMusic, L"QQ音乐", kQqSessionIds, false, kQqProcesses},
@@ -26,6 +29,7 @@ constexpr Definition kDefinitions[] = {
     {SmtcPlayerType::Soda, L"汽水音乐", kSodaSessionIds, false, kSodaProcesses},
     {SmtcPlayerType::Spotify, L"Spotify", kSpotifySessionIds, true, kSpotifyProcesses},
     {SmtcPlayerType::SaltPlayer, L"椒盐音乐", kSaltSessionIds, true, kSaltProcesses},
+    {SmtcPlayerType::KuGou, L"酷狗音乐", kKugouSessionIds, true, kKugouProcesses},
 };
 
 bool isSpotifyPackageSession(std::wstring_view sessionId) noexcept {

@@ -55,6 +55,7 @@ inline constexpr float idleHeader = 13.0f;
 inline constexpr float idleQuote = 15.0f;
 inline constexpr float idleSource = 12.0f;
 inline constexpr float idleApp = 11.5f;
+inline constexpr float lyric = 13.0f;
 } // namespace mediaPopup
 
 namespace songToast {

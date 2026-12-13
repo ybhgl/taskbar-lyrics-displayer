@@ -10,48 +10,80 @@
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
+#include <cwctype>
 #include <mutex>
 #include <utility>
 #include <vector>
 
 namespace {
 
-// 判断进程 ID 是否匹配目标可执行文件名列表或 UWP/MSIX PackageFamilyName（均不区分大小写）。
-bool isTargetProcess(DWORD pid, const AudioSessionTarget& target) {
-    if (target.empty())
-        return false;
+// 会话所属进程的可执行文件完整路径与 UWP/MSIX PackageFamilyName（无法读取时为空）。
+struct ProcessIdentity {
+    std::wstring path;
+    std::wstring packageFamilyName;
+};
+
+ProcessIdentity readProcessIdentity(DWORD pid) {
+    ProcessIdentity identity;
     HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
     if (!process)
-        return false;
-
-    bool matched = false;
-    if (!target.processNames.empty()) {
-        wchar_t path[MAX_PATH]{};
-        DWORD length = static_cast<DWORD>(sizeof(path) / sizeof(path[0]));
-        if (QueryFullProcessImageNameW(process, 0, path, &length) != FALSE) {
-            const wchar_t* name = wcsrchr(path, L'\\');
-            const wchar_t* baseName = name ? name + 1 : path;
-            for (const auto& candidate : target.processNames) {
-                if (_wcsicmp(baseName, candidate.c_str()) == 0) {
-                    matched = true;
-                    break;
-                }
-            }
-        }
-    }
-    if (!matched && !target.packageFamilyName.empty()) {
-        wchar_t family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1]{};
-        UINT32 length = static_cast<UINT32>(_countof(family));
-        if (GetPackageFamilyName(process, &length, family) == ERROR_SUCCESS &&
-            _wcsicmp(family, target.packageFamilyName.c_str()) == 0) {
-            matched = true;
-        }
-    }
+        return identity;
+    wchar_t path[MAX_PATH]{};
+    DWORD pathLength = static_cast<DWORD>(_countof(path));
+    if (QueryFullProcessImageNameW(process, 0, path, &pathLength) != FALSE)
+        identity.path.assign(path, pathLength);
+    wchar_t family[PACKAGE_FAMILY_NAME_MAX_LENGTH + 1]{};
+    UINT32 familyLength = static_cast<UINT32>(_countof(family));
+    if (GetPackageFamilyName(process, &familyLength, family) == ERROR_SUCCESS)
+        identity.packageFamilyName = family;
     CloseHandle(process);
-    return matched;
+    return identity;
 }
 
-// 音频会话事件：音量/静音变化和会话过期都通知上层刷新。
+// 判断进程是否匹配目标可执行文件名列表或 UWP/MSIX PackageFamilyName（均不区分大小写）。
+bool matchesTarget(const ProcessIdentity& identity, const AudioSessionTarget& target) {
+    if (target.empty())
+        return false;
+    if (!identity.path.empty()) {
+        const size_t slash = identity.path.find_last_of(L'\\');
+        const wchar_t* baseName =
+            identity.path.c_str() + (slash == std::wstring::npos ? 0 : slash + 1);
+        for (const auto& candidate : target.processNames) {
+            if (_wcsicmp(baseName, candidate.c_str()) == 0)
+                return true;
+        }
+    }
+    return !target.packageFamilyName.empty() && !identity.packageFamilyName.empty() &&
+           _wcsicmp(identity.packageFamilyName.c_str(), target.packageFamilyName.c_str()) == 0;
+}
+
+// 其他应用的分组键：打包应用按包族合并，桌面应用按可执行文件完整路径合并（不区分大小写）。
+std::wstring otherGroupKey(const ProcessIdentity& identity, DWORD pid) {
+    std::wstring key;
+    if (!identity.packageFamilyName.empty())
+        key = L"package:" + identity.packageFamilyName;
+    else if (!identity.path.empty())
+        key = identity.path;
+    else
+        key = L"pid:" + std::to_wstring(pid);
+    for (auto& ch : key)
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    return key;
+}
+
+// 会话自报的展示名；以 @ 开头的资源引用（通常属于系统组件）不作为展示名。
+std::wstring sessionDisplayName(IAudioSessionControl* control) {
+    std::wstring name;
+    LPWSTR raw = nullptr;
+    if (SUCCEEDED(control->GetDisplayName(&raw)) && raw) {
+        if (raw[0] != L'\0' && raw[0] != L'@')
+            name = raw;
+        CoTaskMemFree(raw);
+    }
+    return name;
+}
+
+// 音频会话事件：音量/静音、活跃状态变化与会话断开都通知上层刷新。
 class SessionEventsSink : public IAudioSessionEvents {
 public:
     explicit SessionEventsSink(std::function<void()> onChanged)
@@ -82,8 +114,9 @@ public:
         return S_OK;
     }
     STDMETHODIMP OnGroupingParamChanged(LPCGUID, LPCGUID) override { return S_OK; }
-    STDMETHODIMP OnStateChanged(AudioSessionState state) override {
-        if (state == AudioSessionStateExpired && onChanged_)
+    // 活跃/非活跃切换用于其他应用的发声状态，过期用于移除会话。
+    STDMETHODIMP OnStateChanged(AudioSessionState) override {
+        if (onChanged_)
             onChanged_();
         return S_OK;
     }
@@ -211,6 +244,10 @@ struct AppVolumeController::Impl {
         ISimpleAudioVolume* volume = nullptr;
         SessionEventsSink* sink = nullptr;       // 我们持有 1 个引用
         std::wstring instanceId;
+        // 以下仅其他应用的会话使用
+        std::wstring key;
+        std::wstring exePath;
+        std::wstring displayName;
     };
 
     struct PendingSession {
@@ -219,6 +256,7 @@ struct AppVolumeController::Impl {
     };
 
     AudioSessionTarget target;
+    bool trackOthers = false;
     ChangedCallback onChanged;
 
     IMMDeviceEnumerator* devices = nullptr;
@@ -232,7 +270,9 @@ struct AppVolumeController::Impl {
     std::atomic<uint64_t> endpointGeneration{1};
     std::mutex pendingMutex;
     std::vector<PendingSession> pendingSessions;
-    std::vector<SessionEntry> sessions;
+    std::vector<SessionEntry> sessions; // 目标应用的会话
+    std::vector<SessionEntry> others;   // 其他应用的会话（仅 trackOthers 时维护）
+    bool sessionsEnumerated = false;    // sessions 与 others 已按当前 manager 枚举
 
     ~Impl() {
         endpointGeneration.fetch_add(1, std::memory_order_acq_rel);
@@ -301,6 +341,7 @@ struct AppVolumeController::Impl {
         endpointGeneration.fetch_add(1, std::memory_order_acq_rel);
         clearPendingSessions();
         clearSessions();
+        sessionsEnumerated = false;
         unregisterSessionNotification();
         if (manager) {
             manager->Release();
@@ -390,8 +431,8 @@ struct AppVolumeController::Impl {
         }
     }
 
-    void clearSessions() {
-        for (auto& entry : sessions) {
+    static void releaseEntries(std::vector<SessionEntry>& entries) {
+        for (auto& entry : entries) {
             if (entry.control && entry.sink)
                 entry.control->UnregisterAudioSessionNotification(entry.sink);
             if (entry.sink)
@@ -401,18 +442,26 @@ struct AppVolumeController::Impl {
             if (entry.control)
                 entry.control->Release();
         }
-        sessions.clear();
+        entries.clear();
+    }
+
+    void clearSessions() {
+        releaseEntries(sessions);
+        releaseEntries(others);
     }
 
     bool hasSessionInstance(const std::wstring& instanceId) const {
         if (instanceId.empty())
             return false;
-        return std::any_of(sessions.begin(), sessions.end(), [&](const SessionEntry& entry) {
+        const auto sameInstance = [&](const SessionEntry& entry) {
             return entry.instanceId == instanceId;
-        });
+        };
+        return std::any_of(sessions.begin(), sessions.end(), sameInstance) ||
+               std::any_of(others.begin(), others.end(), sameInstance);
     }
 
-    // 接管一个由枚举器或 OnSessionCreated 转交的会话引用；不匹配或重复时释放它。
+    // 接管一个由枚举器或 OnSessionCreated 转交的会话引用；不需要或重复时释放它。
+    // 目标应用的会话进入 sessions；开启 trackOthers 时，其余非系统声音、非本进程的会话进入 others。
     void addSession(IAudioSessionControl* control) {
         if (!control)
             return;
@@ -423,17 +472,25 @@ struct AppVolumeController::Impl {
         ISimpleAudioVolume* volume = nullptr;
         std::wstring instanceId;
         LPWSTR rawInstanceId = nullptr;
-        const bool matched =
+        ProcessIdentity identity;
+        bool isTarget = false;
+        bool usable =
             SUCCEEDED(control->GetState(&state)) && state != AudioSessionStateExpired &&
             SUCCEEDED(control->QueryInterface(__uuidof(IAudioSessionControl2),
                                               reinterpret_cast<void**>(&control2))) &&
-            control2 && SUCCEEDED(control2->GetProcessId(&pid)) && pid != 0 &&
-            isTargetProcess(pid, target) &&
-            SUCCEEDED(control->QueryInterface(__uuidof(ISimpleAudioVolume),
-                                              reinterpret_cast<void**>(&volume))) &&
-            volume;
+            control2 && SUCCEEDED(control2->GetProcessId(&pid)) && pid != 0;
+        if (usable) {
+            identity = readProcessIdentity(pid);
+            isTarget = matchesTarget(identity, target);
+            usable = isTarget || (trackOthers && pid != GetCurrentProcessId() &&
+                                  control2->IsSystemSoundsSession() != S_OK);
+        }
+        if (usable)
+            usable = SUCCEEDED(control->QueryInterface(__uuidof(ISimpleAudioVolume),
+                                                       reinterpret_cast<void**>(&volume))) &&
+                     volume;
 
-        if (matched && control2 &&
+        if (usable && control2 &&
             SUCCEEDED(control2->GetSessionInstanceIdentifier(&rawInstanceId)) &&
             rawInstanceId) {
             instanceId = rawInstanceId;
@@ -441,11 +498,16 @@ struct AppVolumeController::Impl {
             rawInstanceId = nullptr;
         }
 
-        if (matched && !hasSessionInstance(instanceId)) {
+        if (usable && !hasSessionInstance(instanceId)) {
             SessionEntry entry;
             entry.control = control;
             entry.volume = volume;
             entry.instanceId = std::move(instanceId);
+            if (!isTarget) {
+                entry.key = otherGroupKey(identity, pid);
+                entry.exePath = identity.path;
+                entry.displayName = sessionDisplayName(control);
+            }
             if (onChanged) {
                 entry.sink = new SessionEventsSink(onChanged);
                 if (FAILED(control->RegisterAudioSessionNotification(entry.sink))) {
@@ -453,7 +515,7 @@ struct AppVolumeController::Impl {
                     entry.sink = nullptr;
                 }
             }
-            sessions.push_back(entry);
+            (isTarget ? sessions : others).push_back(std::move(entry));
         } else {
             if (volume)
                 volume->Release();
@@ -463,10 +525,12 @@ struct AppVolumeController::Impl {
             control2->Release();
     }
 
-    // 重新枚举默认输出设备上与目标进程名或包族匹配的未过期会话（可跨多个进程）。
+    // 重新枚举默认输出设备上与目标进程名或包族匹配的未过期会话（可跨多个进程），
+    // 开启 trackOthers 时一并重建其他应用的会话。
     void refreshSessions() {
         clearSessions();
-        if (target.empty()) {
+        sessionsEnumerated = false;
+        if (target.empty() && !trackOthers) {
             clearPendingSessions();
             return;
         }
@@ -492,6 +556,7 @@ struct AppVolumeController::Impl {
                 addSession(control);
         }
         enumerator->Release();
+        sessionsEnumerated = true;
 
         auto pending = takePendingSessions();
         const uint64_t generation = endpointGeneration.load(std::memory_order_acquire);
@@ -504,18 +569,27 @@ struct AppVolumeController::Impl {
         }
     }
 
-    // 默认设备、待接管会话变化，或缓存中有会话已过期时重建。
-    void ensureSessionsFresh() {
-        bool stale = !ensureManager() || sessions.empty() || hasPendingSessions();
-        for (auto& entry : sessions) {
+    static bool hasExpiredEntry(const std::vector<SessionEntry>& entries) {
+        for (const auto& entry : entries) {
             AudioSessionState state = AudioSessionStateExpired;
             if (!entry.control || FAILED(entry.control->GetState(&state)) ||
-                state == AudioSessionStateExpired) {
-                stale = true;
-                break;
-            }
+                state == AudioSessionStateExpired)
+                return true;
         }
-        if (stale)
+        return false;
+    }
+
+    // 默认设备、待接管会话变化，缓存尚未按当前设备枚举，或缓存中有会话已过期时重建。
+    void ensureSessionsFresh() {
+        if (!ensureManager() || !sessionsEnumerated || sessions.empty() ||
+            hasPendingSessions() || hasExpiredEntry(sessions) || hasExpiredEntry(others))
+            refreshSessions();
+    }
+
+    // 其他应用不要求目标会话存在，只在设备、待接管会话、未枚举或过期会话变化时重建。
+    void ensureOthersFresh() {
+        if (!ensureManager() || !sessionsEnumerated || hasPendingSessions() ||
+            hasExpiredEntry(sessions) || hasExpiredEntry(others))
             refreshSessions();
     }
 
@@ -523,7 +597,8 @@ struct AppVolumeController::Impl {
         percent = 0;
         muted = false;
         if (target.empty()) {
-            clearPendingSessions();
+            if (!trackOthers)
+                clearPendingSessions();
             return false;
         }
         ensureSessionsFresh();
@@ -573,6 +648,60 @@ struct AppVolumeController::Impl {
         }
         return any;
     }
+
+    std::vector<OtherSessionGroup> queryOthers() {
+        std::vector<OtherSessionGroup> groups;
+        if (!trackOthers)
+            return groups;
+        ensureOthersFresh();
+        for (auto& entry : others) {
+            AudioSessionState state = AudioSessionStateExpired;
+            float level = 0.0f;
+            BOOL muteFlag = FALSE;
+            if (!entry.control || !entry.volume || FAILED(entry.control->GetState(&state)) ||
+                state == AudioSessionStateExpired ||
+                FAILED(entry.volume->GetMasterVolume(&level)) ||
+                FAILED(entry.volume->GetMute(&muteFlag)))
+                continue;
+            const bool active = state == AudioSessionStateActive;
+            auto group = std::find_if(groups.begin(), groups.end(),
+                                      [&](const OtherSessionGroup& item) {
+                                          return item.key == entry.key;
+                                      });
+            if (group == groups.end()) {
+                OtherSessionGroup next;
+                next.key = entry.key;
+                next.exePath = entry.exePath;
+                next.displayName = entry.displayName;
+                next.active = active;
+                next.percent =
+                    std::clamp(static_cast<int>(std::lround(level * 100.0f)), 0, 100);
+                next.muted = muteFlag != FALSE;
+                groups.push_back(std::move(next));
+            } else {
+                group->active = group->active || active;
+                if (group->displayName.empty())
+                    group->displayName = entry.displayName;
+            }
+        }
+        return groups;
+    }
+
+    bool setOtherVolume(const std::wstring& key, float level, bool mute) {
+        if (!trackOthers || key.empty())
+            return false;
+        ensureOthersFresh();
+        bool any = false;
+        for (auto& entry : others) {
+            if (entry.key != key || !entry.volume)
+                continue;
+            if (SUCCEEDED(entry.volume->SetMasterVolume(level, nullptr)))
+                any = true;
+            if (SUCCEEDED(entry.volume->SetMute(mute, nullptr)))
+                any = true;
+        }
+        return any;
+    }
 };
 
 AppVolumeController::AppVolumeController() : impl_(std::make_unique<Impl>()) {}
@@ -597,6 +726,13 @@ void AppVolumeController::setChangedCallback(ChangedCallback cb) {
     impl_->registerSessionNotification();
 }
 
+void AppVolumeController::setTrackOthers(bool on) {
+    if (impl_->trackOthers == on)
+        return;
+    impl_->trackOthers = on;
+    impl_->refreshSessions();
+}
+
 bool AppVolumeController::query(int& percent, bool& muted) {
     return impl_->query(percent, muted);
 }
@@ -617,4 +753,12 @@ bool AppVolumeController::setMuted(bool muted) {
     if (!impl_->query(percent, currentMuted))
         return false;
     return impl_->applyToAll(percent / 100.0f, &muted);
+}
+
+std::vector<AppVolumeController::OtherSessionGroup> AppVolumeController::queryOthers() {
+    return impl_->queryOthers();
+}
+
+bool AppVolumeController::setOtherVolume(const std::wstring& key, int percent, bool muted) {
+    return impl_->setOtherVolume(key, std::clamp(percent, 0, 100) / 100.0f, muted);
 }

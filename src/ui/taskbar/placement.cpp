@@ -497,11 +497,17 @@ WindowPlacement floatingPlacement(const FloatingPlacementInput& input) {
     placement.width = std::clamp(input.width, 1, workW);
     placement.height = std::clamp(input.height, 1, workH);
     placement.availableMajor = workW;
-    const bool capsule = input.layout.style == FloatingStyle::Capsule;
-    const double centerX =
-        std::clamp(capsule ? input.layout.capsuleCenterX : input.layout.barCenterX, 0.0, 1.0);
-    const double centerY =
-        std::clamp(capsule ? input.layout.capsuleCenterY : input.layout.barCenterY, 0.0, 1.0);
+    double centerX = input.layout.barCenterX;
+    double centerY = input.layout.barCenterY;
+    if (input.layout.style == FloatingStyle::Capsule) {
+        centerX = input.layout.capsuleCenterX;
+        centerY = input.layout.capsuleCenterY;
+    } else if (input.layout.style == FloatingStyle::LyricPanel) {
+        centerX = input.layout.panelCenterX;
+        centerY = input.layout.panelCenterY;
+    }
+    centerX = std::clamp(centerX, 0.0, 1.0);
+    centerY = std::clamp(centerY, 0.0, 1.0);
     placement.x =
         input.work.left + static_cast<int>(std::lround(centerX * workW)) - placement.width / 2;
     placement.y =
@@ -557,6 +563,9 @@ FloatingLayout floatingLayoutAt(const RECT& work, const WindowPlacement& window,
     if (layout.style == FloatingStyle::Capsule) {
         layout.capsuleCenterX = normalized(centerX);
         layout.capsuleCenterY = normalized(centerY);
+    } else if (layout.style == FloatingStyle::LyricPanel) {
+        layout.panelCenterX = normalized(centerX);
+        layout.panelCenterY = normalized(centerY);
     } else {
         layout.barCenterX = normalized(centerX);
         layout.barCenterY = normalized(centerY);

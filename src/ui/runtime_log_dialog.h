@@ -11,7 +11,8 @@
 // 运行日志窗口：展示低频运行状态，并提供日志目录与清理周期设置。
 class RuntimeLogDialog {
 public:
-    using DirectoryCallback = std::function<void(const std::wstring&)>;
+    // 选择日志目录由应用负责：文件夹选择窗口在应用的独立 STA 中运行，结果投递到主消息窗。
+    using PickDirectoryCallback = std::function<void()>;
     using RetentionCallback = std::function<void(int)>;
 
     RuntimeLogDialog();
@@ -21,7 +22,7 @@ public:
     RuntimeLogDialog& operator=(const RuntimeLogDialog&) = delete;
 
     bool create(HINSTANCE inst, HWND parent, runtime_log::RuntimeLogger* logger,
-                DirectoryCallback onDirectoryChanged, RetentionCallback onRetentionChanged);
+                PickDirectoryCallback onPickDirectory, RetentionCallback onRetentionChanged);
     void show();
     void destroy();
     bool isOpen() const;

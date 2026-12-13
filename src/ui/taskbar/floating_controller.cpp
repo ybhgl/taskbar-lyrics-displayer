@@ -5,8 +5,17 @@
 
 namespace taskbar_detail {
 
+namespace {
+// 宿主尚未测量字高时的行高估计，避免首帧按零高度定位。
+constexpr float kPanelRowFallbackDip = 36.0f;
+} // namespace
+
 bool FloatingController::isBar(bool floatingActive) const {
     return floatingActive && layout_.style == FloatingStyle::LyricBar;
+}
+
+bool FloatingController::isPanel(bool floatingActive) const {
+    return floatingActive && layout_.style == FloatingStyle::LyricPanel;
 }
 
 bool FloatingController::isVerticalCapsule(bool floatingActive) const {
@@ -23,12 +32,101 @@ float FloatingController::barScale() const {
            100.0f;
 }
 
+float FloatingController::panelScale() const {
+    return std::clamp(layout_.panelScalePercent, kFloatingPanelScaleMin,
+                      kFloatingPanelScaleMax) /
+           100.0f;
+}
+
 float FloatingController::heightDip(bool floatingActive) const {
-    return isBar(floatingActive) ? kBarHeightDip * barScale() : kCapsuleHeightDip;
+    if (isPanel(floatingActive))
+        return panelContentLayout(false).height;
+    return isBar(floatingActive) ? kBarHeightDip * barScale() + barSecondaryExtraDip_
+                                 : kCapsuleHeightDip;
 }
 
 float FloatingController::lyricFontScale(bool floatingActive) const {
+    if (isPanel(floatingActive))
+        return kPanelLyricScale * panelScale();
     return isBar(floatingActive) ? kBarLyricScale * barScale() : 1.0f;
+}
+
+float FloatingController::secondaryFontScale(bool floatingActive) const {
+    if (!isBar(floatingActive))
+        return 1.0f;
+    return std::clamp(layout_.barSecondaryScalePercent, kFloatingBarSecondaryScaleMin,
+                      kFloatingBarSecondaryScaleMax) /
+           100.0f;
+}
+
+bool FloatingController::secondaryEffects(bool floatingActive) const {
+    return isBar(floatingActive) && layout_.barSecondaryEffects;
+}
+
+bool FloatingController::setBarSecondaryExtraDip(float extraDip) {
+    const float next = std::max(0.0f, extraDip);
+    if (next == barSecondaryExtraDip_)
+        return false;
+    barSecondaryExtraDip_ = next;
+    return true;
+}
+
+bool FloatingController::setPanelRowPitchDip(float pitchDip) {
+    const float next = std::max(0.0f, pitchDip);
+    if (next == panelRowPitchDip_)
+        return false;
+    panelRowPitchDip_ = next;
+    return true;
+}
+
+float FloatingController::panelRowPitchDip() const {
+    return panelRowPitchDip_ > 0.0f ? panelRowPitchDip_ : kPanelRowFallbackDip;
+}
+
+bool FloatingController::setPanelHeaderVisible(bool visible) {
+    if (panelHeaderVisible_ == visible)
+        return false;
+    panelHeaderVisible_ = visible;
+    return true;
+}
+
+FloatingPanelContentLayout FloatingController::panelContentLayout(bool coverVisible) const {
+    FloatingPanelContentLayout result;
+    const int lines =
+        std::clamp(layout_.panelVisibleLines, kFloatingPanelLinesMin, kFloatingPanelLinesMax);
+    result.width = kPanelWidthDip * panelScale();
+    result.header = panelHeaderVisible_;
+    float top = kPanelPaddingDip;
+    if (result.header) {
+        result.headerTop = top;
+        result.headerHeight = kPanelHeaderDip;
+        result.cover = coverVisible;
+        result.coverSize = kPanelCoverDip;
+        result.coverX = kPanelPaddingDip;
+        result.coverY = top + (kPanelHeaderDip - kPanelCoverDip) * 0.5f;
+        result.infoX =
+            coverVisible ? kPanelPaddingDip + kPanelCoverDip + kPanelCoverGapDip : kPanelPaddingDip;
+        // 快捷按钮位于右上角，歌曲信息始终为它留出位置，悬停时不重排。
+        result.infoWidth =
+            std::max(1.0f, result.width - result.infoX - kPanelPaddingDip - toolsReserveDip(true));
+        top += kPanelHeaderDip + kPanelHeaderGapDip;
+    }
+    result.lyricX = kPanelPaddingDip;
+    result.lyricTop = top;
+    result.lyricWidth = std::max(1.0f, result.width - kPanelPaddingDip * 2.0f);
+    result.lyricHeight = panelRowPitchDip() * static_cast<float>(lines);
+    result.height = top + result.lyricHeight + kPanelPaddingDip;
+    return result;
+}
+
+LyricPanelProjection FloatingController::panelProjection(float scale) const {
+    const FloatingPanelContentLayout content = panelContentLayout(false);
+    return projectLyricPanel(static_cast<int>(std::lround(content.width * scale)),
+                             static_cast<int>(std::lround(content.height * scale)),
+                             std::clamp(layout_.panelPitch, -kFloatingPanelTiltMax,
+                                        kFloatingPanelTiltMax),
+                             std::clamp(layout_.panelYaw, -kFloatingPanelTiltMax,
+                                        kFloatingPanelTiltMax));
 }
 
 float FloatingController::toolsReserveDip(bool floatingActive) const {
@@ -45,6 +143,8 @@ float FloatingController::verticalLengthDip(bool floatingActive, bool songInfoVi
 
 float FloatingController::contentWidthDip(bool floatingActive,
                                           const FloatingSizeMetrics& m) const {
+    if (isPanel(floatingActive))
+        return panelContentLayout(false).width;
     float width = isBar(floatingActive) ? kBarWidthDip * barScale() : kCapsuleWidthDip;
     if (!isBar(floatingActive) && !m.songInfoVisible && !m.idleScene) {
         const float compactLeftDip = m.albumCoverVisible ? m.coverSlotWidthDip : 0.0f;
@@ -62,15 +162,19 @@ float FloatingController::islandHeightDip(float lyricHeightDip, float secondaryH
 }
 
 float FloatingController::panelAlpha(bool floatingActive, bool mouseOver, bool dragging) const {
-    if (isBar(floatingActive)) {
-        const float alpha = layout_.barBackgroundOpacity / 100.0f;
+    if (isBar(floatingActive) || isPanel(floatingActive)) {
+        const int opacity = isPanel(floatingActive) ? layout_.panelBackgroundOpacity
+                                                    : layout_.barBackgroundOpacity;
+        const float alpha = opacity / 100.0f;
         return mouseOver || dragging ? std::max(alpha, kBarHoverPanelAlpha) : alpha;
     }
     return layout_.capsuleBackgroundOpacity / 100.0f;
 }
 
 float FloatingController::cornerRadius(bool floatingActive, float wDip, float hDip) const {
-    const float radius = isBar(floatingActive) ? kBarCornerRadius * barScale() : kCapsuleRadius;
+    const float radius = isPanel(floatingActive) ? kPanelCornerRadius * panelScale()
+                         : isBar(floatingActive) ? kBarCornerRadius * barScale()
+                                                 : kCapsuleRadius;
     return std::min({radius, wDip * 0.5f, hDip * 0.5f});
 }
 
@@ -128,7 +232,12 @@ WindowPlacement FloatingController::calculateFullPlacement(bool floatingActive, 
     FloatingPlacementInput input;
     input.work = work;
     input.layout = layout_;
-    if (isVerticalCapsule(floatingActive)) {
+    if (isPanel(floatingActive)) {
+        // 倾斜后窗口取投影外接矩形，内容由合成器投影到窗口中央。
+        const LyricPanelProjection projection = panelProjection(scale);
+        input.width = projection.windowWidth;
+        input.height = projection.windowHeight;
+    } else if (isVerticalCapsule(floatingActive)) {
         input.width = static_cast<int>(std::lround(kCapsuleVerticalWidthDip * scale));
         input.height = static_cast<int>(
             std::lround(verticalLengthDip(floatingActive, m.songInfoVisible, m.mediaScene) * scale));
@@ -197,7 +306,8 @@ int FloatingController::toolRects(bool floatingActive, float wDip, float hDip,
         return 2;
     }
     const float size = std::min(kToolSizeDip, hDip - 4.0f);
-    const float top = (hDip - size) * 0.5f;
+    // 歌词面板的按钮固定在右上角，其余横向样式垂直居中。
+    const float top = isPanel(floatingActive) ? kToolMarginDip : (hDip - size) * 0.5f;
     const float right = wDip - kToolMarginDip;
     rects[kToolSettings] = D2D1::RectF(right - size, top, right, top + size);
     const float lockRight = right - size - kToolGapDip;
@@ -239,6 +349,8 @@ bool FloatingController::toolZoneContains(bool floatingActive, float clientX, fl
         return false;
     }
     const auto& lock = rects[kToolLock];
+    if (isPanel(floatingActive))
+        return x >= lock.left - 2.0f && x < wDip && y >= 0.0f && y < lock.bottom + 2.0f;
     return isVerticalCapsule(floatingActive) ? y >= lock.top - 2.0f : x >= lock.left - 2.0f;
 }
 
@@ -273,9 +385,22 @@ FloatingLayoutChange FloatingController::applyLayout(const FloatingLayout& next,
     change.orientationChanged = floatingActive && wasVertical != isVerticalCapsule(floatingActive);
     change.barScaleChanged =
         next.style == FloatingStyle::LyricBar && previous.barScalePercent != next.barScalePercent;
+    change.barSecondaryScaleChanged = next.style == FloatingStyle::LyricBar &&
+                                      previous.barSecondaryScalePercent !=
+                                          next.barSecondaryScalePercent;
+    change.barSecondaryEffectsChanged = next.style == FloatingStyle::LyricBar &&
+                                        previous.barSecondaryEffects != next.barSecondaryEffects;
     change.invertBackgroundChanged = previous.invertBackground != next.invertBackground;
     change.lockedChanged = previous.locked != next.locked;
     change.topmostChanged = previous.topmost != next.topmost;
+    change.panelScaleChanged = next.style == FloatingStyle::LyricPanel &&
+                               previous.panelScalePercent != next.panelScalePercent;
+    change.panelGeometryChanged = next.style == FloatingStyle::LyricPanel &&
+                                  (previous.panelVisibleLines != next.panelVisibleLines ||
+                                   previous.panelPitch != next.panelPitch ||
+                                   previous.panelYaw != next.panelYaw ||
+                                   previous.panelArrangement != next.panelArrangement ||
+                                   previous.panelFanCurvature != next.panelFanCurvature);
     if (change.lockedChanged)
         resetToolInteraction();
     return change;

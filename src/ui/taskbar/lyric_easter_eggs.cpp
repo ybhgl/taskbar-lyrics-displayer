@@ -271,6 +271,10 @@ void LyricEasterEggs::draw(ID2D1DeviceContext* target, ID2D1SolidColorBrush* bru
     for (auto& animation : cityAnimations_)
         if (animation && now - animation->startedMs >= static_cast<uint64_t>(kDurationMs))
             animation.reset();
+    // 旗帜位图约 1.2 MB，仅在旗帜彩蛋播放期间保留，结束后释放，下次触发时重新生成。
+    if (!animations_[static_cast<size_t>(Kind::ChinaHongKongFlags)] &&
+        !animations_[static_cast<size_t>(Kind::ChinaMacauFlags)] && flagBitmaps_[0])
+        flagBitmaps_ = {};
     const auto& lineCues = cues(line, lineIndex);
     if (playing) {
         for (const auto& cue : lineCues) {
