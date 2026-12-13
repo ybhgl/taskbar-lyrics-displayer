@@ -768,7 +768,7 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     songInfoVisible_ = j.value("songInfoVisible", true);
     albumCoverVisible_ = j.value("albumCoverVisible", true);
     resourceDoubleClickLaunch_ = j.value("resourceDoubleClickLaunch", false);
-    const auto resourceLaunchApp = wideOf(j.value("resourceLaunchApp", std::string()));
+    const auto resourceLaunchApp = toWide(j.value("resourceLaunchApp", std::string()));
     if (!resourceLaunchApp.empty())
         resourceLaunchApp_ = resourceLaunchApp;
     platformIconVisible_ = j.value("platformIconVisible", false);
@@ -1160,7 +1160,7 @@ nlohmann::json AppSettings::toJson() const {
     j["albumCoverVisible"] = albumCoverVisible_;
     j.erase("dockPetVisible"); // 已并入 petVisible
     j["resourceDoubleClickLaunch"] = resourceDoubleClickLaunch_;
-    j["resourceLaunchApp"] = utf8Of(resourceLaunchApp_);
+    j["resourceLaunchApp"] = toUtf8(resourceLaunchApp_);
     j["platformIconVisible"] = platformIconVisible_;
     j["albumCoverEffect"] = albumCoverEffect_ == AlbumCoverEffect::Vinyl      ? "vinyl"
                             : albumCoverEffect_ == AlbumCoverEffect::Glow     ? "glow"
