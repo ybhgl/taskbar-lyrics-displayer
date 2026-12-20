@@ -36,6 +36,8 @@ public:
     void setMedia(const OverlayMediaInfo& info);
     void hideImmediate();
     void refreshTheme();
+    // 后端切换后重建设备链。
+    void resetRenderDevice();
 
 private:
     struct Impl;

@@ -42,7 +42,7 @@ int curlXferAbort(void* userdata, curl_off_t, curl_off_t, curl_off_t, curl_off_t
 }
 
 bool getJson(const std::string& url, const std::string& token, std::atomic<bool>& shutdown,
-             json& result) {
+             json& result, long* httpStatus = nullptr) {
     CURL* curl = curl_easy_init();
     if (!curl)
         return false;
@@ -71,9 +71,15 @@ bool getJson(const std::string& url, const std::string& token, std::atomic<bool>
     if (headers)
         curl_slist_free_all(headers);
     curl_easy_cleanup(curl);
+    if (httpStatus)
+        *httpStatus = statusCode;
 
-    if (curlResult != CURLE_OK || statusCode != 200 || response.empty())
+    if (curlResult != CURLE_OK || statusCode != 200 || response.empty()) {
+        if (!shutdown.load())
+            runtime_log::writef(L"[idle-quote] request failed url=%s curl=%d http=%ld",
+                                toWide(url).c_str(), static_cast<int>(curlResult), statusCode);
         return false;
+    }
     result = json::parse(response, nullptr, false);
     return !result.is_discarded() && result.is_object();
 }
@@ -135,29 +141,36 @@ IdleQuoteResult requestQuote(IdleQuoteSource source, const std::wstring& token,
         return result;
     }
 
-    std::string tokenUtf8 = toUtf8(token);
-    if (tokenUtf8.empty()) {
+    const auto issueToken = [&shutdown](std::string& issued) {
         json tokenData;
         if (!getJson("https://v2.jinrishici.com/token", {}, shutdown, tokenData))
-            return result;
-        tokenUtf8 = tokenData.value("data", std::string());
-        if (tokenUtf8.empty())
-            return result;
-    }
+            return false;
+        issued = jsonString(tokenData, "data");
+        return !issued.empty();
+    };
+    constexpr char kSentenceUrl[] = "https://v2.jinrishici.com/sentence";
+    std::string tokenUtf8 = toUtf8(token);
+    if (tokenUtf8.empty() && !issueToken(tokenUtf8))
+        return result;
 
     json data;
-    if (!getJson("https://v2.jinrishici.com/sentence", tokenUtf8, shutdown, data)) {
-        result.token = toWide(tokenUtf8);
-        return result;
+    long sentenceStatus = 0;
+    bool fetched = getJson(kSentenceUrl, tokenUtf8, shutdown, data, &sentenceStatus);
+    // 已保存的 token 失效时接口返回 400，重新签发后只重试一次；新 token 随结果交给调用方保存。
+    if (!fetched && sentenceStatus == 400 && !token.empty()) {
+        std::string reissued;
+        if (issueToken(reissued)) {
+            runtime_log::writef(L"[idle-quote] jinrishici token rejected, reissued");
+            tokenUtf8 = std::move(reissued);
+            fetched = getJson(kSentenceUrl, tokenUtf8, shutdown, data);
+        }
     }
-    if (data.value("status", std::string()) != "success" || !data.contains("data") ||
-        !data["data"].is_object()) {
-        result.token = toWide(tokenUtf8);
+    result.token = toWide(tokenUtf8);
+    if (!fetched || data.value("status", std::string()) != "success" || !data.contains("data") ||
+        !data["data"].is_object())
         return result;
-    }
     const json& sentence = data["data"];
     const std::string content = sentence.value("content", std::string());
-    result.token = toWide(tokenUtf8);
     if (content.empty())
         return result;
     result.ok = true;

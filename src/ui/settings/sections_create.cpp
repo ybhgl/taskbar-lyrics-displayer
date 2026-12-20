@@ -495,6 +495,12 @@ void SettingsSections::createMediaControlRows() {
 }
 
 void SettingsSections::createPlayerRows() {
+    addHeader(kPlayerPage, L"播放来源");
+    addRow(kPlayerPage, kIdPlaybackPriority, ControlKind::AppList, L"播放器优先顺序",
+           L"使用「自定义顺序」时，优先选择排名靠前且正在播放的播放器。",
+           0.0f, kIdleAppsBaseH +
+                     static_cast<float>(std::max<size_t>(1, state.playbackPriorities.size())) * kIdleAppItemH);
+
     addHeader(kPlayerPage, L"通用识别");
     Row& genericSmtc = addRow(
         kPlayerPage, kIdGenericSmtcEnabled, ControlKind::Toggle, L"通用 SMTC 识别",
@@ -622,6 +628,12 @@ void SettingsSections::createPerformanceRows() {
              {L"30 Hz", L"60 Hz", L"高刷新率"}, std::clamp(state.frameRate, 0, 2),
              state.renderMode != static_cast<int>(RenderMode::Low) &&
                  state.renderMode != static_cast<int>(RenderMode::Stopped), kRowTallH);
+    Row& softwareRender = addRow(
+        kPerformancePage, kIdSoftwareRender, ControlKind::Toggle, L"省内存渲染",
+        L"改用软件光栅绘制，常驻内存更低。开启频谱特效或高刷新率时会明显增加 CPU 占用，"
+        L"建议仅在关闭特效或内存吃紧时开启。",
+        40.0f, kRowTallH);
+    softwareRender.checked = state.softwareRenderEnabled;
     addModeGrid(kPerformancePage, kIdRenderMode, L"性能模式",
                 L"仅本次运行有效，重启后恢复正常模式。",
                 {L"正常", L"低渲染", L"完全停止", L"极简"},

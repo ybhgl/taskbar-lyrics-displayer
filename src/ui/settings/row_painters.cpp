@@ -604,6 +604,13 @@ void drawModeGrid(fluent::FluentDialogSurface::Painter& painter, const RowPaintC
     }
 }
 
+D2D1_RECT_F playbackPriorityActionRect(D2D1_RECT_F removeRect, PlaybackPriorityAction action) {
+    const float offset = static_cast<float>(action) * (removeRect.right - removeRect.left + 6.0f);
+    removeRect.left -= offset;
+    removeRect.right -= offset;
+    return removeRect;
+}
+
 void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
                  const Row& row) {
     const auto& p = painter.colors();
@@ -626,6 +633,50 @@ void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintCo
         painter.strokeRoundRect(enabled ? p.cardStroke : p.disabled, rect, 1.0f, 6.0f);
         painter.drawText(text, actionFormat, rect, enabled ? p.text : p.disabled);
     };
+    const auto drawAddButton = [&](const wchar_t* label, bool enabled) {
+        const bool hovered = enabled && ctx.hoverId == row.id && ctx.hoverOption == -1;
+        const bool pressed = enabled && ctx.pressedId == row.id && ctx.pressedOption == -1;
+        painter.fillRoundRect(
+            enabled ? (pressed ? p.accentPressed : hovered ? p.accentHover : p.accent) : p.listHover,
+            row.addAppRect, 7.0f);
+        painter.strokeRoundRect(enabled ? p.accent : p.disabled, row.addAppRect, 1.0f, 7.0f);
+        painter.drawText(label, painter.textFormat(fluent::font_sizes::label, 600, true, true),
+                         row.addAppRect, enabled ? p.textOnAccent : p.disabled);
+    };
+
+    if (row.id == kIdPlaybackPriority) {
+        const auto count = std::min({ctx.playbackPriorities.size(), row.appItemRects.size(),
+                                     row.appDeleteRects.size()});
+        for (size_t i = 0; i < count; ++i) {
+            const auto& player = ctx.playbackPriorities[i];
+            const auto& item = row.appItemRects[i];
+            const auto& remove = row.appDeleteRects[i];
+            painter.fillRoundRect(p.controlFill, item, 7.0f);
+            const float left = item.left + 12.0f;
+            const float right = std::max(left,
+                playbackPriorityActionRect(remove, PlaybackPriorityAction::MoveUp).left - 12.0f);
+            painter.drawTrimmedText(std::to_wstring(i + 1) + L". " + player.displayName, nameFormat,
+                D2D1::RectF(left, item.top + 3.0f, right, item.top + 23.0f), p.text);
+            painter.drawTrimmedText(player.sourceId, pathFormat,
+                D2D1::RectF(left, item.top + 22.0f, right, item.bottom - 3.0f), p.textSecondary);
+            for (const auto action : kPlaybackPriorityActions) {
+                const auto label = action == PlaybackPriorityAction::MoveUp ? L"上移"
+                                 : action == PlaybackPriorityAction::MoveDown ? L"下移" : L"移除";
+                const int option = playbackPriorityOption(i, action);
+                drawAction(playbackPriorityActionRect(remove, action), label,
+                           row.enabled && playbackPriorityActionEnabled(i, count, action),
+                           ctx.hoverId == row.id && ctx.hoverOption == option,
+                           ctx.pressedId == row.id && ctx.pressedOption == option);
+            }
+        }
+        if (ctx.playbackPriorities.empty()) {
+            painter.drawText(L"尚未设置优先播放器", pathFormat,
+                             D2D1::RectF(innerX + 8.0f, listTop + 10.0f, innerRight - 8.0f,
+                                         listTop + 34.0f), p.textSecondary);
+        }
+        drawAddButton(L"添加播放器…", row.enabled);
+        return;
+    }
 
     if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers ||
         row.id == kIdAiTrackMatchFirstPlayers || row.id == kIdPlayerOpenRules) {
@@ -729,17 +780,8 @@ void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintCo
                              row.enabled ? p.textSecondary : p.disabled);
         }
 
-        const bool canAdd = row.enabled && count < kMaxGenericSmtcRules;
-        const bool addHovered = canAdd && ctx.hoverId == row.id && ctx.hoverOption == -1;
-        const bool addPressed = canAdd && ctx.pressedId == row.id && ctx.pressedOption == -1;
-        painter.fillRoundRect(
-            canAdd ? (addPressed ? p.accentPressed : addHovered ? p.accentHover : p.accent)
-                   : p.listHover,
-            row.addAppRect, 7.0f);
-        painter.strokeRoundRect(canAdd ? p.accent : p.disabled, row.addAppRect, 1.0f, 7.0f);
-        painter.drawText(isPlayerList ? L"添加播放器…" : L"添加应用…",
-                         painter.textFormat(fluent::font_sizes::label, 600, true, true),
-                         row.addAppRect, canAdd ? p.textOnAccent : p.disabled);
+        drawAddButton(isPlayerList ? L"添加播放器…" : L"添加应用…",
+                      row.enabled && count < kMaxGenericSmtcRules);
         return;
     }
 

@@ -87,9 +87,9 @@ struct SmtcMonitor::Impl {
     // 子进程重启后，确认仍是同一会话前保留旧快照与适配器状态，避免误判为切歌。
     bool resumePending = false;
 
-    // 过滤配置在持锁期间编码发送，保证子进程按调用顺序收到最新配置。
-    mutable std::mutex filterMtx;
-    GenericSmtcFilterConfig genericFilter;
+    // 选择配置在持锁期间编码发送，保证子进程按调用顺序收到最新配置。
+    mutable std::mutex selectionConfigMtx;
+    SmtcSelectionConfig selectionConfig;
     std::vector<std::wstring> observedGenericSourceIds;
 
     // 插件路径在持锁期间编码发送，保证子进程按调用顺序收到最新配置。
@@ -173,9 +173,9 @@ struct SmtcMonitor::Impl {
         }
     }
 
-    void sendFilterConfig() {
-        std::lock_guard<std::mutex> lk(filterMtx);
-        auto message = smtc_ipc::encodeFilterConfig(genericFilter);
+    void sendSelectionConfig() {
+        std::lock_guard<std::mutex> lk(selectionConfigMtx);
+        auto message = smtc_ipc::encodeSelectionConfig(selectionConfig);
         host.send(message);
     }
 
@@ -191,7 +191,7 @@ struct SmtcMonitor::Impl {
             writeSmtcControlLog(L"phase=dispatch-dropped action=select-source reason=host-unavailable");
     }
 
-    // 子进程每次启动后补发手动来源与过滤配置；子进程收到配置后才开始选择会话。
+    // 子进程每次启动后补发手动来源与选择配置；子进程收到配置后才开始选择会话。
     void onHostLaunched() {
         std::wstring preferred;
         {
@@ -205,9 +205,9 @@ struct SmtcMonitor::Impl {
             auto message = smtc_ipc::encodeSelectSource(preferred);
             host.send(message);
         }
-        // 插件配置先于过滤配置到达：子进程收到过滤配置后才开始选择会话。
+        // 插件配置先于选择配置到达，供第一次会话刷新使用。
         sendKugouTimelineConfig();
-        sendFilterConfig();
+        sendSelectionConfig();
     }
 
     bool onHostMessage(smtc_ipc::MessageType type, const std::vector<uint8_t>& payload) {
@@ -250,7 +250,7 @@ struct SmtcMonitor::Impl {
             std::vector<std::wstring> sources;
             if (!smtc_ipc::decodeObservedGenericSources(payload, sources))
                 return false;
-            std::lock_guard<std::mutex> lk(filterMtx);
+            std::lock_guard<std::mutex> lk(selectionConfigMtx);
             observedGenericSourceIds = std::move(sources);
             return true;
         }
@@ -742,24 +742,24 @@ void SmtcMonitor::start(ChangeCallback onChange, ChangeCallback onKugouTimelineS
     impl_->host.start(std::move(callbacks));
 }
 
-void SmtcMonitor::setGenericSmtcFilter(GenericSmtcFilterConfig config) {
-    std::lock_guard<std::mutex> lk(impl_->filterMtx);
-    impl_->genericFilter = std::move(config);
-    auto message = smtc_ipc::encodeFilterConfig(impl_->genericFilter);
+void SmtcMonitor::setSelectionConfig(SmtcSelectionConfig config) {
+    std::lock_guard<std::mutex> lk(impl_->selectionConfigMtx);
+    impl_->selectionConfig = std::move(config);
+    auto message = smtc_ipc::encodeSelectionConfig(impl_->selectionConfig);
     impl_->host.send(message);
 }
 
 void SmtcMonitor::setGenericSmtcEnabled(bool enabled) {
-    std::lock_guard<std::mutex> lk(impl_->filterMtx);
-    if (impl_->genericFilter.enabled == enabled)
+    std::lock_guard<std::mutex> lk(impl_->selectionConfigMtx);
+    if (impl_->selectionConfig.genericFilter.enabled == enabled)
         return;
-    impl_->genericFilter.enabled = enabled;
-    auto message = smtc_ipc::encodeFilterConfig(impl_->genericFilter);
+    impl_->selectionConfig.genericFilter.enabled = enabled;
+    auto message = smtc_ipc::encodeSelectionConfig(impl_->selectionConfig);
     impl_->host.send(message);
 }
 
 std::vector<std::wstring> SmtcMonitor::observedGenericSources() const {
-    std::lock_guard<std::mutex> lk(impl_->filterMtx);
+    std::lock_guard<std::mutex> lk(impl_->selectionConfigMtx);
     return impl_->observedGenericSourceIds;
 }
 

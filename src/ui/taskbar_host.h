@@ -136,6 +136,10 @@ public:
     // 3 极简（保留正常歌词刷新策略，只关闭附加视觉与弹窗）。
     void setRenderMode(RenderMode mode);
 
+    // 丢弃当前 GPU 设备链并在下一次绘制按最新渲染后端重建。
+    // 用于渲染后端偏好在运行期切换：不改变外观与配置，也不移动窗口。
+    void resetRenderDevice();
+
     // 音频频谱（任务栏独有）：高频数据通过 SpectrumPatch 更新。
     // 显示状态只在宿主线程读写；频谱读取器消费采样线程发布的原子快照。
     static constexpr int kSpectrumBands = kPresentationSpectrumBands;

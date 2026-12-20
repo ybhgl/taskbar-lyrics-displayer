@@ -27,6 +27,7 @@
 #include <optional>
 #include <sstream>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -199,15 +200,17 @@ bool sameSelection(const SmtcSourceSelection& left, const SmtcSourceSelection& r
 
 struct Host {
     using ControlAction = smtc_ipc::ControlAction;
+    using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
+    using PlaybackClock = std::chrono::steady_clock;
 
     struct RefreshSignal {
         std::mutex mtx;
         std::condition_variable cv;
         bool stopping = false;
-        bool configured = false; // 收到首份通用 SMTC 过滤配置前不选择会话
         bool requested = false;
         bool rebuildWatchers = false;
         bool mediaPropertiesChanged = false;
+        std::optional<SmtcSelectionConfig> pendingSelectionConfig;
         std::optional<std::wstring> pendingSourceSelection;
         std::deque<smtc_ipc::ControlCommand> pendingControls;
         std::optional<smtc_ipc::ThumbnailRequest> pendingThumbnail;
@@ -223,10 +226,80 @@ struct Host {
         std::wstring source;
     };
 
+    class PlaybackActivity {
+    public:
+        struct Snapshot {
+            Status status = Status::Closed;
+            PlaybackClock::time_point startedAt;
+            bool betweenTracks = false;
+        };
+
+        explicit PlaybackActivity(bool rankInitialPlayback)
+            : rankInitialPlayback_(rankInitialPlayback) {}
+
+        Snapshot sample(const Session& session, PlaybackClock::time_point now = PlaybackClock::now()) {
+            Status status;
+            try {
+                const auto info = session.GetPlaybackInfo();
+                if (!info)
+                    return {};
+                status = info.PlaybackStatus();
+            } catch (...) {
+                return {};
+            }
+
+            // 事件回调和健康检查可能同时取样，只接受时间较新的观测。
+            std::lock_guard<std::mutex> lk(mtx_);
+            if (now > observedAt_) {
+                // QQ 音乐切歌时可能短暂上报 Stopped。只将持续停止视为上一次播放结束。
+                const bool stopped = stoppedAt_ != PlaybackClock::time_point{} &&
+                                     now - stoppedAt_ >= kHealthCheckInterval;
+                switch (status) {
+                case Status::Playing:
+                    if ((!playing_ || stopped) &&
+                        (rankInitialPlayback_ || observedAt_ != PlaybackClock::time_point{}))
+                        startedAt_ = now;
+                    playing_ = true;
+                    stoppedAt_ = {};
+                    break;
+                case Status::Stopped:
+                    if (playing_ && stoppedAt_ == PlaybackClock::time_point{})
+                        stoppedAt_ = now;
+                    break;
+                case Status::Opened:
+                case Status::Changing:
+                    break;
+                default:
+                    playing_ = false;
+                    stoppedAt_ = {};
+                    break;
+                }
+                status_ = status;
+                observedAt_ = now;
+            }
+            const bool inTransition = status_ == Status::Opened || status_ == Status::Changing ||
+                                      status_ == Status::Stopped;
+            const bool betweenTracks = playing_ && inTransition &&
+                                       (stoppedAt_ == PlaybackClock::time_point{} ||
+                                        observedAt_ - stoppedAt_ < kHealthCheckInterval);
+            return {status_, startedAt_, betweenTracks};
+        }
+
+    private:
+        const bool rankInitialPlayback_;
+        std::mutex mtx_;
+        Status status_ = Status::Closed;
+        bool playing_ = false;
+        PlaybackClock::time_point observedAt_;
+        PlaybackClock::time_point startedAt_;
+        PlaybackClock::time_point stoppedAt_;
+    };
+
     struct SessionWatcher {
         Session session{ nullptr };
-        Session::PlaybackInfoChanged_revoker playbackRevoker;
-        Session::MediaPropertiesChanged_revoker propsRevoker;
+        std::shared_ptr<PlaybackActivity> activity;
+        std::optional<Session::PlaybackInfoChanged_revoker> playbackRevoker;
+        std::optional<Session::MediaPropertiesChanged_revoker> propsRevoker;
     };
 
     explicit Host(smtc_host::SourceTargetResolver resolver)
@@ -271,10 +344,10 @@ struct Host {
 
     // 所有媒体会话都保留轻量监听，避免只监听当前选中会话导致切换丢失。
     std::vector<SessionWatcher> sessionWatchers;
+    bool observedSessions = false;
     std::vector<std::unique_ptr<smtc::SmtcPlayerAdapter>> adapters;
 
-    mutable std::mutex filterMtx;
-    GenericSmtcFilterConfig genericFilter;
+    SmtcSelectionConfig selectionConfig;
     const smtc_host::SourceTargetResolver sourceTargetResolver;
 
     std::shared_ptr<RefreshSignal> refreshSignal = std::make_shared<RefreshSignal>();
@@ -326,20 +399,16 @@ struct Host {
             thumbnailThread.join();
     }
 
-    // 命令由主线程读取管道后转交；WinRT 调用全部留在轮询线程与封面线程。
+    // 命令由主线程读取管道后转交，播放命令由轮询线程执行。
     bool handleCommand(smtc_ipc::MessageType type, const std::vector<uint8_t>& payload) {
         switch (type) {
-        case smtc_ipc::MessageType::FilterConfig: {
-            GenericSmtcFilterConfig config;
-            if (!smtc_ipc::decodeFilterConfig(payload, config))
+        case smtc_ipc::MessageType::SelectionConfig: {
+            SmtcSelectionConfig config;
+            if (!smtc_ipc::decodeSelectionConfig(payload, config))
                 return false;
             {
-                std::lock_guard<std::mutex> lk(filterMtx);
-                genericFilter = std::move(config);
-            }
-            {
                 std::lock_guard<std::mutex> lk(refreshSignal->mtx);
-                refreshSignal->configured = true;
+                refreshSignal->pendingSelectionConfig = std::move(config);
                 refreshSignal->requested = true;
             }
             refreshSignal->cv.notify_one();
@@ -531,17 +600,12 @@ struct Host {
         }
     }
 
-    void recordObservedGenericSession(const Session& candidate) {
-        if (!candidate)
+    void recordObservedGenericSession(const Session& candidate, Status status) {
+        if (status == Status::Closed)
             return;
         try {
             const std::wstring sourceId = candidate.SourceAppUserModelId().c_str();
             if (sourceId.empty() || player_source::find(sourceId) != nullptr)
-                return;
-            using Status =
-                winrt::Windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackStatus;
-            auto info = candidate.GetPlaybackInfo();
-            if (!info || info.PlaybackStatus() == Status::Closed)
                 return;
             for (auto it = observedGenericSourceIds.begin(); it != observedGenericSourceIds.end();
                  ++it) {
@@ -629,11 +693,7 @@ struct Host {
     bool isGenericSourceAllowed(const std::wstring& sourceId) const {
         if (sourceId.empty())
             return false;
-        GenericSmtcFilterConfig config;
-        {
-            std::lock_guard<std::mutex> lk(filterMtx);
-            config = genericFilter;
-        }
+        const auto& config = selectionConfig.genericFilter;
         if (!config.enabled)
             return false;
         if (config.mode == GenericSmtcFilterMode::All)
@@ -651,6 +711,15 @@ struct Host {
             return matchesGenericRule(sourceId, resolvedTarget, rule);
         });
         return config.mode == GenericSmtcFilterMode::AllowList ? matched : !matched;
+    }
+
+    size_t playbackPriority(const Session& candidate) const {
+        const auto& sources = selectionConfig.highPrioritySources;
+        if (sources.empty())
+            return 0;
+        const auto key = player_source::playbackPriorityKey(sessionSourceAppUserModelId(candidate));
+        const auto index = player_source::playbackPriorityIndex(sources, key);
+        return index ? sources.size() - *index : 0;
     }
 
     smtc::SmtcSessionIdentity identifySession(const Session& candidate) const {
@@ -947,23 +1016,37 @@ struct Host {
         }
     }
 
-    void watchSessions(const auto& sessions) {
-        sessionWatchers.clear();
-        for (auto const& watched : sessions) {
-            if (!watched)
-                continue;
+    PlaybackActivity& watchSession(const Session& candidate, bool rebuildWatchers) {
+        auto existing = std::find_if(sessionWatchers.begin(), sessionWatchers.end(),
+            [&](const SessionWatcher& watcher) { return smtc::sameSession(watcher.session, candidate); });
+        if (existing != sessionWatchers.end() && !rebuildWatchers)
+            return *existing->activity;
+
+        if (existing == sessionWatchers.end()) {
+            auto activity = std::make_shared<PlaybackActivity>(observedSessions);
+            sessionWatchers.push_back({candidate, std::move(activity), {}, {}});
+            existing = sessionWatchers.end() - 1;
+        }
+        if (!existing->playbackRevoker) {
             try {
-                SessionWatcher watcher;
-                watcher.session = watched;
-                watcher.playbackRevoker = watched.PlaybackInfoChanged(winrt::auto_revoke,
-                    [signal = refreshSignal](auto&&, auto&&) { requestRefresh(signal); });
-                watcher.propsRevoker = watched.MediaPropertiesChanged(winrt::auto_revoke,
-                    [signal = refreshSignal](auto&&, auto&&) { requestRefresh(signal); });
-                sessionWatchers.push_back(std::move(watcher));
+                existing->playbackRevoker.emplace(candidate.PlaybackInfoChanged(winrt::auto_revoke,
+                    [signal = refreshSignal, activity = existing->activity](const Session& sender, auto&&) {
+                        activity->sample(sender);
+                        requestRefresh(signal);
+                    }));
             } catch (...) {
-                // 单个已失效会话绑定失败不应阻断其他会话的监听。
+                // 单个会话无法注册事件时，仍在刷新时读取它的播放状态。
             }
         }
+        if (!existing->propsRevoker) {
+            try {
+                existing->propsRevoker.emplace(candidate.MediaPropertiesChanged(winrt::auto_revoke,
+                    [signal = refreshSignal](auto&&, auto&&) { requestRefresh(signal); }));
+            } catch (...) {
+                // 媒体属性监听失败不影响播放状态监听。
+            }
+        }
+        return *existing->activity;
     }
 
     void updateSession(bool rebuildWatchers, const std::optional<std::wstring>& sourceRequest) {
@@ -986,99 +1069,95 @@ struct Host {
             preferredSourceLossSince = {};
         if (manager) {
             try {
-                // Windows 已经维护了“用户当前最可能想控制”的媒体会话。
-                auto current = manager.GetCurrentSession();
-                auto sessions = manager.GetSessions();
-                // GetCurrentSession() 在播放器退出的边界上可能短暂返回已经断开的
-                // 旧会话。先用会话列表确认它仍然存在，再读取媒体属性，避免对
-                // 已失效的网易云会话继续调用 TryGetMediaPropertiesAsync()。
-                bool currentListed = false;
-                if (current && sessions) {
-                    for (auto const& candidate : sessions) {
-                        if (smtc::sameSession(current, candidate)) {
-                            currentListed = true;
-                            break;
-                        }
-                    }
-                }
-
-                smtc::SmtcSessionIdentity currentIdentity;
-                using Status = GlobalSystemMediaTransportControlsSessionPlaybackStatus;
-                Status currentStatus = Status::Closed;
-                if (current && currentListed) {
-                    currentIdentity = identifySession(current);
-                    try {
-                        if (auto info = current.GetPlaybackInfo())
-                            currentStatus = info.PlaybackStatus();
-                    } catch (...) {
-                    }
-                    if (currentIdentity.player != SmtcPlayerType::Unknown &&
-                        currentStatus == Status::Playing)
-                        found = current;
-                }
-
+                const auto current = manager.GetCurrentSession();
+                const auto sessions = manager.GetSessions();
+                Session currentIdentified{ nullptr };
                 Session firstIdentified{ nullptr };
                 bool selectedResponsive = false;
                 if (sessions) {
-                    const auto now = std::chrono::steady_clock::now();
+                    const auto now = PlaybackClock::now();
                     const bool refreshSourceList = rebuildWatchers || sourceRequest ||
                                                    now >= nextSourceListRefresh;
+                    if (refreshSourceList) {
+                        std::erase_if(sessionWatchers, [&](const SessionWatcher& watcher) {
+                            for (const auto& candidate : sessions) {
+                                if (smtc::sameSession(watcher.session, candidate))
+                                    return false;
+                            }
+                            return true;
+                        });
+                    }
+                    struct CandidatePlayback {
+                        Session session;
+                        PlaybackActivity::Snapshot playback;
+                    };
+                    std::vector<CandidatePlayback> candidates;
+                    candidates.reserve(sessions.Size());
+                    // 先记录所有播放状态，再做可能等待媒体属性的播放器识别。
+                    for (const auto& candidate : sessions) {
+                        if (candidate) {
+                            auto& activity = watchSession(candidate, rebuildWatchers);
+                            candidates.push_back({candidate, activity.sample(candidate, now)});
+                        }
+                    }
+                    observedSessions = true;
+
                     std::vector<SmtcPlaybackSource> available;
                     bool preferredPlaying = false;
                     bool preferredIsSelected = false;
-                    for (auto const& candidate : sessions)
-                        recordObservedGenericSession(candidate);
-                    if (rebuildWatchers)
-                        watchSessions(sessions);
-                    for (auto const& candidate : sessions) {
-                        if (!candidate)
+                    std::tuple<size_t, PlaybackClock::time_point, int> bestPriority;
+                    for (const auto& [candidate, playback] : candidates) {
+                        recordObservedGenericSession(candidate, playback.status);
+                        if (!isResponsivePlaybackStatus(playback.status))
                             continue;
-                        const bool isCurrent = currentListed && smtc::sameSession(candidate, current);
+                        // 只有仍在列表中的 Windows 当前会话才参与选择。
+                        const bool isCurrent = smtc::sameSession(candidate, current);
                         const bool isSelected = smtc::sameSession(candidate, selectedSession);
                         const bool isSelectedPreference = isSelected && selectedMatchesPreference;
-                        if (!refreshSourceList && found) {
-                            if (preferredSourceId.empty() || preferredIsSelected)
-                                break;
-                            // 自动候选已找到，此轮只需继续查找手动指定的来源。
-                            if (!isSelectedPreference &&
-                                _wcsicmp(sessionSourceAppUserModelId(candidate).c_str(),
-                                         preferredSourceId.c_str()) != 0)
-                                continue;
-                        }
-                        auto candidateIdentity = isCurrent ? currentIdentity : identifySession(candidate);
+                        const bool playing = playback.status == Status::Playing;
+                        const bool keepDuringTrackChange = playback.betweenTracks && isSelected;
+                        // 无法知道已在播放的会话谁先开始时，优先维持当前选择；首次按 Windows 当前会话选择。
+                        int tiePriority = isCurrent ? 1 : 0;
+                        if (isSelected && !sourceRequest && !selectedMatchesPreference)
+                            tiePriority = 2;
+                        const bool eligibleForAuto = playing || keepDuringTrackChange;
+                        const auto rank = eligibleForAuto ? playbackPriority(candidate) : size_t{0};
+                        const auto priority = std::tuple{rank, playback.startedAt, tiePriority};
+                        const bool takesPriority = eligibleForAuto && (!found || priority > bestPriority);
+                        const bool needsFallback = !found && (isCurrent || !firstIdentified);
+                        const bool couldBePreferred = !preferredSourceId.empty() && !preferredIsSelected &&
+                            (isSelectedPreference ||
+                             _wcsicmp(sessionSourceAppUserModelId(candidate).c_str(),
+                                      preferredSourceId.c_str()) == 0);
+                        if (!refreshSourceList && !takesPriority && !isSelected && !needsFallback &&
+                            !couldBePreferred)
+                            continue;
+
+                        auto candidateIdentity = identifySession(candidate);
                         if (candidateIdentity.player == SmtcPlayerType::Unknown &&
                             (!isSelected || !selectedSessionAlive || selectedGenericDisallowed))
                             continue;
 
-                        Status status = currentStatus;
-                        if (!isCurrent) {
-                            status = Status::Closed;
-                            try {
-                                if (auto info = candidate.GetPlaybackInfo())
-                                    status = info.PlaybackStatus();
-                            } catch (...) {
-                            }
-                        }
-                        if (!isResponsivePlaybackStatus(status))
-                            continue;
                         if (isSelected)
                             selectedResponsive = true;
-
-                        const bool playing = status == Status::Playing;
                         if (candidateIdentity.player != SmtcPlayerType::Unknown) {
                             if (!firstIdentified)
                                 firstIdentified = candidate;
-                            // 当前会话可能暂停，而另一个受支持会话正在播放。
-                            if (!found && playing)
-                                found = candidate;
-                        } else if (isSelectedPreference ||
-                                   status == Status::Opened || status == Status::Changing) {
+                            if (isCurrent)
+                                currentIdentified = candidate;
+                        } else if (isSelectedPreference || playing || keepDuringTrackChange ||
+                                   playback.status == Status::Opened || playback.status == Status::Changing) {
                             // 切歌时同一会话的播放状态可读，但媒体属性可能暂时缺失。
                             candidateIdentity.player = selectedPlayer;
                             candidateIdentity.sourceAppUserModelId = selectedSourceId;
                         }
-                        if (candidateIdentity.player == SmtcPlayerType::Unknown ||
-                            candidateIdentity.sourceAppUserModelId.empty())
+                        if (candidateIdentity.player == SmtcPlayerType::Unknown)
+                            continue;
+                        if (takesPriority) {
+                            found = candidate;
+                            bestPriority = priority;
+                        }
+                        if (candidateIdentity.sourceAppUserModelId.empty())
                             continue;
 
                         const auto sameSource = [&](const std::wstring& id) {
@@ -1147,16 +1226,13 @@ struct Host {
                         return;
                     }
                 }
-                // 暂停或停止不是切换理由：已选中的会话仍存在时保持选中。否则网易云暂停后，
-                // Windows 当前会话若指向另一个暂停的播放器（如 QQ 音乐），显示会跳走，
-                // 后续控制按钮也会作用到错误的会话上。当通用 SMTC 开关关闭或当前应用被规则排除时不再保留。
+                // 没有播放候选时保留仍可用的会话，避免显示和控件跳到另一个暂停的播放器。
                 if (!found && selectedSessionAlive && !selectedGenericDisallowed &&
                     selectedResponsive)
                     found = selectedSession;
 
-                if (!found && currentListed && isResponsivePlaybackStatus(currentStatus) &&
-                    currentIdentity.player != SmtcPlayerType::Unknown)
-                    found = current;
+                if (!found)
+                    found = currentIdentified;
 
                 // 初次绑定或手动来源已结束时，最后才用列表中第一个可用会话。
                 if (!found && (!selectedSessionAlive || selectedPreferenceEnded))
@@ -1382,10 +1458,10 @@ struct Host {
             }
             initializeManagerOnPollThread();
             {
-                // 通用 SMTC 过滤规则到达前不选择会话，避免短暂绑定应被排除的应用。
+                // 先取得识别规则和播放优先级，再选择首个会话。
                 std::unique_lock<std::mutex> lk(refreshSignal->mtx);
                 refreshSignal->cv.wait(lk, [this] {
-                    return refreshSignal->stopping || refreshSignal->configured;
+                    return refreshSignal->stopping || refreshSignal->pendingSelectionConfig.has_value();
                 });
             }
             requestRefresh(refreshSignal, true);
@@ -1395,6 +1471,7 @@ struct Host {
                 bool rebuildWatchers = false;
                 bool mediaPropertiesChanged = false;
                 std::deque<smtc_ipc::ControlCommand> controls;
+                std::optional<SmtcSelectionConfig> config;
                 std::optional<std::wstring> sourceRequest;
                 std::optional<smtc_ipc::ThumbnailRequest> thumbnailRequest;
                 {
@@ -1413,9 +1490,12 @@ struct Host {
                     refreshSignal->rebuildWatchers = false;
                     refreshSignal->mediaPropertiesChanged = false;
                     controls.swap(refreshSignal->pendingControls);
+                    config.swap(refreshSignal->pendingSelectionConfig);
                     sourceRequest.swap(refreshSignal->pendingSourceSelection);
                     thumbnailRequest.swap(refreshSignal->pendingThumbnail);
                 }
+                if (config)
+                    selectionConfig = std::move(*config);
                 const auto dispatchControls = [&] {
                     for (const auto& action : controls)
                         executeControl(action);
@@ -1424,7 +1504,7 @@ struct Host {
                     dispatchControls();
                 if (refresh || sourceRequest) {
                     try {
-                        updateSession(rebuildWatchers, sourceRequest);
+                        updateSession(rebuildWatchers || config.has_value(), sourceRequest);
                         publishObservedSources();
                         publishSourceSelection();
                         refreshAll(mediaPropertiesChanged);

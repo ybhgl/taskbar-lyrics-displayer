@@ -165,9 +165,11 @@ constexpr int kCmdTaskbarMonitorBase = 151;
 constexpr int kDockQuickAppCommandBase = 21000;
 constexpr int kCmdTaskbarAnchorBase = 22000;
 constexpr int kCmdTaskbarAnchorMax = 64;
-constexpr int kCmdPlaybackSourceAuto = 23000;
-constexpr int kCmdPlaybackSourceBase = kCmdPlaybackSourceAuto + 1;
+constexpr int kCmdPlaybackSourceLatest = 23000;
+constexpr int kCmdPlaybackSourceCustom = kCmdPlaybackSourceLatest + 1;
+constexpr int kCmdPlaybackSourceBase = kCmdPlaybackSourceCustom + 1;
 constexpr int kCmdAiTranslationStyleBase = 24000;
+constexpr int kCmdManagePlaybackPriority = 24999;
 constexpr int kUpdatePromptReleasePage = 1;
 constexpr int kUpdatePromptDownload = 2;
 constexpr int kUpdatePromptAbout = 3;
@@ -308,7 +310,7 @@ private:
     };
     std::unordered_map<const TaskbarHost*, TaskbarOrientationState> taskbarOrientations_;
     std::vector<TaskbarAnchorSpec> activeTaskbarAnchorMenuSpecs_;
-    std::vector<std::wstring> playbackSourceMenuIds_;
+    std::vector<std::wstring> playbackSourceMenuIds_; // 菜单打开期间保留 ID，供原地刷新后的命令定位。
     bool taskbarAllowOverlap_ = false;
     bool taskbarNoSpaceClosePending_ = false;
     bool taskbarRebuildPending_ = false;
@@ -745,6 +747,9 @@ private:
 
     void applyFullscreenRenderMode(int index);
 
+    // 切换渲染后端（硬件/软件光栅），不重启进程。
+    void applySoftwareRender(bool on);
+
     void applyRenderMode(int mode);
 
     void applyHoverControls(bool on);
@@ -943,7 +948,13 @@ private:
 
     void applyGenericSmtcFilterMode(int mode);
 
-    void syncGenericSmtcFilterToMonitor();
+    void syncSmtcSelectionConfigToMonitor();
+    void selectAutomaticPlaybackSource(bool latestFirst);
+    static std::wstring playbackSourceDisplayName(const std::wstring& sourceId);
+    void showAddPlaybackPriorityMenu();
+    void setHighPriorityPlaybackSource(const std::wstring& sourceId, bool highPriority);
+    void moveHighPriorityPlaybackSource(const std::wstring& sourceId, int direction);
+    void commitPlaybackPriorities();
 
     void showAddGenericSmtcAppMenu();
 

@@ -20,7 +20,7 @@ inline constexpr uint32_t kMaxFrameBytes = 8u * 1024u * 1024u;
 
 enum class MessageType : uint8_t {
     // 主进程 → 子进程
-    FilterConfig = 1,
+    SelectionConfig = 1,
     SelectSource = 2,
     Control = 3,
     ThumbnailRequest = 4,
@@ -157,7 +157,7 @@ private:
     size_t offset_ = 0;
 };
 
-Writer encodeFilterConfig(const GenericSmtcFilterConfig& config);
+Writer encodeSelectionConfig(const SmtcSelectionConfig& config);
 Writer encodeSelectSource(const std::wstring& appUserModelId);
 Writer encodeControl(const ControlCommand& command);
 Writer encodeThumbnailRequest(const ThumbnailRequest& request);
@@ -175,7 +175,7 @@ Writer encodeKugouTimelineConfig(const std::wstring& executablePath);
 Writer encodeKugouTimelineStatus(KugouTimelineState state);
 
 // 解码负载（不含类型字节），要求恰好读完全部负载。
-bool decodeFilterConfig(const std::vector<uint8_t>& payload, GenericSmtcFilterConfig& config);
+bool decodeSelectionConfig(const std::vector<uint8_t>& payload, SmtcSelectionConfig& config);
 bool decodeSelectSource(const std::vector<uint8_t>& payload, std::wstring& appUserModelId);
 bool decodeControl(const std::vector<uint8_t>& payload, ControlCommand& command);
 bool decodeThumbnailRequest(const std::vector<uint8_t>& payload, ThumbnailRequest& request);

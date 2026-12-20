@@ -15,6 +15,11 @@
 #include <string>
 #include <vector>
 
+struct SettingsPlaybackPriorityItem {
+    std::wstring sourceId;
+    std::wstring displayName;
+};
+
 // 设置窗口的初始状态快照（打开时由 App 填充）
 struct SettingsState {
     bool idleTextEnabled = true;
@@ -120,6 +125,7 @@ struct SettingsState {
     int coverBackgroundOpacity = 60; // 封面模糊背景不透明度（0~100）
     int renderMode = 0; // 0 正常 1 低渲染 2 完全停止 3 极简
     int frameRate = 1;
+    bool softwareRenderEnabled = false; // 软件光栅后端：常驻内存低，光栅化走 CPU
     bool fullscreenRenderModeEnabled = false;
     int fullscreenRenderMode = 1; // 0 低渲染 1 完全停止 2 极简
     std::wstring fullscreenRenderModeMonitorLabel;
@@ -188,6 +194,7 @@ struct SettingsState {
     bool genericSmtcEnabled = false;
     int genericSmtcFilterMode = 0; // 0 全部应用 1 仅白名单 2 排除黑名单
     std::vector<GenericSmtcAppRule> genericSmtcRules;
+    std::vector<SettingsPlaybackPriorityItem> playbackPriorities;
     std::vector<PlayerOpenRule> playerOpenRules;
     std::vector<SettingsPluginInfo> plugins;
     std::wstring fontDesc;         // 字体设置提示文字（如 "Microsoft YaHei UI, 16px, 常规"）
@@ -297,6 +304,7 @@ struct SettingsActions {
     std::function<void(int)> onCoverBackgroundOpacity;
     std::function<void(int)> onRenderMode;
     std::function<void(int)> onFrameRate;
+    std::function<void(bool)> onSoftwareRender;
     std::function<void(bool)> onFullscreenRenderModeEnabled;
     std::function<void(int)> onFullscreenRenderMode;
     std::function<void()> onChooseFullscreenRenderModeMonitor;
@@ -364,6 +372,9 @@ struct SettingsActions {
     std::function<void(int)> onGenericSmtcFilterMode;
     std::function<void()> onAddGenericSmtcApp;
     std::function<void(int)> onRemoveGenericSmtcApp;
+    std::function<void()> onAddPlaybackPriority;
+    std::function<void(const std::wstring&)> onRemovePlaybackPriority;
+    std::function<void(const std::wstring&, int)> onMovePlaybackPriority;
     std::function<void()> onAddPlayerOpenRule;
     std::function<void(int)> onRemovePlayerOpenRule;
     std::function<void(const std::wstring&, bool)> onPluginEnabled;

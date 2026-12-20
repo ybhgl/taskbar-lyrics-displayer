@@ -5,11 +5,13 @@
 
 namespace graphics {
 
-// DirectWrite 3 能区分常规和降采样的双向抗锯齿。高 DPI 下也显式选用常规模式，
-// 保留显示器的对比度和栅格对齐设置，透明画布仍使用灰度抗锯齿。
+// 透明画布只能使用灰度抗锯齿。光栅化字形在灰度下边缘发硬、笔画密集处糊成一片，
+// 改按字形外形几何抗锯齿并关闭栅格对齐，gamma 取 1.5，与 MacType 的 DirectWrite 配置一致；
+// 外形绘制的位置不对齐像素，浮波等亚像素位移也能连续移动。
 inline void configureTextRendering(ID2D1RenderTarget* target, IDWriteFactory* factory,
                                    HMONITOR monitor) {
     using Microsoft::WRL::ComPtr;
+    constexpr float kTextGamma = 1.5f;
     ComPtr<IDWriteFactory3> factory3;
     ComPtr<IDWriteRenderingParams> defaults;
     ComPtr<IDWriteRenderingParams2> display;
@@ -20,10 +22,10 @@ inline void configureTextRendering(ID2D1RenderTarget* target, IDWriteFactory* fa
 
     ComPtr<IDWriteRenderingParams3> params;
     if (SUCCEEDED(factory3->CreateCustomRenderingParams(
-            display->GetGamma(), display->GetEnhancedContrast(),
+            kTextGamma, display->GetEnhancedContrast(),
             display->GetGrayscaleEnhancedContrast(), display->GetClearTypeLevel(),
-            display->GetPixelGeometry(), DWRITE_RENDERING_MODE1_NATURAL_SYMMETRIC,
-            display->GetGridFitMode(), params.GetAddressOf()))) {
+            display->GetPixelGeometry(), DWRITE_RENDERING_MODE1_OUTLINE,
+            DWRITE_GRID_FIT_MODE_DISABLED, params.GetAddressOf()))) {
         target->SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         target->SetTextRenderingParams(params.Get());
     }

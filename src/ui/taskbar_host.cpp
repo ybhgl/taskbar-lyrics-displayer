@@ -3917,6 +3917,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         return spectrum_.backgroundWaveAnimating();
     }
 
+    void advanceSpectrumWavePhase(ULONGLONG now) {
+        spectrum_.setContext(spectrumContext());
+        spectrum_.advanceWavePhase(now);
+    }
+
     void setSpectrumStyle(SpectrumStyle style) {
         if (spectrumStyle_ == style)
             return;
@@ -6257,6 +6262,14 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         releaseDeviceResources();
         renderer.discard();
         deviceGeneration_ = 0;
+    }
+
+    // 后端切换后主动换代：释放旧设备并重绘，并通知媒体卡片在其所属线程上重置设备。
+    void resetRenderDevice() {
+        discardDeviceResources();
+        requestInvalidation(RenderInvalidation::Paint);
+        requestFrameAndFlush();
+        mediaPopup.resetRenderDevice();
     }
 
     bool bindRenderer(int width, int height) {
@@ -10586,6 +10599,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
         frameNowMs_ = monotonicNowMs();
         updateSpectrumVisuals(frameNowMs_);
+        advanceSpectrumWavePhase(frameNowMs_);
         updateSpectrumEffects(frameNowMs_);
         const bool lyricAnimating = lyricEffectsAnimating();
         if (lyricAnimating || lyricFxWasAnimating_)
@@ -11847,6 +11861,10 @@ void TaskbarHost::setRenderMode(RenderMode mode) {
     thread_->invoke([=, this]() mutable {
         impl_->setRenderMode(mode);
     });
+}
+
+void TaskbarHost::resetRenderDevice() {
+    thread_->invoke([this] { impl_->resetRenderDevice(); });
 }
 
 void TaskbarHost::setSpectrumVisible(bool on) {

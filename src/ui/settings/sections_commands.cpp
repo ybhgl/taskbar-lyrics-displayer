@@ -441,6 +441,27 @@ void SettingsSections::handleCommand(int id, int option) {
             actions.onAddGenericSmtcApp();
         }
         break;
+    case kIdPlaybackPriority: {
+        if (option == -1) {
+            if (actions.onAddPlaybackPriority)
+                actions.onAddPlaybackPriority();
+            break;
+        }
+        if (option < 0)
+            break;
+        const size_t index = static_cast<size_t>(option / kPlaybackPriorityActionCount);
+        const auto action = static_cast<PlaybackPriorityAction>(option % kPlaybackPriorityActionCount);
+        if (!playbackPriorityActionEnabled(index, state.playbackPriorities.size(), action))
+            break;
+        const auto sourceId = state.playbackPriorities[index].sourceId;
+        if (action == PlaybackPriorityAction::Remove) {
+            if (actions.onRemovePlaybackPriority)
+                actions.onRemovePlaybackPriority(sourceId);
+        } else if (actions.onMovePlaybackPriority) {
+            actions.onMovePlaybackPriority(sourceId, action == PlaybackPriorityAction::MoveUp ? -1 : 1);
+        }
+        break;
+    }
     case kIdPlayerOpenRules:
         if (option >= 0) {
             if (static_cast<size_t>(option) < state.playerOpenRules.size() &&
@@ -933,6 +954,12 @@ void SettingsSections::handleCommand(int id, int option) {
     case kIdFrameRate:
         if (actions.onFrameRate)
             actions.onFrameRate(row->selected);
+        break;
+    case kIdSoftwareRender:
+        row->checked = !row->checked;
+        state.softwareRenderEnabled = row->checked;
+        if (actions.onSoftwareRender)
+            actions.onSoftwareRender(row->checked);
         break;
     case kIdFullscreenRenderModeEnabled:
         row->checked = !row->checked;

@@ -187,6 +187,8 @@ struct AboutDialog::Impl {
     HWND hwnd = nullptr;
     HWND notifyHwnd = nullptr; // 关闭时向托盘窗口投递 kMsgDialogClosed
     bool backdrop = false;
+    // 关闭收尾期间忽略缩放/DPI 触发的重排，只让窗口先缩到 1×1 再销毁。
+    bool closing = false;
     bool checking = false;
     bool downloading = false;
     bool installingUpdate = false;
@@ -629,21 +631,33 @@ struct AboutDialog::Impl {
             caption.update(backdrop);
             return 0;
         case WM_SIZE:
+            if (closing)
+                return 0;
             releaseNotes.stop();
             layout();
             surface.invalidate();
             return 0;
         case WM_GETMINMAXINFO:
+            if (closing) {
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize.x = 1;
+                info->ptMinTrackSize.y = 1;
+                return 0;
+            }
             fluent::setDialogMinimumTrackSize(hwnd, reinterpret_cast<MINMAXINFO*>(lp),
                                                kDialogStyle, kDialogExStyle,
                                                kMinClientWidthDip, kMinClientHeightDip);
             return 0;
         case WM_SIZING:
+            if (closing)
+                return TRUE;
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
                                                      caption.minClientAspectRatio(
                                                          kAspectWidthDip, kAspectHeightDip));
             return TRUE;
         case WM_DPICHANGED: {
+            if (closing)
+                return 0;
             fluent::applyDialogDpiChange(hwnd, wp, reinterpret_cast<RECT*>(lp), kDialogStyle,
                                          kDialogExStyle, kMinClientWidthDip,
                                          kMinClientHeightDip);
@@ -663,6 +677,10 @@ struct AboutDialog::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
+            if (closing) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             surface.paint(hdc, backdrop,
                           [this](fluent::FluentDialogSurface::Painter& painter, float w, float h) {
                               paint(painter, w, h);
@@ -671,6 +689,8 @@ struct AboutDialog::Impl {
             return 0;
         }
         case WM_ERASEBKGND:
+            if (closing)
+                return 1;
             surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_MOUSEMOVE: {
@@ -1156,6 +1176,10 @@ struct AboutDialog::Impl {
             downloadCancel->store(true, std::memory_order_relaxed);
         if (hwnd) {
             HWND target = hwnd;
+            // 先缩到 1×1 并移出屏幕，避免系统按窗口像素面积为关闭过渡临时分配合成快照。
+            closing = true;
+            SetWindowPos(target, nullptr, -32000, -32000, 1, 1,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             DestroyWindow(target);
             discardPendingUpdateResults(target);
             discardPendingDownloadMessages(target);

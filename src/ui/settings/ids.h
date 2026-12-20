@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 
 namespace settings_ui {
 inline constexpr int kSettingsPageCount = 12;
@@ -40,6 +41,7 @@ inline constexpr int kIdCoverBackgroundOpacity = 445;
 inline constexpr int kIdHoverControls = 415;
 inline constexpr int kIdRenderMode = 416;
 inline constexpr int kIdFrameRate = 4920;
+inline constexpr int kIdSoftwareRender = 534;
 inline constexpr int kIdHoverControlStyle = 417;
 inline constexpr int kIdInlineControlDisplayMode = 517;
 inline constexpr int kIdShowOtherAppVolumes = 571;
@@ -97,6 +99,20 @@ inline constexpr int kIdGenericSmtcFilterMode = 519;
 inline constexpr int kIdGenericSmtcApps = 520;
 inline constexpr int kIdPlugins = 558;
 inline constexpr int kIdPlayerOpenRules = 559;
+inline constexpr int kIdPlaybackPriority = 564;
+enum class PlaybackPriorityAction { Remove, MoveDown, MoveUp };
+inline constexpr int kPlaybackPriorityActionCount = 3;
+inline constexpr PlaybackPriorityAction kPlaybackPriorityActions[] = {
+    PlaybackPriorityAction::MoveUp, PlaybackPriorityAction::MoveDown, PlaybackPriorityAction::Remove,
+};
+inline constexpr int playbackPriorityOption(size_t index, PlaybackPriorityAction action) {
+    return static_cast<int>(index) * kPlaybackPriorityActionCount + static_cast<int>(action);
+}
+inline constexpr bool playbackPriorityActionEnabled(size_t index, size_t count,
+                                                    PlaybackPriorityAction action) {
+    return index < count && (action != PlaybackPriorityAction::MoveUp || index > 0) &&
+           (action != PlaybackPriorityAction::MoveDown || index + 1 < count);
+}
 // 插件列表：选项 i 为第 i 项的安装/卸载按钮，kPluginToggleOptionBase + i 为其启用开关。
 inline constexpr int kPluginToggleOptionBase = 1000;
 inline constexpr int kIdIdleTextEnabled = 446;

@@ -145,7 +145,8 @@ void SpectrumRenderer::updateSpectrumEffects(ULONGLONG now) {
             now - spectrumLastSparkMs_[band] >= 90) {
             spectrumLastSparkMs_[band] = now;
             for (int i = 0; i < 2; ++i) {
-                spectrumSparks_[spectrumSparkNext_] = {now, level, band, i == 0 ? -1.0f : 1.0f};
+                spectrumSparks_[spectrumSparkNext_] = {now, level, band, i == 0 ? -1.0f : 1.0f,
+                                                       wavePhaseMs_};
                 spectrumSparkNext_ = (spectrumSparkNext_ + 1) % spectrumSparks_.size();
             }
         }
@@ -194,6 +195,15 @@ bool SpectrumRenderer::backgroundWaveAnimating() const {
     // 波浪的相位独立于播放状态和音频电平，暂停后仍需要连续刷新。
     return context_.animations && context_.visible && backgroundWaveEnabled() &&
            context_.scene != DisplayScene::Idle && !context_.minimal && !context_.stopped;
+}
+
+void SpectrumRenderer::advanceWavePhase(ULONGLONG now) {
+    // 右侧波浪只在播放时推进相位，暂停期间偶发的整窗重绘不会让波形跳变；背景波浪保持连续流动。
+    const bool advancing =
+        context_.animations && (context_.playing || backgroundWaveAnimating());
+    if (advancing && wavePhaseTickMs_ != 0 && now > wavePhaseTickMs_)
+        wavePhaseMs_ += now - wavePhaseTickMs_;
+    wavePhaseTickMs_ = now;
 }
 
 float SpectrumRenderer::spectrumClusterW() const {
@@ -410,7 +420,7 @@ float SpectrumRenderer::spectrumSparkOriginY(const SpectrumSpark& spark, float h
         return h - 1.1f - level * std::min(5.0f, h * 0.12f);
     case SpectrumStyle::DreamyWave: {
         const float t = static_cast<float>(spark.band) / (kPresentationSpectrumBands - 1);
-        const float phase = static_cast<float>(spark.bornMs % 60000ULL) / 1000.0f;
+        const float phase = static_cast<float>(spark.wavePhaseMs % 60000ULL) / 1000.0f;
         const float tide =
             std::clamp(0.5f + 0.5f * std::sin(6.2831853f * t * 1.24f + phase * 0.46f - 0.55f) +
                            0.08f * std::sin(6.2831853f * t * 0.60f + phase * 0.24f + 0.7f),
@@ -463,7 +473,7 @@ void SpectrumRenderer::drawWaveSpectrum(float x, float h, float width, float opa
     const float minH = 2.0f;
     const float maxH = std::max(minH + 1.0f, h * 0.76f);
     const float phase =
-        context_.animations ? static_cast<float>(context_.nowMs % 60000ULL) / 1000.0f : 0.0f;
+        context_.animations ? static_cast<float>(wavePhaseMs_ % 60000ULL) / 1000.0f : 0.0f;
 
     std::array<D2D1_POINT_2F, sampleCount> backWave{};
     std::array<D2D1_POINT_2F, sampleCount> middleWave{};

@@ -80,6 +80,12 @@ bool readRules(Reader& reader, std::vector<GenericSmtcAppRule>& rules) {
     return true;
 }
 
+void writeTexts(Writer& writer, const std::vector<std::wstring>& values) {
+    writer.u32(static_cast<uint32_t>(values.size()));
+    for (const auto& value : values)
+        writer.text(value);
+}
+
 bool readTexts(Reader& reader, std::vector<std::wstring>& values) {
     uint32_t count = 0;
     if (!reader.u32(count))
@@ -187,23 +193,27 @@ bool Reader::bytes(std::vector<uint8_t>& value) {
     return raw(value.data(), count);
 }
 
-Writer encodeFilterConfig(const GenericSmtcFilterConfig& config) {
-    Writer writer(MessageType::FilterConfig);
-    writer.boolean(config.enabled);
-    writer.u8(static_cast<uint8_t>(config.mode));
-    writeRules(writer, config.allowList);
-    writeRules(writer, config.blockList);
+Writer encodeSelectionConfig(const SmtcSelectionConfig& config) {
+    Writer writer(MessageType::SelectionConfig);
+    const auto& filter = config.genericFilter;
+    writer.boolean(filter.enabled);
+    writer.u8(static_cast<uint8_t>(filter.mode));
+    writeRules(writer, filter.allowList);
+    writeRules(writer, filter.blockList);
+    writeTexts(writer, config.highPrioritySources);
     return writer;
 }
 
-bool decodeFilterConfig(const std::vector<uint8_t>& payload, GenericSmtcFilterConfig& config) {
+bool decodeSelectionConfig(const std::vector<uint8_t>& payload, SmtcSelectionConfig& config) {
     return decodeWhole(payload, [&](Reader& reader) {
+        auto& filter = config.genericFilter;
         uint8_t mode = 0;
-        if (!reader.boolean(config.enabled) || !reader.u8(mode) ||
+        if (!reader.boolean(filter.enabled) || !reader.u8(mode) ||
             mode > static_cast<uint8_t>(GenericSmtcFilterMode::BlockList))
             return false;
-        config.mode = static_cast<GenericSmtcFilterMode>(mode);
-        return readRules(reader, config.allowList) && readRules(reader, config.blockList);
+        filter.mode = static_cast<GenericSmtcFilterMode>(mode);
+        return readRules(reader, filter.allowList) && readRules(reader, filter.blockList) &&
+               readTexts(reader, config.highPrioritySources);
     });
 }
 
@@ -388,9 +398,7 @@ bool decodeSourceList(const std::vector<uint8_t>& payload, SmtcSourceSelection& 
 
 Writer encodeObservedGenericSources(const std::vector<std::wstring>& sources) {
     Writer writer(MessageType::ObservedGenericSources);
-    writer.u32(static_cast<uint32_t>(sources.size()));
-    for (const auto& source : sources)
-        writer.text(source);
+    writeTexts(writer, sources);
     return writer;
 }
 

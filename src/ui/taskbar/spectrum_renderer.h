@@ -73,6 +73,7 @@ public:
     bool spectrumVisualsAnimating() const;
     void updateSpectrumVisuals(ULONGLONG now);
     bool backgroundWaveAnimating() const;
+    void advanceWavePhase(ULONGLONG now);
     float spectrumClusterW() const;
     float spectrumVisualClusterW(int barCount) const;
     int immersiveSpectrumBarCount(float visualW) const;
@@ -108,6 +109,8 @@ private:
     std::array<float, kPresentationSpectrumBands> spectrumPeaks_{};
     std::array<ULONGLONG, kPresentationSpectrumBands> spectrumPeakHoldUntil_{};
     ULONGLONG spectrumVisualTickMs_ = 0;
+    ULONGLONG wavePhaseMs_ = 0;
+    ULONGLONG wavePhaseTickMs_ = 0;
     Microsoft::WRL::ComPtr<ID2D1DeviceContext> spectrumFxContext_;
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> spectrumFxFrame_;
     std::array<Microsoft::WRL::ComPtr<ID2D1Bitmap1>, 4> spectrumFxHistory_{};
@@ -121,6 +124,7 @@ private:
         float level = 0.0f;
         int band = 0;
         float drift = 0.0f;
+        ULONGLONG wavePhaseMs = 0;
     };
     std::array<SpectrumSpark, 24> spectrumSparks_{};
     std::array<float, kPresentationSpectrumBands> spectrumPreviousLevels_{};

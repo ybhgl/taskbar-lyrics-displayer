@@ -178,6 +178,8 @@ struct RuntimeLogDialog::Impl {
     // 首张状态卡片在滚动内容中的顶边，其余卡片与按钮按它依次排布。
     float statusTop = kPagePadding;
     bool backdrop = false;
+    // 关闭收尾期间忽略缩放/DPI 触发的重排，只让窗口先缩到 1×1 再销毁。
+    bool closing = false;
     int hoverId = 0;
     int pressedId = 0;
     int focusedId = kHitChooseDirectory;
@@ -710,6 +712,8 @@ struct RuntimeLogDialog::Impl {
                 -static_cast<float>(GET_WHEEL_DELTA_WPARAM(wp)) / WHEEL_DELTA * 48.0f, true);
             return 0;
         case WM_SIZE:
+            if (closing)
+                return 0;
             scrollView.stop();
             scrollY = scrollView.offset();
             if (wp == SIZE_MINIMIZED)
@@ -718,16 +722,26 @@ struct RuntimeLogDialog::Impl {
             invalidateContent(true);
             return 0;
         case WM_GETMINMAXINFO:
+            if (closing) {
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize.x = 1;
+                info->ptMinTrackSize.y = 1;
+                return 0;
+            }
             fluent::setDialogMinimumTrackSize(hwnd, reinterpret_cast<MINMAXINFO*>(lp),
                                                kDialogStyle, kDialogExStyle,
                                                kMinClientWidthDip, kMinClientHeightDip);
             return 0;
         case WM_SIZING:
+            if (closing)
+                return TRUE;
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
                                                      caption.minClientAspectRatio(
                                                          kMinClientWidthDip, kMinClientHeightDip));
             return TRUE;
         case WM_DPICHANGED: {
+            if (closing)
+                return 0;
             scrollView.stop();
             scrollY = scrollView.offset();
             scrollLayerPainted = false;
@@ -750,6 +764,10 @@ struct RuntimeLogDialog::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
+            if (closing) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             const LONG viewportRightPx =
                 static_cast<LONG>(std::ceil(scrollViewportRight * surface.dipScale()));
             scrollOnlyPaint = scrollLayerPainted && ps.rcPaint.left >= viewportRightPx;
@@ -761,6 +779,8 @@ struct RuntimeLogDialog::Impl {
             return 0;
         }
         case WM_ERASEBKGND:
+            if (closing)
+                return 1;
             surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_MOUSEMOVE: {
@@ -892,6 +912,10 @@ struct RuntimeLogDialog::Impl {
 
     void destroy() {
         if (hwnd) {
+            // 先缩到 1×1 并移出屏幕，避免系统按窗口像素面积为关闭过渡临时分配合成快照。
+            closing = true;
+            SetWindowPos(hwnd, nullptr, -32000, -32000, 1, 1,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }

@@ -1,6 +1,7 @@
 #include "app/application_internal.h"
 #include "media/player_source.h"
 #include "settings/display_rules.h"
+#include "ui/settings/ids.h"
 #include "ui/taskbar/placement.h"
 namespace lyrics_app {
 
@@ -229,7 +230,6 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
                                                         bool includePlaybackSources,
                                                         std::optional<bool> menuHostVerticalSystemTaskbar) {
     activeTaskbarAnchorMenuSpecs_.clear();
-    playbackSourceMenuIds_.clear();
     std::vector<fluent::FluentMenuItem> items;
     auto addItem = [&items](int id, const wchar_t* text, settings_icon::Kind icon,
                             bool checked = false, bool enabled = true) {
@@ -421,39 +421,50 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
     }
     const auto sourceSelection =
         includePlaybackSources ? monitor.sourceSelection() : SmtcSourceSelection{};
-    if (!sourceSelection.available.empty()) {
+    const bool hasCustomOrder = !settings_.highPriorityPlaybackSources_.empty();
+    if (includePlaybackSources && (!sourceSelection.available.empty() || hasCustomOrder)) {
+        const bool automatic = sourceSelection.preferredAppUserModelId.empty();
+        const bool customOrder = settings_.usesCustomPlaybackOrder();
         fluent::FluentMenuItem sources;
         sources.text = L"播放来源";
         sources.icon = settings_icon::Kind::PlayerDetect;
-        fluent::FluentMenuItem automatic;
-        automatic.id = kCmdPlaybackSourceAuto;
-        automatic.text = L"自动选择";
-        automatic.checked = sourceSelection.preferredAppUserModelId.empty();
-        sources.submenu.push_back(std::move(automatic));
+
+        fluent::FluentMenuItem latest;
+        latest.id = kCmdPlaybackSourceLatest;
+        latest.text = L"自动选择（最新优先）";
+        latest.checked = automatic && !customOrder;
+        sources.submenu.push_back(std::move(latest));
+
+        fluent::FluentMenuItem custom;
+        custom.id = kCmdPlaybackSourceCustom;
+        custom.text = L"自定义顺序";
+        custom.enabled = hasCustomOrder;
+        custom.checked = automatic && customOrder;
+        sources.submenu.push_back(std::move(custom));
+
         for (const auto& source : sourceSelection.available) {
+            const auto& id = source.appUserModelId;
             fluent::FluentMenuItem option;
-            option.id = kCmdPlaybackSourceBase + static_cast<int>(playbackSourceMenuIds_.size());
-            if (const auto* known = player_source::find(source.player))
-                option.text = known->displayName;
-            else
-                option.text = platform_icon::resolveSourceDisplayName(source.appUserModelId);
-            if (option.text.empty() || option.text == L"未知应用")
-                option.text = source.appUserModelId;
-            option.checked = _wcsicmp(source.appUserModelId.c_str(),
-                                      sourceSelection.preferredAppUserModelId.c_str()) == 0;
-            sources.submenu.push_back(std::move(option));
-            playbackSourceMenuIds_.push_back(source.appUserModelId);
-        }
-        for (size_t i = 0; i < playbackSourceMenuIds_.size(); ++i) {
-            auto& option = sources.submenu[i + 1];
-            for (size_t j = i + 1; j < playbackSourceMenuIds_.size(); ++j) {
-                auto& other = sources.submenu[j + 1];
-                if (option.text == other.text) {
-                    option.rightText = playbackSourceMenuIds_[i];
-                    other.rightText = playbackSourceMenuIds_[j];
+            option.text = playbackSourceDisplayName(id);
+            const auto existing = player_source::playbackPriorityIndex(playbackSourceMenuIds_, id);
+            const int index = static_cast<int>(existing.value_or(playbackSourceMenuIds_.size()));
+            if (!existing)
+                playbackSourceMenuIds_.push_back(id);
+
+            option.id = kCmdPlaybackSourceBase + index;
+            option.checked = _wcsicmp(id.c_str(), sourceSelection.preferredAppUserModelId.c_str()) == 0;
+            for (auto& other : sources.submenu) {
+                if (other.id >= kCmdPlaybackSourceBase && other.text == option.text) {
+                    other.rightText = playbackSourceMenuIds_[other.id - kCmdPlaybackSourceBase];
+                    option.rightText = id;
                 }
             }
+            sources.submenu.push_back(std::move(option));
         }
+        fluent::FluentMenuItem manage;
+        manage.id = kCmdManagePlaybackPriority;
+        manage.text = L"打开播放器设置…";
+        sources.submenu.push_back(std::move(manage));
         items.push_back(std::move(sources));
     }
     const bool customLocalAvailable =
@@ -508,6 +519,7 @@ void App::showTrayMenu() {
 void App::showTrayMenu(POINT screenPt, bool includePlaybackSources) {
     if (activeMenuMonitorId_.empty() && taskbarHost)
         activeMenuMonitorId_ = taskbarHost->monitorDeviceName();
+    playbackSourceMenuIds_.clear();
     mainMenuRebuild_ = [this, includePlaybackSources] {
         return buildMenuItems(true, nullptr, includePlaybackSources);
     };
@@ -529,6 +541,7 @@ void App::showTaskbarMenu(const TaskbarContextMenuRequest& request, const Taskba
         const TaskbarHost* host = hostMonitor.empty() ? nullptr : findHostForMonitor(hostMonitor);
         return buildMenuItems(false, host, embedded, verticalSystemTaskbar);
     };
+    playbackSourceMenuIds_.clear();
     mainMenuRebuild_ = [buildItems] { return buildItems(std::nullopt); };
     mainMenuSerial_ = fluent::FluentMenu::show(
         trayHwnd, request.screenPoint, buildItems(request.verticalSystemTaskbar),
@@ -607,12 +620,19 @@ void App::launchIdleApp(const std::wstring& path) {
 }
 
 void App::onMenuCommand(int cmd, const wchar_t* source) {
-    if (cmd == kCmdPlaybackSourceAuto) {
-        runtime_log::writef(L"[action][%s] playback-source=auto", source);
-        monitor.selectSource({});
+    if (cmd == kCmdManagePlaybackPriority) {
+        showSettings();
+        if (settingsDialog && settingsDialog->isOpen())
+            settingsDialog->revealSetting(settings_ui::kIdPlaybackPriority);
         return;
     }
-    if (cmd >= kCmdPlaybackSourceBase &&
+    if (cmd == kCmdPlaybackSourceLatest || cmd == kCmdPlaybackSourceCustom) {
+        const bool latestFirst = cmd == kCmdPlaybackSourceLatest;
+        runtime_log::writef(L"[action][%s] playback-source=%s", source, latestFirst ? L"latest" : L"custom");
+        selectAutomaticPlaybackSource(latestFirst);
+        return;
+    }
+    if (cmd >= kCmdPlaybackSourceBase && cmd < kCmdAiTranslationStyleBase &&
         cmd < kCmdPlaybackSourceBase + static_cast<int>(playbackSourceMenuIds_.size())) {
         const auto& id = playbackSourceMenuIds_[cmd - kCmdPlaybackSourceBase];
         runtime_log::writef(L"[action][%s] playback-source=%s", source, id.c_str());

@@ -147,6 +147,8 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
     HWND hwnd = nullptr;
     HWND notifyHwnd = nullptr; // 关闭时向托盘窗口投递 kMsgDialogClosed
     bool backdrop = false;
+    // 关闭收尾期间忽略缩放/DPI 触发的重排，只让窗口先缩到 1×1 再销毁。
+    bool closing = false;
     std::shared_ptr<std::atomic<bool>> alive = std::make_shared<std::atomic<bool>>(true);
 
     fluent::FluentDialogSurface surface;
@@ -1510,6 +1512,10 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
     void destroy() {
         if (hwnd) {
             HWND target = hwnd;
+            // 先缩到 1×1 并移出屏幕，避免系统按窗口像素面积为关闭过渡临时分配合成快照。
+            closing = true;
+            SetWindowPos(target, nullptr, -32000, -32000, 1, 1,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             DestroyWindow(target);
             discardPendingResults(target);
             hwnd = nullptr;
@@ -1547,6 +1553,8 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
             caption.update(backdrop);
             return 0;
         case WM_SIZE:
+            if (closing)
+                return 0;
             preview.updateLoadingTimer(hwnd);
             candidateScroll = candidateScrollView.offset();
             candidateScrollView.stop();
@@ -1555,6 +1563,8 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
             surface.invalidate();
             return 0;
         case WM_DPICHANGED: {
+            if (closing)
+                return 0;
             fluent::applyDialogDpiChange(hwnd, wp, reinterpret_cast<RECT*>(lp), kDialogStyle,
                                          kDialogExStyle, kMinClientWidthDip,
                                          kMinClientHeightDip);
@@ -1564,11 +1574,19 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
             return 0;
         }
         case WM_GETMINMAXINFO:
+            if (closing) {
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize.x = 1;
+                info->ptMinTrackSize.y = 1;
+                return 0;
+            }
             fluent::setDialogMinimumTrackSize(hwnd, reinterpret_cast<MINMAXINFO*>(lp),
                                                kDialogStyle, kDialogExStyle,
                                                kMinClientWidthDip, kMinClientHeightDip);
             return 0;
         case WM_SIZING:
+            if (closing)
+                return TRUE;
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
                                                      caption.minClientAspectRatio(
                                                          kMinClientWidthDip, kMinClientHeightDip));
@@ -1589,6 +1607,10 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
+            if (closing) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             surface.paint(hdc, backdrop,
                           [this](fluent::FluentDialogSurface::Painter& painter, float w, float h) {
                               paint(painter, w, h);
@@ -1597,6 +1619,8 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
             return 0;
         }
         case WM_ERASEBKGND:
+            if (closing)
+                return 1;
             surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_TIMER:

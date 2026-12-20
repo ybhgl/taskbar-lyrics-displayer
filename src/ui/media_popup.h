@@ -57,6 +57,8 @@ public:
     // 伴听宠物开关；关闭时隐藏宠物并让标题/歌手占用宠物座位。
     void setPetVisible(bool on);
     void refreshTheme();
+    // 后端切换后重建设备链。
+    void resetRenderDevice();
     // animateSongTransition 只由完整展示帧在确认切歌时传入；媒体字段异步补齐不触发转场。
     void setMedia(const OverlayMediaInfo& info, bool available,
                   bool animateSongTransition = false);

@@ -11,6 +11,47 @@ void App::refreshSettingsDialog(bool onlyWhenOpen) {
     refreshOnboarding();
 }
 
+std::wstring App::playbackSourceDisplayName(const std::wstring& sourceId) {
+    if (const auto* known = player_source::find(sourceId))
+        return known->displayName;
+    auto name = platform_icon::resolveSourceDisplayName(sourceId);
+    return name.empty() || name == L"未知应用" ? sourceId : name;
+}
+
+void App::showAddPlaybackPriorityMenu() {
+    const auto sourceSelection = monitor.sourceSelection();
+    std::vector<std::wstring> sourceIds;
+    std::vector<fluent::FluentMenuItem> items;
+    for (const auto& source : sourceSelection.available) {
+        auto key = player_source::playbackPriorityKey(source.appUserModelId);
+        if (player_source::playbackPriorityIndex(settings_.highPriorityPlaybackSources_, key) ||
+            player_source::playbackPriorityIndex(sourceIds, key))
+            continue;
+
+        fluent::FluentMenuItem item;
+        item.id = static_cast<int>(sourceIds.size()) + 1;
+        item.text = playbackSourceDisplayName(key);
+        if (!player_source::find(key) && item.text != key)
+            item.rightText = key;
+        items.push_back(std::move(item));
+        sourceIds.push_back(std::move(key));
+    }
+    if (items.empty()) {
+        fluent::FluentMenuItem empty;
+        empty.text = sourceSelection.available.empty() ? L"暂无已识别的播放来源"
+                                                       : L"已识别的播放器均已加入名单";
+        empty.enabled = false;
+        items.push_back(std::move(empty));
+    }
+    POINT pt{};
+    GetCursorPos(&pt);
+    const HWND owner = (settingsDialog && settingsDialog->isOpen()) ? settingsDialog->hwnd() : trayHwnd;
+    fluent::FluentMenu::show(owner, pt, std::move(items), [this, sourceIds = std::move(sourceIds)](int cmd) {
+        if (cmd > 0 && static_cast<size_t>(cmd) <= sourceIds.size())
+            setHighPriorityPlaybackSource(sourceIds[cmd - 1], true);
+    });
+}
+
 void App::addIdleApp(const std::wstring& path) {
     if (settings_.idleApps_.size() >= kMaxIdleApps)
         return;
@@ -434,7 +475,7 @@ void App::addGenericSmtcRuleFromSource(const std::wstring& sourceId) {
     targetList.push_back(std::move(rule));
     runtime_log::writef(L"[action][generic-smtc] rule-added mode=%d source=%s",
                         static_cast<int>(settings_.genericSmtcFilterMode_), sourceId.c_str());
-    syncGenericSmtcFilterToMonitor();
+    syncSmtcSelectionConfigToMonitor();
     saveSettings();
     refreshSettingsDialog();
 }
@@ -474,7 +515,7 @@ void App::addGenericSmtcRuleFromExe(const std::wstring& exePath) {
     targetList.push_back(std::move(rule));
     runtime_log::writef(L"[action][generic-smtc] rule-added mode=%d exe=%s",
                         static_cast<int>(settings_.genericSmtcFilterMode_), fileName.c_str());
-    syncGenericSmtcFilterToMonitor();
+    syncSmtcSelectionConfigToMonitor();
     saveSettings();
     refreshSettingsDialog();
 }
@@ -494,7 +535,7 @@ void App::removeGenericSmtcRule(int index) {
                         static_cast<int>(settings_.genericSmtcFilterMode_),
                         removed.displayName.c_str());
     targetList.erase(targetList.begin() + index);
-    syncGenericSmtcFilterToMonitor();
+    syncSmtcSelectionConfigToMonitor();
     saveSettings();
     refreshSettingsDialog();
 }

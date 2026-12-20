@@ -117,6 +117,8 @@ struct OnboardingDialog::Impl {
     fluent::FluentDialogSurface surface;
     fluent::CaptionBar caption;
     bool backdrop = false;
+    // 关闭收尾期间忽略缩放/DPI 触发的重排，只让窗口先缩到 1×1 再销毁。
+    bool closing = false;
     fluent::FluentButton backButton;
     fluent::FluentButton nextButton;
     fluent::FluentButton finishButton;
@@ -494,11 +496,15 @@ struct OnboardingDialog::Impl {
             caption.update(backdrop);
             return 0;
         case WM_SIZE:
+            if (closing)
+                return 0;
             buildCards();
             layoutButtons();
             surface.invalidate();
             return 0;
         case WM_DPICHANGED: {
+            if (closing)
+                return 0;
             const auto* suggested = reinterpret_cast<const RECT*>(lp);
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
                          suggested->right - suggested->left, suggested->bottom - suggested->top,
@@ -517,9 +523,21 @@ struct OnboardingDialog::Impl {
             layoutButtons();
             refreshTheme();
             return 0;
+        case WM_GETMINMAXINFO:
+            if (closing) {
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize.x = 1;
+                info->ptMinTrackSize.y = 1;
+                return 0;
+            }
+            break;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
+            if (closing) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             surface.paint(hdc, backdrop,
                           [this](fluent::FluentDialogSurface::Painter& painter, float w, float) {
                               paint(painter, w);
@@ -528,6 +546,8 @@ struct OnboardingDialog::Impl {
             return 0;
         }
         case WM_ERASEBKGND:
+            if (closing)
+                return 1;
             surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_MOUSEMOVE: {
@@ -595,12 +615,12 @@ struct OnboardingDialog::Impl {
             case kIdFinish:
             case kIdSkip:
             case IDCANCEL:
-                DestroyWindow(hwnd);
+                destroy();
                 break;
             }
             return 0;
         case WM_CLOSE:
-            DestroyWindow(hwnd);
+            destroy();
             return 0;
         case WM_DESTROY:
             surface.discard();
@@ -616,6 +636,16 @@ struct OnboardingDialog::Impl {
         }
         return DefWindowProcW(h, msg, wp, lp);
     }
+
+    void destroy() {
+        if (!hwnd)
+            return;
+        // 先缩到 1×1 并移出屏幕，避免系统按窗口像素面积为关闭过渡临时分配合成快照。
+        closing = true;
+        SetWindowPos(hwnd, nullptr, -32000, -32000, 1, 1,
+                     SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
+        DestroyWindow(hwnd);
+    }
 };
 
 OnboardingDialog::OnboardingDialog() : impl_(std::make_unique<Impl>()) {}
@@ -623,7 +653,7 @@ OnboardingDialog::OnboardingDialog() : impl_(std::make_unique<Impl>()) {}
 OnboardingDialog::~OnboardingDialog() {
     if (impl_ && impl_->hwnd) {
         impl_->parent = nullptr;
-        DestroyWindow(impl_->hwnd);
+        impl_->destroy();
     }
 }
 

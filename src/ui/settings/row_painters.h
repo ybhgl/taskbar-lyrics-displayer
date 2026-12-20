@@ -4,9 +4,11 @@
 #include "media/generic_smtc_filter.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/settings/artwork.h"
+#include "ui/settings/ids.h"
 #include "ui/settings/plugin_info.h"
 #include "ui/settings/row.h"
 #include "ui/settings/slider_editor.h"
+#include "ui/settings_dialog.h"
 
 #include <windows.h>
 
@@ -43,6 +45,7 @@ struct RowPaintContext {
     float segmentPosition = 0.0f;
     std::span<const SettingsPluginInfo> plugins;
     std::span<const PlayerOpenRule> playerOpenRules;
+    std::span<const SettingsPlaybackPriorityItem> playbackPriorities;
 };
 
 // 行级悬停权重（不区分选项）与选项级悬停权重。
@@ -51,6 +54,7 @@ float hoverWeight(const RowPaintContext& ctx, int id, int option);
 
 D2D1_RECT_F sliderValueRect(const Row& row);
 D2D1_RECT_F sliderNumberRect(const Row& row);
+D2D1_RECT_F playbackPriorityActionRect(D2D1_RECT_F removeRect, PlaybackPriorityAction action);
 
 void drawButton(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
                 const Row& row);

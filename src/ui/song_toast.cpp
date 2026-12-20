@@ -1147,6 +1147,35 @@ struct SongToast::Impl {
         }
     }
 
+    // 后端切换后重建设备链：隐藏或退场中直接释放旧设备（含闲置计时器保留的设备）；
+    // 可见时换代重绘并重新计时自动隐藏。
+    void resetRenderDevice() {
+        if (!hwnd)
+            return;
+        if (visible && closing)
+            hideImmediate();
+        if (!visible) {
+            if (deviceReleaseAt != 0 || deviceGeneration != 0) {
+                KillTimer(hwnd, kDeviceIdleTimer);
+                deviceReleaseAt = 0;
+                releaseDrawingResources();
+                runtime_log::writef(L"[ui][song-toast] device released for backend switch");
+            }
+            return;
+        }
+        killTimers();
+        releaseDrawingResources();
+        if (!render()) {
+            hideImmediate();
+            return;
+        }
+        renderer.resetRoot();
+        renderer.commit();
+        updateScrollTimer();
+        SetTimer(hwnd, kAutoHideTimer,
+                 static_cast<UINT>(std::clamp(durationSec, 1, 10)) * 1000, nullptr);
+    }
+
     void setMedia(const OverlayMediaInfo& info) {
         if (info.title.empty()) {
             media = info;
@@ -1382,6 +1411,10 @@ void SongToast::setMedia(const OverlayMediaInfo& info) {
 
 void SongToast::hideImmediate() {
     post([this] { impl_->hideImmediate(); });
+}
+
+void SongToast::resetRenderDevice() {
+    post([this] { impl_->resetRenderDevice(); });
 }
 
 void SongToast::refreshTheme() {

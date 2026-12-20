@@ -261,6 +261,8 @@ struct SettingsDialog::Impl {
     int contentCachePixelHeight = 0;
     bool hintHeightsDirty = true;
     bool backdrop = false;
+    // 关闭收尾期间忽略缩放/移动触发的重排，只让窗口先缩到 1×1 再销毁。
+    bool closing = false;
     // 仅在 Mica 生效时隐藏系统标题栏，标题栏按钮与窗口菜单由 CaptionBar 负责。
     fluent::CaptionBar caption_;
     bool customFrame() const { return caption_.active(); }
@@ -2081,7 +2083,8 @@ struct SettingsDialog::Impl {
                 continue;
             }
             if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers ||
-                row.id == kIdAiTrackMatchFirstPlayers || row.id == kIdPlayerOpenRules) {
+                row.id == kIdAiTrackMatchFirstPlayers || row.id == kIdPlayerOpenRules ||
+                row.id == kIdPlaybackPriority) {
                 const float titleTop = y + kTitleTopPadding;
                 placeIcon(titleTop);
                 row.labelRect = D2D1::RectF(labelX, titleTop, innerRight,
@@ -2094,6 +2097,8 @@ struct SettingsDialog::Impl {
                         ? sections_.state.aiTrackMatchFirstPlayers.size()
                     : row.id == kIdPlayerOpenRules
                         ? sections_.state.playerOpenRules.size()
+                    : row.id == kIdPlaybackPriority
+                        ? sections_.state.playbackPriorities.size()
                     : row.id == kIdCustomLocalLyricsPlayers
                         ? (sections_.state.customLocalLyricsScope == 1
                                ? sections_.state.customLocalLyricsPlayers.size()
@@ -2742,6 +2747,7 @@ struct SettingsDialog::Impl {
         ctx.hoverAmount = hoverAmount();
         ctx.plugins = sections_.state.plugins;
         ctx.playerOpenRules = sections_.state.playerOpenRules;
+        ctx.playbackPriorities = sections_.state.playbackPriorities;
         ctx.leaveId = leaveId;
         ctx.leaveOption = leaveOption;
         ctx.leaveAmount = leaveAmount();
@@ -3337,6 +3343,22 @@ struct SettingsDialog::Impl {
                 continue;
             }
             if (row.kind == ControlKind::AppList) {
+                if (row.id == kIdPlaybackPriority) {
+                    const size_t count = sections_.state.playbackPriorities.size();
+                    for (size_t i = 0; i < row.appDeleteRects.size(); ++i) {
+                        for (const auto action : kPlaybackPriorityActions) {
+                            const auto rect = row_painters::playbackPriorityActionRect(row.appDeleteRects[i], action);
+                            if (playbackPriorityActionEnabled(i, count, action) && contains(rect, x, y)) {
+                                if (option)
+                                    *option = playbackPriorityOption(i, action);
+                                return row.id;
+                            }
+                        }
+                    }
+                    if (contains(row.addAppRect, x, y))
+                        return row.id;
+                    continue;
+                }
                 if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers ||
                     row.id == kIdAiTrackMatchFirstPlayers || row.id == kIdPlayerOpenRules) {
                     const size_t listSize =
@@ -3562,10 +3584,14 @@ struct SettingsDialog::Impl {
             caption_.update(backdrop);
             return 0;
         case WM_MOVE:
+            if (closing)
+                return 0;
             if (search_.isOpen() || search_.animating())
                 layoutSearchPalette();
             return 0;
         case WM_SIZE:
+            if (closing)
+                return 0;
             if (wp == SIZE_MINIMIZED) {
                 closeSearchPalette(false, true);
                 return 0;
@@ -3575,16 +3601,26 @@ struct SettingsDialog::Impl {
             surface.invalidate();
             return 0;
         case WM_GETMINMAXINFO:
+            if (closing) {
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize.x = 1;
+                info->ptMinTrackSize.y = 1;
+                return 0;
+            }
             fluent::setDialogMinimumTrackSize(hwnd, reinterpret_cast<MINMAXINFO*>(lp),
                                                kDialogStyle, kDialogExStyle,
                                                kMinClientWidthDip, kMinClientHeightDip);
             return 0;
         case WM_SIZING:
+            if (closing)
+                return TRUE;
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
                                                      caption_.minClientAspectRatio(
                                                          kMinClientWidthDip, kMinClientHeightDip));
             return TRUE;
         case WM_DPICHANGED: {
+            if (closing)
+                return 0;
             stopContentScroll();
             stopNavIndicator();
             fluent::applyDialogDpiChange(hwnd, wp, reinterpret_cast<RECT*>(lp), kDialogStyle,
@@ -3608,6 +3644,10 @@ struct SettingsDialog::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
+            if (closing) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             // 标题栏条带内只有窗口标题、搜索框和标题栏按钮，与导航区一样不必重绘内容层。
             const bool titleBarOnly =
                 customFrame() &&
@@ -3644,6 +3684,8 @@ struct SettingsDialog::Impl {
             return 0;
         }
         case WM_ERASEBKGND:
+            if (closing)
+                return 1;
             surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_MOUSEMOVE: {
@@ -4119,6 +4161,12 @@ struct SettingsDialog::Impl {
             colorPicker.reset();
         }
         if (hwnd) {
+            // 系统隐藏/销毁可见顶层窗口时会按窗口像素面积临时分配约 3 倍大小
+            // 的合成快照（1080p 窗口约 16–20 MB，持续约 0.6 秒）。先把窗口缩到
+            // 1×1 并移出屏幕，让这次系统分配小到可以忽略；随后的销毁仍走正常路径。
+            closing = true;
+            SetWindowPos(hwnd, nullptr, -32000, -32000, 1, 1,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }

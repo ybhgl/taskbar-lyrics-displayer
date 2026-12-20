@@ -75,6 +75,21 @@ const Definition* find(SmtcPlayerType player) noexcept {
     return nullptr;
 }
 
+std::wstring playbackPriorityKey(const std::wstring& sessionId) {
+    if (const auto* source = find(sessionId))
+        return source->sessionIds.front();
+    return sessionId;
+}
+
+std::optional<size_t> playbackPriorityIndex(std::span<const std::wstring> sources,
+                                           const std::wstring& key) noexcept {
+    for (size_t i = 0; i < sources.size(); ++i) {
+        if (_wcsicmp(sources[i].c_str(), key.c_str()) == 0)
+            return i;
+    }
+    return std::nullopt;
+}
+
 const Definition* find(const std::wstring& sessionId) noexcept {
     for (const auto& definition : kDefinitions) {
         for (const wchar_t* candidate : definition.sessionIds) {

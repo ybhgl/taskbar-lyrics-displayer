@@ -89,6 +89,11 @@ struct SmtcSourceSelection {
     std::wstring preferredAppUserModelId; // 空值表示自动选择
 };
 
+struct SmtcSelectionConfig {
+    GenericSmtcFilterConfig genericFilter;
+    std::vector<std::wstring> highPrioritySources; // 按优先级由高到低排列。
+};
+
 // 监听受支持的系统媒体会话。WinRT 会话访问在独立的 SMTC 子进程中完成，
 // 系统组件异常只结束子进程；子进程重启期间保留最后一份快照。
 class SmtcMonitor {
@@ -103,8 +108,8 @@ public:
 
     // onKugouTimelineStatus 在酷狗进度插件状态变化后触发（子进程消息读取线程）。
     void start(ChangeCallback onChange, ChangeCallback onKugouTimelineStatus);
-    // 更新通用 SMTC 开关与白名单/黑名单过滤配置（运行期实时生效，无需重启）。
-    void setGenericSmtcFilter(GenericSmtcFilterConfig config);
+    // 会话识别规则和自动选择优先级在运行期实时生效。
+    void setSelectionConfig(SmtcSelectionConfig config);
     // 仅开关白名单外通用 SMTC 会话识别的便捷入口。
     void setGenericSmtcEnabled(bool enabled);
     // 设置酷狗进度插件可执行文件路径；传空值停用插件。子进程重启后自动补发。

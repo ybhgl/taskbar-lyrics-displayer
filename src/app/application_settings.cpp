@@ -1,6 +1,8 @@
 #include "app/application_internal.h"
+#include "graphics/composition_renderer.h"
 #include "plugins/kugou/kugou_timeline_protocol.h"
 #include "idle/holiday_festival.h"
+#include "media/player_source.h"
 #include "settings/display_rules.h"
 #include "ui/font_style.h"
 #include "ui/resource_format.h"
@@ -1227,6 +1229,18 @@ void App::applyFullscreenRenderModeEnabled(bool on) {
     updateFullscreenCheckTimer();
     syncFullscreenRenderMode(true);
     logSettingBool(L"fullscreen-render-mode-enabled", on);
+    saveSettings();
+    refreshSettingsDialog(true);
+}
+
+void App::applySoftwareRender(bool on) {
+    settings_.softwareRenderEnabled_ = on;
+    render_backend::setPreferred(on ? RenderBackend::Software : RenderBackend::Hardware);
+    logSettingBool(L"software-render", on);
+    // 任务栏宿主（含其中的媒体卡片）与切歌弹窗主动换代；设置窗口在下一次绘制时重建。
+    forEachHost([](TaskbarHost* host) { host->resetRenderDevice(); });
+    if (songToast_)
+        songToast_->resetRenderDevice();
     saveSettings();
     refreshSettingsDialog(true);
 }
@@ -2514,20 +2528,75 @@ void App::applyCustomLocalLyricsScope(int scope) {
     playback_.reloadCurrentLyrics();
 }
 
-void App::syncGenericSmtcFilterToMonitor() {
-    GenericSmtcFilterConfig config;
-    config.enabled = settings_.genericSmtcEnabled_;
-    config.mode = settings_.genericSmtcFilterMode_;
-    config.allowList = settings_.genericSmtcAllowList_;
-    config.blockList = settings_.genericSmtcBlockList_;
-    monitor.setGenericSmtcFilter(std::move(config));
+void App::syncSmtcSelectionConfigToMonitor() {
+    SmtcSelectionConfig config;
+    config.genericFilter.enabled = settings_.genericSmtcEnabled_;
+    config.genericFilter.mode = settings_.genericSmtcFilterMode_;
+    config.genericFilter.allowList = settings_.genericSmtcAllowList_;
+    config.genericFilter.blockList = settings_.genericSmtcBlockList_;
+    if (settings_.usesCustomPlaybackOrder())
+        config.highPrioritySources = settings_.highPriorityPlaybackSources_;
+    monitor.setSelectionConfig(std::move(config));
+}
+
+void App::selectAutomaticPlaybackSource(bool latestFirst) {
+    const bool hasCustomOrder = !settings_.highPriorityPlaybackSources_.empty();
+    if (!latestFirst && !hasCustomOrder)
+        return;
+
+    const bool preferenceChanged = hasCustomOrder && settings_.playbackLatestFirstOverride_ != latestFirst;
+    if (preferenceChanged) {
+        settings_.playbackLatestFirstOverride_ = latestFirst;
+        syncSmtcSelectionConfigToMonitor();
+    }
+    // 先应用自动选择规则，再解除手动选择。
+    monitor.selectSource({});
+    if (preferenceChanged)
+        saveSettings();
+}
+
+void App::setHighPriorityPlaybackSource(const std::wstring& sourceId, bool highPriority) {
+    const auto key = player_source::playbackPriorityKey(sourceId);
+    if (key.empty())
+        return;
+    auto& sources = settings_.highPriorityPlaybackSources_;
+    const auto index = player_source::playbackPriorityIndex(sources, key);
+    if (highPriority == index.has_value())
+        return;
+    if (highPriority)
+        sources.push_back(key);
+    else
+        sources.erase(sources.begin() + *index);
+    runtime_log::writef(L"[action][setting] playback-source-priority source=%s high=%d",
+                        key.c_str(), highPriority ? 1 : 0);
+    commitPlaybackPriorities();
+}
+
+void App::moveHighPriorityPlaybackSource(const std::wstring& sourceId, int direction) {
+    auto& sources = settings_.highPriorityPlaybackSources_;
+    const auto index = player_source::playbackPriorityIndex(sources, sourceId);
+    if (!index)
+        return;
+    if (direction == -1 && *index > 0)
+        std::swap(sources[*index - 1], sources[*index]);
+    else if (direction == 1 && *index + 1 < sources.size())
+        std::swap(sources[*index], sources[*index + 1]);
+    else
+        return;
+    commitPlaybackPriorities();
+}
+
+void App::commitPlaybackPriorities() {
+    syncSmtcSelectionConfigToMonitor();
+    saveSettings();
+    refreshMainMenu();
 }
 
 void App::applyGenericSmtcEnabled(bool on) {
     if (settings_.genericSmtcEnabled_ == on)
         return;
     settings_.genericSmtcEnabled_ = on;
-    syncGenericSmtcFilterToMonitor();
+    syncSmtcSelectionConfigToMonitor();
     logSettingBool(L"generic-smtc", on);
     refreshSettingsDialog();
     saveSettings();
@@ -2540,7 +2609,7 @@ void App::applyGenericSmtcFilterMode(int mode) {
     if (settings_.genericSmtcFilterMode_ == next)
         return;
     settings_.genericSmtcFilterMode_ = next;
-    syncGenericSmtcFilterToMonitor();
+    syncSmtcSelectionConfigToMonitor();
     logSettingInt(L"generic-smtc-filter-mode", static_cast<int>(next));
     refreshSettingsDialog();
     saveSettings();
@@ -2618,7 +2687,7 @@ void App::loadSettings() {
         playback_.lyricProvider().setCustomLocalLyricsConfig(settings_.customLocalLyricsEnabled_,
                                                              settings_.customLocalLyricsPath_);
         syncCustomLocalLyricsScopeToProvider();
-        syncGenericSmtcFilterToMonitor();
+        syncSmtcSelectionConfigToMonitor();
     } catch (const std::exception&) {
         showSettingsError(L"load-exception",
                           L"读取设置文件时发生异常，文件可能损坏或当前账户没有访问权限。\n\n"
@@ -2631,6 +2700,9 @@ void App::loadSettings() {
                                                      L"设置文件路径：\n" +
                                                          settingsPath_);
     }
+    // 后端偏好须在创建任何窗口前就位。
+    render_backend::setPreferred(settings_.softwareRenderEnabled_ ? RenderBackend::Software
+                                                                 : RenderBackend::Hardware);
     idle_.finishSettingsLoad();
     if (migrateLegacyLogDirectory)
         saveSettings();
@@ -3081,6 +3153,7 @@ SettingsState App::currentSettingsState() const {
     st.coverBackgroundOpacity = settings_.coverBackgroundOpacity_;
     st.renderMode = renderMode_;
     st.frameRate = settings_.frameRate_;
+    st.softwareRenderEnabled = settings_.softwareRenderEnabled_;
     st.fullscreenRenderModeEnabled = settings_.fullscreenRenderModeEnabled_;
     st.fullscreenRenderMode = settings_.fullscreenRenderMode_ == RenderMode::Low       ? 0
                               : settings_.fullscreenRenderMode_ == RenderMode::Minimal ? 2
@@ -3170,6 +3243,9 @@ SettingsState App::currentSettingsState() const {
     else if (settings_.genericSmtcFilterMode_ == GenericSmtcFilterMode::BlockList)
         st.genericSmtcRules = settings_.genericSmtcBlockList_;
     prepareGenericSmtcRuleIcons(st.genericSmtcRules);
+    const auto prioritySources = settings_.highPriorityPlaybackSources_;
+    for (const auto& id : prioritySources)
+        st.playbackPriorities.push_back({id, playbackSourceDisplayName(id)});
     st.playerOpenRules = settings_.playerOpenRules_;
     for (auto& rule : st.playerOpenRules)
         prepareGenericSmtcRuleIcon(rule.player);
@@ -3352,6 +3428,7 @@ SettingsActions App::buildSettingsActions() {
         saveSettings();
     };
     act.onFullscreenRenderModeEnabled = [this](bool on) { applyFullscreenRenderModeEnabled(on); };
+    act.onSoftwareRender = [this](bool on) { applySoftwareRender(on); };
     act.onFullscreenRenderMode = [this](int index) { applyFullscreenRenderMode(index); };
     act.onChooseFullscreenRenderModeMonitor = [this] { showFullscreenRenderModeMonitorMenu(); };
     act.onTaskbarContextMenu = [this](bool on) { applyTaskbarContextMenu(on); };
@@ -3442,6 +3519,13 @@ SettingsActions App::buildSettingsActions() {
     act.onGenericSmtcFilterMode = [this](int mode) { applyGenericSmtcFilterMode(mode); };
     act.onAddGenericSmtcApp = [this] { showAddGenericSmtcAppMenu(); };
     act.onRemoveGenericSmtcApp = [this](int index) { removeGenericSmtcRule(index); };
+    act.onAddPlaybackPriority = [this] { showAddPlaybackPriorityMenu(); };
+    act.onRemovePlaybackPriority = [this](const std::wstring& id) {
+        setHighPriorityPlaybackSource(id, false);
+    };
+    act.onMovePlaybackPriority = [this](const std::wstring& id, int direction) {
+        moveHighPriorityPlaybackSource(id, direction);
+    };
     act.onAddPlayerOpenRule = [this] { showAddPlayerRuleMenu(PlayerRuleList::OpenProgram); };
     act.onRemovePlayerOpenRule = [this](int index) { removePlayerOpenRule(index); };
     act.onPluginEnabled = [this](const std::wstring& id, bool on) {

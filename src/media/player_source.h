@@ -2,6 +2,7 @@
 
 #include "media/smtc_monitor.h"
 
+#include <optional>
 #include <span>
 #include <string>
 
@@ -19,6 +20,9 @@ struct Definition {
 
 const Definition* find(SmtcPlayerType player) noexcept;
 const Definition* find(const std::wstring& sessionId) noexcept;
+std::wstring playbackPriorityKey(const std::wstring& sessionId);
+std::optional<size_t> playbackPriorityIndex(std::span<const std::wstring> sources,
+                                           const std::wstring& key) noexcept;
 
 inline SmtcPlayerType resolvePlayerType(const std::wstring& sessionId) noexcept {
     if (const auto* source = find(sessionId))

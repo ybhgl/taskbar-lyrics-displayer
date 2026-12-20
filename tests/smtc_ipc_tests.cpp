@@ -73,7 +73,7 @@ TEST_CASE("smtc_ipc.full_report_round_trip") {
     EXPECT_TRUE(decoded.shuffleReported && decoded.shuffle);
 }
 
-TEST_CASE("smtc_ipc.control_and_filter_round_trip") {
+TEST_CASE("smtc_ipc.control_and_selection_config_round_trip") {
     smtc_ipc::ControlCommand command;
     command.action = smtc_ipc::ControlAction::CycleRepeat;
     command.hostSession = 3;
@@ -95,25 +95,28 @@ TEST_CASE("smtc_ipc.control_and_filter_round_trip") {
     EXPECT_TRUE(decodedCommand.canNext);
     EXPECT_FALSE(decodedCommand.canPrev);
 
-    GenericSmtcFilterConfig config;
-    config.enabled = true;
-    config.mode = GenericSmtcFilterMode::BlockList;
+    SmtcSelectionConfig config;
+    config.genericFilter.enabled = true;
+    config.genericFilter.mode = GenericSmtcFilterMode::BlockList;
     GenericSmtcAppRule rule;
     rule.sourceId = L"Microsoft.ZuneMusic_8wekyb3d8bbwe!Microsoft.ZuneMusic";
     rule.processName = L"msedge.exe";
     rule.displayName = L"不传输的展示名";
-    config.blockList.push_back(rule);
-    GenericSmtcFilterConfig decodedConfig;
-    EXPECT_TRUE(smtc_ipc::decodeFilterConfig(
-        payloadOf(smtc_ipc::encodeFilterConfig(config), smtc_ipc::MessageType::FilterConfig),
+    config.genericFilter.blockList.push_back(rule);
+    config.highPrioritySources = {L"Spotify.exe", L"QQMusic.exe"};
+    SmtcSelectionConfig decodedConfig;
+    EXPECT_TRUE(smtc_ipc::decodeSelectionConfig(
+        payloadOf(smtc_ipc::encodeSelectionConfig(config), smtc_ipc::MessageType::SelectionConfig),
         decodedConfig));
-    EXPECT_TRUE(decodedConfig.enabled);
-    EXPECT_EQ(decodedConfig.mode, GenericSmtcFilterMode::BlockList);
-    EXPECT_TRUE(decodedConfig.allowList.empty());
-    EXPECT_EQ(decodedConfig.blockList.size(), size_t{1});
-    EXPECT_EQ(decodedConfig.blockList[0].sourceId, rule.sourceId);
-    EXPECT_EQ(decodedConfig.blockList[0].processName, rule.processName);
-    EXPECT_TRUE(decodedConfig.blockList[0].displayName.empty());
+    const auto& filter = decodedConfig.genericFilter;
+    EXPECT_TRUE(filter.enabled);
+    EXPECT_EQ(filter.mode, GenericSmtcFilterMode::BlockList);
+    EXPECT_TRUE(filter.allowList.empty());
+    EXPECT_EQ(filter.blockList.size(), size_t{1});
+    EXPECT_EQ(filter.blockList[0].sourceId, rule.sourceId);
+    EXPECT_EQ(filter.blockList[0].processName, rule.processName);
+    EXPECT_TRUE(filter.blockList[0].displayName.empty());
+    EXPECT_TRUE(decodedConfig.highPrioritySources == config.highPrioritySources);
 }
 
 TEST_CASE("smtc_ipc.thumbnail_and_source_list_round_trip") {

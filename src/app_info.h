@@ -7,7 +7,7 @@ inline constexpr wchar_t kEnglishName[] = L"Windows Taskbar Lyrics";
 inline constexpr wchar_t kAppUserModelId[] = L"H0308.WindowsTaskbarLyrics";
 
 // 发布新版本时同步修改这里，并使用相同的版本号创建 GitHub Release 标签（本分支不提供 Gitee 更新源）。
-inline constexpr wchar_t kVersion[] = L"3.3.0";
+inline constexpr wchar_t kVersion[] = L"3.4.0";
 inline constexpr wchar_t kProjectUrl[] =
     L"https://github.com/ybhgl/taskbar-lyrics-displayer";
 inline constexpr wchar_t kLatestReleasePage[] =

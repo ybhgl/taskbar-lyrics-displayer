@@ -284,6 +284,20 @@ COLORREF accentColor() {
 
 void releaseThreadThemeResources() { gThreadUiSettings = nullptr; }
 
+namespace {
+
+bool transparencyEffectsEnabled() {
+    try {
+        if (!gThreadUiSettings)
+            gThreadUiSettings = winrt::Windows::UI::ViewManagement::UISettings{};
+        return gThreadUiSettings.AdvancedEffectsEnabled();
+    } catch (...) {
+        return true;
+    }
+}
+
+} // namespace
+
 D2D1_COLOR_F toD2D(COLORREF c, float alpha) {
     return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, alpha);
 }
@@ -370,9 +384,15 @@ bool styleDialogWindow(HWND hwnd, bool transientWindow) {
     // 标题栏由 DWM 绘制材质，不再用自定义实色覆盖。
     const COLORREF captionColor = 0xFFFFFFFF; // DWMWA_COLOR_DEFAULT
     DwmSetWindowAttribute(hwnd, DWMWA_CAPTION_COLOR, &captionColor, sizeof(captionColor));
-    const int type = kDwmsbtMainWindow;
-    bool backdrop =
-        SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type)));
+    // 关闭系统透明效果时 DWM 仍接受材质设置，但只按普通框架绘制，扩展区域会露出标题栏底色。
+    bool backdrop = false;
+    if (transparencyEffectsEnabled()) {
+        const int type = kDwmsbtMainWindow;
+        backdrop =
+            SUCCEEDED(DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type)));
+    } else {
+        clearBackdrop(hwnd);
+    }
     const MARGINS margins = backdrop ? MARGINS{-1, -1, -1, -1} : MARGINS{};
     if (FAILED(DwmExtendFrameIntoClientArea(hwnd, &margins))) {
         clearBackdrop(hwnd);

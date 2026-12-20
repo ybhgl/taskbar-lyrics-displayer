@@ -851,6 +851,8 @@ void SettingsSections::syncThemeFontRows(const SettingsState& s) {
         row->enabled = s.renderMode != static_cast<int>(RenderMode::Low) &&
                        s.renderMode != static_cast<int>(RenderMode::Stopped);
     }
+    if (auto* row = findRow(kIdSoftwareRender))
+        row->checked = s.softwareRenderEnabled;
     if (auto* row = findRow(kIdFullscreenRenderModeEnabled))
         row->checked = s.fullscreenRenderModeEnabled;
     if (auto* row = findRow(kIdFullscreenRenderModeMonitor)) {
@@ -871,6 +873,11 @@ void SettingsSections::syncThemeFontRows(const SettingsState& s) {
 }
 
 void SettingsSections::syncPlayerRows(const SettingsState& s) {
+    if (auto* row = findRow(kIdPlaybackPriority)) {
+        row->minHeight = kIdleAppsBaseH +
+                         static_cast<float>(std::max<size_t>(1, s.playbackPriorities.size())) * kIdleAppItemH;
+        row->height = row->minHeight;
+    }
     const int mode = std::clamp(s.genericSmtcFilterMode, 0, 2);
     if (auto* row = findRow(kIdGenericSmtcEnabled))
         row->checked = s.genericSmtcEnabled;

@@ -133,6 +133,8 @@ struct FontPickerDialog::Impl {
     HWND hwnd = nullptr;
     HWND notifyHwnd = nullptr; // 关闭时向托盘窗口投递 kMsgDialogClosed
     bool backdrop = false;
+    // 关闭收尾期间忽略缩放/DPI 触发的重排，只让窗口先缩到 1×1 再销毁。
+    bool closing = false;
 
     fluent::FluentDialogSurface surface;
     fluent::CompositedScrollView familyScrollView;
@@ -1163,6 +1165,8 @@ struct FontPickerDialog::Impl {
             caption.update(backdrop);
             return 0;
         case WM_SIZE:
+            if (closing)
+                return 0;
             familyScroll = familyScrollView.offset();
             sizeScroll = sizeScrollView.offset();
             familyScrollView.stop();
@@ -1171,6 +1175,8 @@ struct FontPickerDialog::Impl {
             surface.invalidate();
             return 0;
         case WM_DPICHANGED: {
+            if (closing)
+                return 0;
             fluent::applyDialogDpiChange(hwnd, wp, reinterpret_cast<RECT*>(lp), kDialogStyle,
                                          kDialogExStyle, kMinClientWidthDip,
                                          kMinClientHeightDip);
@@ -1179,11 +1185,19 @@ struct FontPickerDialog::Impl {
             return 0;
         }
         case WM_GETMINMAXINFO:
+            if (closing) {
+                auto* info = reinterpret_cast<MINMAXINFO*>(lp);
+                info->ptMinTrackSize.x = 1;
+                info->ptMinTrackSize.y = 1;
+                return 0;
+            }
             fluent::setDialogMinimumTrackSize(hwnd, reinterpret_cast<MINMAXINFO*>(lp),
                                                kDialogStyle, kDialogExStyle,
                                                kMinClientWidthDip, kMinClientHeightDip);
             return 0;
         case WM_SIZING:
+            if (closing)
+                return TRUE;
             fluent::enforceDialogMinimumAspectRatio(hwnd, wp, reinterpret_cast<RECT*>(lp),
                                                      caption.minClientAspectRatio(
                                                          kAspectWidthDip, kAspectHeightDip));
@@ -1203,6 +1217,10 @@ struct FontPickerDialog::Impl {
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
+            if (closing) {
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
             const float scale = surface.dipScale();
             const auto onlyBar = [&](const D2D1_RECT_F& rect) {
                 return ps.rcPaint.left >= std::floor((rect.right - kScrollBarHitWidth) * scale) &&
@@ -1217,6 +1235,8 @@ struct FontPickerDialog::Impl {
             return 0;
         }
         case WM_ERASEBKGND:
+            if (closing)
+                return 1;
             surface.eraseBackground(reinterpret_cast<HDC>(wp), backdrop);
             return 1;
         case WM_MOUSEMOVE: {
@@ -1583,6 +1603,10 @@ struct FontPickerDialog::Impl {
 
     void destroy() {
         if (hwnd) {
+            // 先缩到 1×1 并移出屏幕，避免系统按窗口像素面积为关闭过渡临时分配合成快照。
+            closing = true;
+            SetWindowPos(hwnd, nullptr, -32000, -32000, 1, 1,
+                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOREDRAW);
             DestroyWindow(hwnd);
             hwnd = nullptr;
         }

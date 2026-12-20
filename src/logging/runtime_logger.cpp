@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdarg>
@@ -24,6 +25,7 @@
 #include <mutex>
 #include <map>
 #include <sstream>
+#include <string_view>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -96,12 +98,6 @@ uint64_t fileTimeValue(const FILETIME& value) {
     return result.QuadPart;
 }
 
-std::wstring processIdText() {
-    wchar_t buffer[32]{};
-    swprintf_s(buffer, L"%lu", GetCurrentProcessId());
-    return buffer;
-}
-
 struct CpuSample {
     uint64_t process = 0;
     uint64_t system = 0;
@@ -120,7 +116,8 @@ CpuSample readCpuSample() {
 
 struct GpuSampler {
     PDH_HQUERY query = nullptr;
-    std::vector<PDH_HCOUNTER> counters;
+    PDH_HCOUNTER counter = nullptr;
+    const std::wstring instancePrefix = L"pid_" + std::to_wstring(GetCurrentProcessId()) + L"_";
     bool firstSample = true;
 
     ~GpuSampler() {
@@ -131,73 +128,59 @@ struct GpuSampler {
         if (query)
             PdhCloseQuery(query);
         query = nullptr;
-        counters.clear();
+        counter = nullptr;
         firstSample = true;
     }
 
     bool initialize() {
+        if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS)
+            return false;
+
+        // 渲染设备重建后，通配查询可采集新出现的 GPU 引擎实例。
+        if (PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0,
+                                  &counter) == ERROR_SUCCESS)
+            return true;
+
         reset();
-
-        DWORD counterChars = 0;
-        DWORD instanceChars = 0;
-        const PDH_STATUS sizeStatus = PdhEnumObjectItemsW(
-            nullptr, nullptr, L"GPU Engine", nullptr, &counterChars, nullptr, &instanceChars,
-            PERF_DETAIL_WIZARD, 0);
-        if (sizeStatus != PDH_MORE_DATA && sizeStatus != ERROR_SUCCESS)
-            return false;
-        if (instanceChars == 0)
-            return false;
-
-        std::vector<wchar_t> counterNames(static_cast<size_t>(counterChars) + 1);
-        std::vector<wchar_t> instanceNames(static_cast<size_t>(instanceChars) + 1);
-        if (PdhEnumObjectItemsW(nullptr, nullptr, L"GPU Engine", counterNames.data(),
-                                &counterChars, instanceNames.data(), &instanceChars,
-                                PERF_DETAIL_WIZARD, 0) != ERROR_SUCCESS)
-            return false;
-
-        const std::wstring pidToken = L"pid_" + processIdText();
-        for (const wchar_t* instance = instanceNames.data(); instance && *instance;
-             instance += wcslen(instance) + 1) {
-            const std::wstring instanceName(instance);
-            if (instanceName.rfind(pidToken + L"_", 0) != 0)
-                continue;
-
-            std::wstring path = L"\\GPU Engine(";
-            path += instance;
-            path += L")\\Utilization Percentage";
-            if (!query && PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS)
-                return false;
-            PDH_HCOUNTER counter = nullptr;
-            if (PdhAddEnglishCounterW(query, path.c_str(), 0, &counter) == ERROR_SUCCESS &&
-                counter)
-                counters.push_back(counter);
-        }
-        return query != nullptr && !counters.empty();
+        return false;
     }
 
     double sample() {
-        if (!query || counters.empty()) {
-            if (!initialize())
-                return -1.0;
-        }
+        if (!query && !initialize())
+            return -1.0;
 
         const PDH_STATUS collectStatus = PdhCollectQueryData(query);
-        if (collectStatus != ERROR_SUCCESS)
+        if (collectStatus != ERROR_SUCCESS) {
+            firstSample = true;
+            if (collectStatus != PDH_NO_DATA)
+                reset();
             return -1.0;
+        }
         if (firstSample) {
             firstSample = false;
             return -1.0;
         }
 
+        DWORD bufferSize = 0;
+        DWORD itemCount = 0;
+        if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &bufferSize, &itemCount,
+                                         nullptr) != PDH_MORE_DATA || bufferSize == 0)
+            return -1.0;
+
+        std::vector<uint8_t> buffer(bufferSize);
+        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
+        if (PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &bufferSize, &itemCount,
+                                         items) != ERROR_SUCCESS)
+            return -1.0;
+
         double maximum = 0.0;
         bool valid = false;
-        for (PDH_HCOUNTER counter : counters) {
-            PDH_FMT_COUNTERVALUE value{};
-            DWORD type = 0;
-            if (PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, &type, &value) !=
-                    ERROR_SUCCESS ||
+        for (DWORD i = 0; i < itemCount; ++i) {
+            const auto& item = items[i];
+            const auto& value = item.FmtValue;
+            if (!item.szName || !std::wstring_view(item.szName).starts_with(instancePrefix) ||
                 (value.CStatus != PDH_CSTATUS_NEW_DATA &&
-                 value.CStatus != PDH_CSTATUS_VALID_DATA))
+                 value.CStatus != PDH_CSTATUS_VALID_DATA) || !std::isfinite(value.doubleValue))
                 continue;
             maximum = std::max(maximum, value.doubleValue);
             valid = true;

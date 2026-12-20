@@ -230,6 +230,7 @@ inline settings_icon::Kind iconForRow(int id) {
     case kIdCustomLocalLyricsPlayers:
     case kIdAiTrackMatchFirstPlayers:
     case kIdPlayerOpenRules:
+    case kIdPlaybackPriority:
         return Kind::Apps;
     // 频谱
     case kIdSpectrum:
@@ -341,6 +342,7 @@ inline settings_icon::Kind iconForRow(int id) {
     // 性能与存储
     case kIdFrameRate:
         return Kind::Film;
+    case kIdSoftwareRender:
     case kIdRenderMode:
         return Kind::Bolt;
     case kIdFullscreenRenderMode:
