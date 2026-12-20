@@ -835,6 +835,32 @@ void SettingsSections::handleCommand(int id, int option) {
         if (actions.onResourcePublicNetworkProbe)
             actions.onResourcePublicNetworkProbe(row->checked);
         break;
+    case kIdBatteryAlert:
+        row->checked = !row->checked;
+        state.batteryAlertEnabled = row->checked;
+        updateBatteryAlertRowsEnabled();
+        if (actions.onBatteryAlertEnabled)
+            actions.onBatteryAlertEnabled(row->checked);
+        break;
+    case kIdBatteryAlertDevices:
+        if (actions.onEditBatteryAlertDevices)
+            actions.onEditBatteryAlertDevices();
+        break;
+    case kIdBatteryAlertDuration:
+        state.batteryAlertDurationSec = row->value;
+        if (actions.onBatteryAlertDuration)
+            actions.onBatteryAlertDuration(row->value);
+        break;
+    case kIdBatteryAlertPosition:
+        state.batteryAlertPosition = std::clamp(row->selected, 0, 1);
+        if (actions.onBatteryAlertPosition)
+            actions.onBatteryAlertPosition(state.batteryAlertPosition);
+        break;
+    case kIdBatteryAlertMonitor:
+        state.batteryAlertFollowMouseMonitor = row->selected == 1;
+        if (actions.onBatteryAlertFollowMouseMonitor)
+            actions.onBatteryAlertFollowMouseMonitor(state.batteryAlertFollowMouseMonitor);
+        break;
     case kIdTaskbarBackground:
         state.taskbarBackground = row->selected;
         updateCoverBackgroundRowsEnabled();

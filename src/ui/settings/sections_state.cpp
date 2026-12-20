@@ -801,6 +801,38 @@ void SettingsSections::syncSongToastRows(const SettingsState& s) {
         row->enabled = !minimal && s.songToastEnabled && s.songToastPreviewAvailable;
 }
 
+void SettingsSections::updateBatteryAlertRowsEnabled() {
+    const bool minimal = state.renderMode == kRenderModeMinimal;
+    if (auto* row = findRow(kIdBatteryAlert))
+        row->enabled = !minimal;
+    const bool enabled = !minimal && state.batteryAlertEnabled;
+    const int dependent[] = {kIdBatteryAlertDevices, kIdBatteryAlertDuration,
+                             kIdBatteryAlertPosition, kIdBatteryAlertMonitor};
+    for (int id : dependent) {
+        if (auto* row = findRow(id))
+            row->enabled = enabled;
+    }
+    if (auto* row = findRow(kIdBatteryAlertDevices)) {
+        row->controlText =
+            state.batteryAlertSummary.empty() ? L"设置…" : state.batteryAlertSummary;
+    }
+}
+
+void SettingsSections::syncBatteryAlertRows(const SettingsState& s) {
+    const bool minimal = s.renderMode == kRenderModeMinimal;
+    if (auto* row = findRow(kIdBatteryAlert))
+        row->checked = minimal ? false : s.batteryAlertEnabled;
+    if (auto* row = findRow(kIdBatteryAlertDuration))
+        row->value = std::clamp(s.batteryAlertDurationSec, 1, 10);
+    if (auto* row = findRow(kIdBatteryAlertPosition))
+        row->selected = std::clamp(s.batteryAlertPosition, 0, 1);
+    if (auto* row = findRow(kIdBatteryAlertMonitor))
+        row->selected = s.batteryAlertFollowMouseMonitor ? 1 : 0;
+    if (auto* row = findRow(kIdBatteryAlertDevices))
+        row->controlText = s.batteryAlertSummary.empty() ? L"设置…" : s.batteryAlertSummary;
+    updateBatteryAlertRowsEnabled();
+}
+
 void SettingsSections::syncThemeFontRows(const SettingsState& s) {
     if (auto* row = findRow(kIdUiFontSource))
         row->selected = static_cast<int>(s.uiFontSource);
@@ -883,6 +915,7 @@ void SettingsSections::update(const SettingsState& s) {
     syncPlayerRows(s);
     syncFloatingCardRows(s);
     syncSongToastRows(s);
+    syncBatteryAlertRows(s);
     settings_ui::updateLyricRows(rows[kLyricsPage], s);
     settings_ui::updateAiRows(rows[kAiPage], s);
     updateCacheCleanupRow();

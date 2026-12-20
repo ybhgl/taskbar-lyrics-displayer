@@ -143,6 +143,11 @@ struct SettingsState {
     int songToastPosition = 1;      // 0 中上 1 中下
     bool songToastFollowMouseMonitor = false;
     bool songToastPreviewAvailable = false;
+    bool batteryAlertEnabled = false;    // 低电量提醒总开关
+    int batteryAlertDurationSec = 4;     // 提醒弹窗停留秒数（1~10）
+    int batteryAlertPosition = 1;        // 0 中上 1 中下
+    bool batteryAlertFollowMouseMonitor = false;
+    std::wstring batteryAlertSummary;    // 「提醒设备与阈值」按钮摘要
     fluent::ThemeMode taskbarThemeMode = fluent::ThemeMode::FollowSystem;
     fluent::ThemeMode windowThemeMode = fluent::ThemeMode::FollowApp;
     bool verticalTaskbar = false; // 侧边任务栏：禁用不适合窄栏的设置项
@@ -314,6 +319,11 @@ struct SettingsActions {
     std::function<void(int)> onSongToastPosition;
     std::function<void(bool)> onSongToastFollowMouseMonitor;
     std::function<void()> onPreviewSongToast;
+    std::function<void(bool)> onBatteryAlertEnabled;
+    std::function<void(int)> onBatteryAlertDuration;
+    std::function<void(int)> onBatteryAlertPosition;
+    std::function<void(bool)> onBatteryAlertFollowMouseMonitor;
+    std::function<void()> onEditBatteryAlertDevices;
     std::function<void(fluent::ThemeMode)> onTaskbarTheme;
     std::function<void(fluent::ThemeMode)> onWindowTheme;
     std::function<void()> onPickFont;

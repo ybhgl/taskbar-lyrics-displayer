@@ -3,6 +3,7 @@
 #include "idle/holiday_festival.h"
 #include "settings/display_rules.h"
 #include "ui/font_style.h"
+#include "ui/resource_format.h"
 #include <algorithm>
 #include <cwchar>
 #include <ctime>
@@ -697,6 +698,8 @@ void App::flushBackgroundBlurSettingsSave() {
         logSettingInt(L"cover-background-opacity", settings_.coverBackgroundOpacity_);
     if (std::exchange(songToastDurationLogPending_, false))
         logSettingInt(L"song-toast-duration", settings_.songToastDurationSec_);
+    if (std::exchange(batteryAlertDurationLogPending_, false))
+        logSettingInt(L"battery-alert-duration", settings_.batteryAlertDurationSec_);
     saveSettings();
 }
 
@@ -1146,6 +1149,7 @@ bool App::applyEffectiveRenderMode(int mode) {
     } else if (songToast_) {
         songToast_->setEnabled(settings_.songToastEnabled_);
     }
+    updateBatteryStatusMonitor();
     if (isRenderMode(RenderMode::Stopped))
         cancelTaskbarAutoRestore();
     else if (taskbarAutoClosedForNoSpace_ && !taskbarHost)
@@ -1495,6 +1499,248 @@ void App::notifySongToast() {
                         presentation_.frame().media.artist.c_str());
 }
 
+void App::applyBatteryAlertEnabled(bool on) {
+    settings_.batteryAlertEnabled_ = on;
+    if (!on && batteryAlertDialog_)
+        batteryAlertDialog_.reset();
+    logSettingBool(L"battery-alert", on);
+    saveSettings();
+    updateBatteryStatusMonitor();
+    if (on)
+        checkBatteryAlerts();
+}
+
+void App::applyBatteryAlertDuration(int seconds) {
+    settings_.batteryAlertDurationSec_ = std::clamp(seconds, 1, 10);
+    if (batteryAlertToast_)
+        batteryAlertToast_->setDurationSec(settings_.batteryAlertDurationSec_);
+    scheduleSliderSettingsSave(batteryAlertDurationLogPending_);
+}
+
+void App::applyBatteryAlertPosition(int position) {
+    settings_.batteryAlertTop_ = position == 0;
+    if (batteryAlertToast_)
+        batteryAlertToast_->setPlacementTop(settings_.batteryAlertTop_);
+    logSettingInt(L"battery-alert-position", settings_.batteryAlertTop_ ? 0 : 1);
+    saveSettings();
+}
+
+void App::applyBatteryAlertFollowMouseMonitor(bool follow) {
+    settings_.batteryAlertFollowMouseMonitor_ = follow;
+    if (batteryAlertToast_)
+        batteryAlertToast_->setFollowMouseMonitor(follow);
+    logSettingBool(L"battery-alert-follow-mouse-monitor", follow);
+    saveSettings();
+}
+
+void App::applyBatteryAlertRule(const std::wstring& deviceId, bool enabled, int thresholdPercent) {
+    if (deviceId.empty())
+        return;
+    const int threshold = std::clamp(thresholdPercent, battery_alert::kMinThresholdPercent,
+                                     battery_alert::kMaxThresholdPercent);
+    auto found = std::find_if(settings_.batteryAlertDevices_.begin(),
+                              settings_.batteryAlertDevices_.end(),
+                              [&deviceId](const battery_alert::DeviceRule& rule) {
+                                  return rule.deviceId == deviceId;
+                              });
+    if (found != settings_.batteryAlertDevices_.end()) {
+        if (found->enabled == enabled && found->thresholdPercent == threshold)
+            return;
+        found->enabled = enabled;
+        found->thresholdPercent = threshold;
+    } else {
+        const battery_alert::DeviceRule defaults{deviceId, true,
+                                                 battery_alert::kDefaultThresholdPercent};
+        if (defaults.enabled == enabled && defaults.thresholdPercent == threshold)
+            return;
+        settings_.batteryAlertDevices_.push_back({deviceId, enabled, threshold});
+    }
+    runtime_log::writef(L"[action][battery-alert] rule device=%s enabled=%d threshold=%d",
+                        deviceId.c_str(), enabled ? 1 : 0, threshold);
+    saveSettings();
+    batteryAlertTracker_.resetDevice(deviceId);
+    checkBatteryAlerts();
+}
+
+std::wstring App::batteryAlertSummary() const {
+    if (batteryStatusSamples_.empty())
+        return {};
+    int enabled = 0;
+    int total = 0;
+    std::vector<std::wstring> seen;
+    for (const auto& sample : batteryStatusSamples_) {
+        const std::wstring id = battery_alert::optionIdForBattery(sample);
+        if (id.empty() || std::find(seen.begin(), seen.end(), id) != seen.end())
+            continue;
+        seen.push_back(id);
+        ++total;
+        const auto* rule = battery_alert::findRule(settings_.batteryAlertDevices_, id);
+        if (!rule || rule->enabled)
+            ++enabled;
+    }
+    if (total == 0)
+        return {};
+    if (enabled == 0)
+        return L"未启用任何设备";
+    return L"已启用 " + std::to_wstring(enabled) + L"/" + std::to_wstring(total) + L" 台";
+}
+
+std::vector<BatteryAlertDialogDevice> App::batteryAlertDialogDevices() const {
+    std::vector<BatteryAlertDialogDevice> rows;
+    for (const auto& sample : batteryStatusSamples_) {
+        const std::wstring id = battery_alert::optionIdForBattery(sample);
+        if (id.empty())
+            continue;
+        const bool duplicate = std::any_of(rows.begin(), rows.end(), [&id](const auto& row) {
+            return row.deviceId == id;
+        });
+        if (duplicate)
+            continue;
+        BatteryAlertDialogDevice row;
+        row.deviceId = id;
+        row.title = resource_ui::batteryOptionLabel(sample);
+        if (row.title.empty())
+            row.title = id;
+        if (sample.charging)
+            row.status = L"充电中";
+        else if (sample.percent >= 0)
+            row.status = L"当前 " + std::to_wstring(sample.percent) + L"%";
+        const auto* rule = battery_alert::findRule(settings_.batteryAlertDevices_, id);
+        row.enabled = rule ? rule->enabled : true;
+        row.thresholdPercent =
+            rule ? rule->thresholdPercent : battery_alert::kDefaultThresholdPercent;
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+void App::showBatteryAlertDialog() {
+    if (batteryAlertDialog_ && batteryAlertDialog_->isOpen()) {
+        SetForegroundWindow(batteryAlertDialog_->hwnd());
+        return;
+    }
+    batteryAlertDialog_.reset();
+    auto dialog = std::make_unique<BatteryAlertDialog>();
+    HWND parent = settingsDialog ? settingsDialog->hwnd() : trayHwnd;
+    if (!dialog->create(GetModuleHandleW(nullptr), parent, batteryAlertDialogDevices()))
+        return;
+    dialog->setChangeCallback([this](const std::wstring& deviceId, bool enabled, int threshold) {
+        applyBatteryAlertRule(deviceId, enabled, threshold);
+    });
+    batteryAlertDialog_ = std::move(dialog);
+    batteryAlertDialog_->show();
+}
+
+void App::refreshBatteryAlertDialog() {
+    if (batteryAlertDialog_ && batteryAlertDialog_->isOpen())
+        batteryAlertDialog_->setDevices(batteryAlertDialogDevices());
+}
+
+void App::updateBatteryStatusMonitor() {
+    const bool shouldRun =
+        settings_.batteryAlertEnabled_ && !isMinimalRenderMode() && !shutdownRequested_;
+    if (shouldRun) {
+        if (!batteryStatusMonitor_) {
+            HWND window = appMessageHwnd_;
+            auto monitor = std::make_unique<system_monitor::BatteryStatusMonitor>(3);
+            monitor->start([window](std::vector<system_monitor::BatteryDeviceSample> samples) {
+                if (!window)
+                    return;
+                auto* payload = new BatteryStatusPayload();
+                payload->batteries = std::move(samples);
+                if (!PostMessageW(window, kMsgBatteryStatusUpdated, 0,
+                                  reinterpret_cast<LPARAM>(payload)))
+                    delete payload;
+            });
+            batteryStatusMonitor_ = std::move(monitor);
+        }
+    } else if (batteryStatusMonitor_) {
+        batteryStatusMonitor_.reset();
+        batteryStatusSamples_.clear();
+        refreshBatteryAlertDialog();
+    }
+    if (!shouldRun) {
+        if (batteryAlertToast_)
+            batteryAlertToast_->setEnabled(false);
+    } else if (batteryAlertToast_) {
+        batteryAlertToast_->setEnabled(true);
+    }
+}
+
+void App::onBatteryStatusUpdated(std::vector<system_monitor::BatteryDeviceSample> batteries) {
+    if (shutdownRequested_)
+        return;
+    bool devicesChanged = batteries.size() != batteryStatusSamples_.size();
+    if (!devicesChanged) {
+        for (size_t i = 0; i < batteries.size(); ++i) {
+            const auto& old = batteryStatusSamples_[i];
+            const auto& fresh = batteries[i];
+            if (battery_alert::optionIdForBattery(old) !=
+                    battery_alert::optionIdForBattery(fresh) ||
+                old.kind != fresh.kind || old.deviceType != fresh.deviceType ||
+                old.name != fresh.name || old.brand != fresh.brand) {
+                devicesChanged = true;
+                break;
+            }
+        }
+    }
+    batteryStatusSamples_ = std::move(batteries);
+    refreshBatteryAlertDialog();
+    checkBatteryAlerts();
+    if (devicesChanged)
+        refreshSettingsDialog(false);
+}
+
+void App::checkBatteryAlerts() {
+    if (!settings_.batteryAlertEnabled_ || isMinimalRenderMode() || shutdownRequested_)
+        return;
+    std::vector<battery_alert::DeviceStatus> devices;
+    devices.reserve(batteryStatusSamples_.size());
+    for (const auto& sample : batteryStatusSamples_) {
+        const std::wstring id = battery_alert::optionIdForBattery(sample);
+        if (id.empty())
+            continue;
+        system_monitor::BatteryDeviceSample normalized = sample;
+        normalized.id = id;
+        devices.push_back({id, std::move(normalized)});
+    }
+    const auto events = batteryAlertTracker_.update(settings_.batteryAlertDevices_, devices);
+    for (const auto& event : events) {
+        const auto found = std::find_if(devices.begin(), devices.end(),
+                                        [&event](const battery_alert::DeviceStatus& status) {
+                                            return status.optionId == event.deviceId;
+                                        });
+        if (found != devices.end())
+            notifyBatteryAlert(event, found->sample);
+    }
+}
+
+void App::notifyBatteryAlert(const battery_alert::AlertEvent& event,
+                             const system_monitor::BatteryDeviceSample& sample) {
+    const std::wstring subtitle = resource_ui::batteryOptionLabel(sample);
+    if (subtitle.empty())
+        return;
+    if (!batteryAlertToast_) {
+        auto toast = std::make_unique<BatteryAlertToast>();
+        if (!toast->create(GetModuleHandleW(nullptr)))
+            return;
+        toast->setEnabled(true);
+        toast->setDurationSec(settings_.batteryAlertDurationSec_);
+        toast->setPlacementTop(settings_.batteryAlertTop_);
+        toast->setFollowMouseMonitor(settings_.batteryAlertFollowMouseMonitor_);
+        batteryAlertToast_ = std::move(toast);
+    }
+    BatteryAlertToastInfo info;
+    info.subtitle = subtitle;
+    info.deviceType = sample.deviceType;
+    info.system = sample.kind == system_monitor::BatteryDeviceKind::System;
+    info.percent = event.percent;
+    batteryAlertToast_->showAlert(info);
+    runtime_log::writef(L"[action][battery-alert] shown device=%s title=%s percent=%d threshold=%d",
+                        event.deviceId.c_str(), subtitle.c_str(), event.percent,
+                        event.thresholdPercent);
+}
+
 void App::refreshThemeWindows() {
     auto refresh = [](HWND hwnd) {
         if (hwnd) {
@@ -1516,9 +1762,12 @@ void App::refreshThemeWindows() {
     refresh(idleWelcomeDialog ? idleWelcomeDialog->hwnd() : nullptr);
     refresh(tickTickApiTokenDialog ? tickTickApiTokenDialog->hwnd() : nullptr);
     refresh(aiServiceFieldDialog_ ? aiServiceFieldDialog_->hwnd() : nullptr);
+    refresh(batteryAlertDialog_ ? batteryAlertDialog_->hwnd() : nullptr);
     refresh(updatePromptHwnd_);
     if (songToast_)
         songToast_->refreshTheme();
+    if (batteryAlertToast_)
+        batteryAlertToast_->refreshTheme();
 }
 
 void App::refreshTheme() {
@@ -2857,6 +3106,11 @@ SettingsState App::currentSettingsState() const {
     st.songToastFollowMouseMonitor = settings_.songToastFollowMouseMonitor_;
     st.songToastPreviewAvailable =
         st.mediaSessionAlive && !presentation_.frame().media.title.empty();
+    st.batteryAlertEnabled = settings_.batteryAlertEnabled_;
+    st.batteryAlertDurationSec = settings_.batteryAlertDurationSec_;
+    st.batteryAlertPosition = settings_.batteryAlertTop_ ? 0 : 1;
+    st.batteryAlertFollowMouseMonitor = settings_.batteryAlertFollowMouseMonitor_;
+    st.batteryAlertSummary = batteryAlertSummary();
     st.taskbarThemeMode = settings_.taskbarThemeMode_;
     st.windowThemeMode = settings_.windowThemeMode_;
     st.followAlbum = settings_.lyricFollowAlbum_;
@@ -3122,6 +3376,13 @@ SettingsActions App::buildSettingsActions() {
         applySongToastFollowMouseMonitor(follow);
     };
     act.onPreviewSongToast = [this] { notifySongToast(); };
+    act.onBatteryAlertEnabled = [this](bool on) { applyBatteryAlertEnabled(on); };
+    act.onBatteryAlertDuration = [this](int seconds) { applyBatteryAlertDuration(seconds); };
+    act.onBatteryAlertPosition = [this](int position) { applyBatteryAlertPosition(position); };
+    act.onBatteryAlertFollowMouseMonitor = [this](bool follow) {
+        applyBatteryAlertFollowMouseMonitor(follow);
+    };
+    act.onEditBatteryAlertDevices = [this] { showBatteryAlertDialog(); };
     act.onTaskbarTheme = [this](fluent::ThemeMode mode) { applyTaskbarTheme(mode); };
     act.onWindowTheme = [this](fluent::ThemeMode mode) { applyWindowTheme(mode); };
     act.onPickFont = [this] { pickFont(); };

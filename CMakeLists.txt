@@ -288,6 +288,7 @@ add_executable(WindowsTaskbarLyrics
     src/monitor/network_sampler.cpp
     src/monitor/disk_sampler.cpp
     src/monitor/battery_sampler.cpp
+    src/monitor/battery_status_monitor.cpp
     src/monitor/battery/battery_engine.cpp
     src/monitor/battery/system_batteries.cpp
     src/monitor/battery/ble_batteries.cpp
@@ -311,6 +312,8 @@ add_executable(WindowsTaskbarLyrics
     src/ui/app_volume_list.cpp
     src/ui/dock_backdrop.cpp
     src/ui/song_toast.cpp
+    src/ui/battery_alert_dialog.cpp
+    src/ui/battery_alert_toast.cpp
     src/ui/app_icon.cpp
     src/ui/platform_icon.cpp
     src/ui/fluent_dialog_surface.cpp

@@ -738,6 +738,26 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     songToastSkipFullscreen_ = j.value("songToastSkipFullscreen", true);
     songToastTop_ = j.value("songToastPosition", std::string("bottom")) == "top";
     songToastFollowMouseMonitor_ = j.value("songToastFollowMouseMonitor", false);
+    batteryAlertEnabled_ = j.value("batteryAlert", false);
+    batteryAlertDurationSec_ = std::clamp(j.value("batteryAlertDuration", 4), 1, 10);
+    batteryAlertTop_ = j.value("batteryAlertPosition", std::string("bottom")) == "top";
+    batteryAlertFollowMouseMonitor_ = j.value("batteryAlertFollowMouseMonitor", false);
+    batteryAlertDevices_.clear();
+    if (j.contains("batteryAlertDevices") && j["batteryAlertDevices"].is_array()) {
+        for (const auto& item : j["batteryAlertDevices"]) {
+            if (!item.is_object())
+                continue;
+            battery_alert::DeviceRule rule;
+            rule.deviceId = toWide(item.value("id", std::string()));
+            if (rule.deviceId.empty() || battery_alert::findRule(batteryAlertDevices_, rule.deviceId))
+                continue;
+            rule.enabled = item.value("enabled", true);
+            rule.thresholdPercent =
+                std::clamp(item.value("threshold", battery_alert::kDefaultThresholdPercent),
+                           battery_alert::kMinThresholdPercent, battery_alert::kMaxThresholdPercent);
+            batteryAlertDevices_.push_back(std::move(rule));
+        }
+    }
     taskbarThemeMode_ = themeModeFromConfig(j.value("taskbarTheme", std::string("system")),
                                             fluent::ThemeMode::FollowSystem);
     windowThemeMode_ = themeModeFromConfig(j.value("windowTheme", std::string("app")),
@@ -1198,6 +1218,17 @@ nlohmann::json AppSettings::toJson() const {
     j["songToastSkipFullscreen"] = songToastSkipFullscreen_;
     j["songToastPosition"] = songToastTop_ ? "top" : "bottom";
     j["songToastFollowMouseMonitor"] = songToastFollowMouseMonitor_;
+    j["batteryAlert"] = batteryAlertEnabled_;
+    j["batteryAlertDuration"] = batteryAlertDurationSec_;
+    j["batteryAlertPosition"] = batteryAlertTop_ ? "top" : "bottom";
+    j["batteryAlertFollowMouseMonitor"] = batteryAlertFollowMouseMonitor_;
+    nlohmann::json batteryAlertDevices = nlohmann::json::array();
+    for (const auto& rule : batteryAlertDevices_) {
+        batteryAlertDevices.push_back({{"id", toUtf8(rule.deviceId)},
+                                       {"enabled", rule.enabled},
+                                       {"threshold", rule.thresholdPercent}});
+    }
+    j["batteryAlertDevices"] = std::move(batteryAlertDevices);
     j["taskbarTheme"] = themeModeConfigName(taskbarThemeMode_);
     j["windowTheme"] = themeModeConfigName(windowThemeMode_);
     j["spectrum"] = spectrumOn_;

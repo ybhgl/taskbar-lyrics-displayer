@@ -104,6 +104,7 @@ void SettingsSections::createMonitorScopeRows() {
 
 void SettingsSections::createTaskbarModeRows() {
     const bool vertical = state.editingMonitorVertical;
+    const bool minimal = minimalModeActive();
     const bool monitorActive = !state.multiMonitorConnected || state.monitorEnabled;
     addHeader(kTaskbarModePage, L"展示模式");
     addRadio(kTaskbarModePage, kIdTaskbarViewMode, L"任务栏歌词展示模式", nullptr,
@@ -310,6 +311,33 @@ void SettingsSections::createTaskbarModeRows() {
                L"只显示数值，翻页或悬停时短暂显示指标名称。",
                40.0f, kRowTallH);
     dockResourceHideLabels.checked = state.dockResourceHideLabels;
+    addHeader(kTaskbarModePage, L"低电量提醒");
+    Row& batteryAlert = addRow(
+        kTaskbarModePage, kIdBatteryAlert, ControlKind::Toggle, L"低电量提醒",
+        L"电池电量低于阈值时在屏幕上弹出提醒；充电中的设备不提醒，每个设备每次运行只提醒一次。",
+        40.0f, kRowTallH);
+    batteryAlert.checked = minimal ? false : state.batteryAlertEnabled;
+    batteryAlert.enabled = !minimal;
+    Row& batteryAlertDevices = addButton(
+        kTaskbarModePage, kIdBatteryAlertDevices, L"提醒设备与阈值",
+        L"为电脑电池与已连接的电池外设分别设置是否提醒及触发阈值；断开的设备会保留设置，重新连接后沿用。",
+        L"设置…", kRowTallH);
+    batteryAlertDevices.controlText =
+        state.batteryAlertSummary.empty() ? L"设置…" : state.batteryAlertSummary;
+    batteryAlertDevices.enabled = !minimal && state.batteryAlertEnabled;
+    Row& batteryAlertDuration = addSlider(kTaskbarModePage, kIdBatteryAlertDuration,
+                                          L"低电量提醒显示时长", state.batteryAlertDurationSec,
+                                          !minimal && state.batteryAlertEnabled);
+    batteryAlertDuration.minValue = 1;
+    batteryAlertDuration.maxValue = 10;
+    batteryAlertDuration.valueSuffix = L" 秒";
+    addRadio(kTaskbarModePage, kIdBatteryAlertMonitor, L"显示器选择",
+             L"提醒出现时确定，之后不随鼠标移动。", {L"主显示器", L"当前鼠标所在显示器"},
+             state.batteryAlertFollowMouseMonitor ? 1 : 0, !minimal && state.batteryAlertEnabled,
+             kRowTallH);
+    addRadio(kTaskbarModePage, kIdBatteryAlertPosition, L"低电量提醒位置", nullptr,
+             {L"中上", L"中下"}, std::clamp(state.batteryAlertPosition, 0, 1),
+             !minimal && state.batteryAlertEnabled, kRowH);
     const bool resourceExtrasEnabled =
         state.taskbarViewMode == 2 ||
         (state.taskbarViewMode == 0 && state.embeddedResourceMonitor);

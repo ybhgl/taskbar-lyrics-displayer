@@ -37,5 +37,7 @@ constexpr UINT kMsgPlayerOpenProgramReady = WM_APP + 29;
 constexpr UINT kMsgLogDirectoryReady = WM_APP + 30;
 // 双击资源监视区域启动应用：选好了要启动的程序（向后顺延，避开上游新占用号段）。
 constexpr UINT kMsgResourceLaunchAppReady = WM_APP + 31;
+// 低电量提醒后台电池轮询结果（BatteryStatusMonitor 从采样线程投递）。
+constexpr UINT kMsgBatteryStatusUpdated = WM_APP + 32;
 
 constexpr UINT_PTR kTimerTickTickStartupRetry = 6;

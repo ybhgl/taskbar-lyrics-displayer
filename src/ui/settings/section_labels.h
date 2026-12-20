@@ -177,6 +177,16 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Battery;
     case kIdResourcePublicNetworkProbe:
         return Kind::Target;
+    case kIdBatteryAlert:
+        return Kind::Battery;
+    case kIdBatteryAlertDevices:
+        return Kind::Checklist;
+    case kIdBatteryAlertDuration:
+        return Kind::Duration;
+    case kIdBatteryAlertMonitor:
+        return Kind::Display;
+    case kIdBatteryAlertPosition:
+        return Kind::Position;
     case kIdDockResourceSmallFont:
         return Kind::Compact;
     case kIdDockResourceHideLabels:

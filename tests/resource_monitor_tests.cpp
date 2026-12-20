@@ -7,6 +7,7 @@
 #include "monitor/resource_types.h"
 #include "ui/popup_placement.h"
 #include "ui/resource_detail_tab.h"
+#include "model/battery_alert.h"
 #include "model/taskbar_appearance.h"
 #include "settings/app_settings.h"
 
@@ -370,4 +371,131 @@ TEST_CASE("popup_placement.center_on_mouse_and_clamp") {
                                                          SIZE{400, 200}, 12);
     EXPECT_EQ(negative.x, -1908);
     EXPECT_EQ(negative.y, 400);
+}
+
+TEST_CASE("battery_alert.tracker_triggers_once_skips_charging_and_resets") {
+    using namespace battery_alert;
+    DeviceRule rule{kSystemBatteryOptionId, true, 20};
+    DeviceStatus device;
+    device.optionId = kSystemBatteryOptionId;
+    device.sample.kind = BatteryDeviceKind::System;
+    device.sample.present = true;
+    device.sample.percent = 15;
+    device.sample.charging = false;
+
+    Tracker tracker;
+    auto events = tracker.update({rule}, {device});
+    EXPECT_EQ(events.size(), 1u);
+    EXPECT_EQ(events[0].deviceId, std::wstring(kSystemBatteryOptionId));
+    EXPECT_EQ(events[0].percent, 15);
+    EXPECT_EQ(events[0].thresholdPercent, 20);
+    // 每个设备每次运行只提醒一次。
+    EXPECT_TRUE(tracker.update({rule}, {device}).empty());
+
+    // 充电中跳过并清除该设备记录；拔电后仍低于阈值可再次提醒。
+    device.sample.charging = true;
+    EXPECT_TRUE(tracker.update({rule}, {device}).empty());
+    device.sample.charging = false;
+    events = tracker.update({rule}, {device});
+    EXPECT_EQ(events.size(), 1u);
+    EXPECT_TRUE(tracker.update({rule}, {device}).empty());
+
+    // 修改该设备设置后清除记录。
+    tracker.resetDevice(kSystemBatteryOptionId);
+    EXPECT_EQ(tracker.update({rule}, {device}).size(), 1u);
+
+    // 等于阈值不提醒；禁用规则不提醒；阈值 1 时 0% 触发。
+    Tracker edge;
+    device.sample.percent = 20;
+    EXPECT_TRUE(edge.update({rule}, {device}).empty());
+    rule.enabled = false;
+    device.sample.percent = 5;
+    EXPECT_TRUE(edge.update({rule}, {device}).empty());
+    rule.enabled = true;
+    rule.thresholdPercent = 1;
+    device.sample.percent = 0;
+    EXPECT_EQ(edge.update({rule}, {device}).size(), 1u);
+}
+
+TEST_CASE("battery_alert.level_and_icon_mapping") {
+    EXPECT_TRUE(battery_alert::levelForPercent(100) == battery_alert::AlertLevel::Normal);
+    EXPECT_TRUE(battery_alert::levelForPercent(60) == battery_alert::AlertLevel::Normal);
+    EXPECT_TRUE(battery_alert::levelForPercent(59) == battery_alert::AlertLevel::Warning);
+    EXPECT_TRUE(battery_alert::levelForPercent(20) == battery_alert::AlertLevel::Warning);
+    EXPECT_TRUE(battery_alert::levelForPercent(19) == battery_alert::AlertLevel::Critical);
+    EXPECT_TRUE(battery_alert::levelForPercent(0) == battery_alert::AlertLevel::Critical);
+
+    BatteryDeviceSample mouse;
+    mouse.id = L"bt-mouse";
+    mouse.kind = BatteryDeviceKind::External;
+    mouse.deviceType = L"mouse";
+    EXPECT_TRUE(battery_alert::iconForDevice(mouse) == battery_alert::DeviceIcon::Mouse);
+    EXPECT_EQ(battery_alert::optionIdForBattery(mouse), std::wstring(L"bt-mouse"));
+
+    BatteryDeviceSample system;
+    system.id = L"ACPI\\PNP0C0A\\1";
+    system.kind = BatteryDeviceKind::System;
+    EXPECT_TRUE(battery_alert::iconForDevice(system) == battery_alert::DeviceIcon::Computer);
+    EXPECT_EQ(battery_alert::optionIdForBattery(system), std::wstring(kSystemBatteryOptionId));
+}
+
+TEST_CASE("battery_alert.settings_persistence_roundtrip") {
+    AppSettings defaults;
+    EXPECT_FALSE(defaults.batteryAlertEnabled_);
+    EXPECT_EQ(defaults.batteryAlertDurationSec_, 4);
+    EXPECT_FALSE(defaults.batteryAlertTop_);
+    EXPECT_FALSE(defaults.batteryAlertFollowMouseMonitor_);
+    EXPECT_TRUE(defaults.batteryAlertDevices_.empty());
+
+    // 旧配置缺少相关键：保持默认关闭与空规则。
+    nlohmann::json legacy = defaults.toJson();
+    legacy.erase("batteryAlert");
+    legacy.erase("batteryAlertDuration");
+    legacy.erase("batteryAlertPosition");
+    legacy.erase("batteryAlertFollowMouseMonitor");
+    legacy.erase("batteryAlertDevices");
+    AppSettings loaded;
+    bool migrate = false;
+    loaded.readJson(legacy, false, migrate);
+    EXPECT_FALSE(loaded.batteryAlertEnabled_);
+    EXPECT_EQ(loaded.batteryAlertDurationSec_, 4);
+    EXPECT_FALSE(loaded.batteryAlertTop_);
+    EXPECT_TRUE(loaded.batteryAlertDevices_.empty());
+
+    AppSettings custom;
+    custom.batteryAlertEnabled_ = true;
+    custom.batteryAlertDurationSec_ = 7;
+    custom.batteryAlertTop_ = true;
+    custom.batteryAlertFollowMouseMonitor_ = true;
+    custom.batteryAlertDevices_ = {
+        {kSystemBatteryOptionId, true, 25},
+        {L"bt-mouse", false, 60},
+    };
+    const nlohmann::json dumped = custom.toJson();
+    AppSettings restored;
+    restored.readJson(dumped, false, migrate);
+    EXPECT_TRUE(restored.batteryAlertEnabled_);
+    EXPECT_EQ(restored.batteryAlertDurationSec_, 7);
+    EXPECT_TRUE(restored.batteryAlertTop_);
+    EXPECT_TRUE(restored.batteryAlertFollowMouseMonitor_);
+    EXPECT_EQ(restored.batteryAlertDevices_.size(), 2u);
+    EXPECT_TRUE(restored.batteryAlertDevices_[0] ==
+                (battery_alert::DeviceRule{kSystemBatteryOptionId, true, 25}));
+    EXPECT_TRUE(restored.batteryAlertDevices_[1] ==
+                (battery_alert::DeviceRule{L"bt-mouse", false, 60}));
+
+    // 时长与阈值越界钳制；重复 ID 只保留首条；空 ID 忽略。
+    nlohmann::json malformed = dumped;
+    malformed["batteryAlertDuration"] = 99;
+    malformed["batteryAlertDevices"] = nlohmann::json::array({
+        {{"id", "bt-mouse"}, {"enabled", false}, {"threshold", 0}},
+        {{"id", "bt-mouse"}, {"enabled", true}, {"threshold", 135}},
+        {{"id", ""}, {"enabled", true}, {"threshold", 20}},
+    });
+    AppSettings clamped;
+    clamped.readJson(malformed, false, migrate);
+    EXPECT_EQ(clamped.batteryAlertDurationSec_, 10);
+    EXPECT_EQ(clamped.batteryAlertDevices_.size(), 1u);
+    EXPECT_EQ(clamped.batteryAlertDevices_[0].thresholdPercent, 1);
+    EXPECT_FALSE(clamped.batteryAlertDevices_[0].enabled);
 }

@@ -3,6 +3,7 @@
 #include "idle/idle_types.h"
 #include "lyric/ai_secondary_types.h"
 #include "media/generic_smtc_filter.h"
+#include "model/battery_alert.h"
 #include "model/display_types.h"
 #include <nlohmann/json_fwd.hpp>
 #include <cstdint>
@@ -138,6 +139,12 @@ struct AppSettings {
     bool songToastSkipFullscreen_ = true; // 前台有全屏应用时不弹出
     bool songToastTop_ = false;           // true 中上，false 中下（默认）
     bool songToastFollowMouseMonitor_ = false;
+    // 低电量提醒：独立于切歌弹窗的显示偏好，按设备保存阈值与是否启用。
+    bool batteryAlertEnabled_ = false;
+    int batteryAlertDurationSec_ = 4;
+    bool batteryAlertTop_ = false; // true 中上，false 中下（默认）
+    bool batteryAlertFollowMouseMonitor_ = false;
+    std::vector<battery_alert::DeviceRule> batteryAlertDevices_;
     fluent::ThemeMode taskbarThemeMode_ = fluent::ThemeMode::FollowSystem;
     fluent::ThemeMode windowThemeMode_ = fluent::ThemeMode::FollowApp;
     bool spectrumOn_ = false;

@@ -63,6 +63,11 @@ inline constexpr float title = 14.0f;
 inline constexpr float artist = 12.5f;
 } // namespace songToast
 
+namespace batteryAlert {
+inline constexpr float title = 14.0f;
+inline constexpr float subtitle = 12.5f;
+} // namespace batteryAlert
+
 // 任务栏字号受安全空间和用户配置约束，只集中原有基准，不随界面字号放大。
 namespace taskbar {
 inline constexpr float mainScale = 1.18f;

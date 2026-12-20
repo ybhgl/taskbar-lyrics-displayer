@@ -17,6 +17,10 @@
 #include "ui/onboarding_dialog.h"
 #include "ui/settings_dialog.h"
 #include "ui/song_toast.h"
+#include "ui/battery_alert_dialog.h"
+#include "ui/battery_alert_toast.h"
+#include "model/battery_alert.h"
+#include "monitor/battery_status_monitor.h"
 #include "ui/runtime_log_dialog.h"
 #include "ui/dialog_notify.h"
 #include "ui/message_dialog.h"
@@ -232,6 +236,11 @@ struct CacheCleanupPayload {
     bool idleData = false;
 };
 
+// 后台电池轮询结果投递到主线程：按值复制全部已连接电池样本。
+struct BatteryStatusPayload {
+    std::vector<system_monitor::BatteryDeviceSample> batteries;
+};
+
 class App {
 public:
     App() = default;
@@ -394,6 +403,13 @@ private:
     bool songToastDurationLogPending_ = false;
     // 切歌弹窗（灵动岛）：主屏幕中下方短暂弹出歌曲信息，固定鼠标穿透
     std::unique_ptr<SongToast> songToast_;
+    // 低电量提醒：独立显示偏好与设备规则，后台轮询电池；弹窗、配置窗口和提醒记录均仅本次运行有效。
+    bool batteryAlertDurationLogPending_ = false;
+    std::unique_ptr<BatteryAlertDialog> batteryAlertDialog_;
+    std::unique_ptr<BatteryAlertToast> batteryAlertToast_;
+    std::unique_ptr<system_monitor::BatteryStatusMonitor> batteryStatusMonitor_;
+    std::vector<system_monitor::BatteryDeviceSample> batteryStatusSamples_;
+    battery_alert::Tracker batteryAlertTracker_;
     // 渲染模式：0 正常；1 低渲染（~30fps，降低 GPU/CPU 占用）；2 完全停止；
     // 3 极简（不降低歌词刷新率，只关闭附加视觉与弹窗）
     int renderMode_ = 0;
@@ -762,6 +778,22 @@ private:
     void applySongToastFollowMouseMonitor(bool follow);
 
     void applySongToastPosition(int position);
+
+    void applyBatteryAlertEnabled(bool on);
+    void applyBatteryAlertDuration(int seconds);
+    void applyBatteryAlertPosition(int position);
+    void applyBatteryAlertFollowMouseMonitor(bool follow);
+    // 配置窗口修改某设备勾选或阈值：即时保存并清除该设备本次运行的提醒记录。
+    void applyBatteryAlertRule(const std::wstring& deviceId, bool enabled, int thresholdPercent);
+    void showBatteryAlertDialog();
+    void refreshBatteryAlertDialog();
+    void updateBatteryStatusMonitor();
+    void onBatteryStatusUpdated(std::vector<system_monitor::BatteryDeviceSample> batteries);
+    void checkBatteryAlerts();
+    void notifyBatteryAlert(const battery_alert::AlertEvent& event,
+                            const system_monitor::BatteryDeviceSample& sample);
+    std::wstring batteryAlertSummary() const;
+    std::vector<BatteryAlertDialogDevice> batteryAlertDialogDevices() const;
 
     // 前台窗口覆盖整块显示器（无边框全屏和独占全屏都命中）时视为全屏应用；
     // 桌面、任务栏等外壳窗口不算。

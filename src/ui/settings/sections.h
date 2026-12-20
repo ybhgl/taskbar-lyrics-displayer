@@ -65,6 +65,7 @@ public:
     void updatePluginRows();
     void updateIdleQuoteSourceRow();
     void updateIdleRowsEnabled();
+    void updateBatteryAlertRowsEnabled();
     void updateCompactLyricRows();
     void updateCacheCleanupRow();
     void updateEmbeddedLengthRow();
@@ -110,6 +111,7 @@ private:
     void syncPlayerRows(const SettingsState& s);
     void syncFloatingCardRows(const SettingsState& s);
     void syncSongToastRows(const SettingsState& s);
+    void syncBatteryAlertRows(const SettingsState& s);
     void syncThemeFontRows(const SettingsState& s);
 };
 } // namespace settings_ui

@@ -56,6 +56,10 @@ App::~App() {
     destroyTaskbar();
     // 切歌弹窗线程与宿主线程一样纳入看门狗，必须在看门狗停止前结束。
     songToast_.reset();
+    // 电池轮询线程先于应用消息窗口结束（避免向已销毁窗口投递结果）；提醒弹窗同样纳入看门狗。
+    batteryStatusMonitor_.reset();
+    batteryAlertToast_.reset();
+    batteryAlertDialog_.reset();
     if (appMessageHwnd_)
         DestroyWindow(std::exchange(appMessageHwnd_, nullptr));
     // 宿主销毁同样可能卡在显示线程上，看门狗需要覆盖到这一步之后再停止。
@@ -133,6 +137,9 @@ void App::requestQuit() {
     destroyTaskbar();
     cancelSongToastCoverWait();
     songToast_.reset();
+    batteryStatusMonitor_.reset();
+    batteryAlertToast_.reset();
+    batteryAlertDialog_.reset();
     closeUpdatePrompt();
     destroyTray();
     PostQuitMessage(0);
@@ -246,6 +253,11 @@ void App::dispatchAppMessage(const MSG& msg) {
     } else if (msg.message == kMsgTickTickTaskCompleteReady) {
         idle_.onTickTickTaskCompleteReady(std::unique_ptr<TickTickTaskCompletePayload>(
             reinterpret_cast<TickTickTaskCompletePayload*>(msg.lParam)));
+    } else if (msg.message == kMsgBatteryStatusUpdated) {
+        auto payload = std::unique_ptr<BatteryStatusPayload>(
+            reinterpret_cast<BatteryStatusPayload*>(msg.lParam));
+        if (payload)
+            onBatteryStatusUpdated(std::move(payload->batteries));
     } else if (msg.message == kMsgRequestQuit) {
         requestQuit();
     }
@@ -267,6 +279,9 @@ bool App::translateDialogMessage(MSG& msg) {
         return true;
     if (aiServiceFieldDialog_ && aiServiceFieldDialog_->isOpen() &&
         IsDialogMessageW(aiServiceFieldDialog_->hwnd(), &msg))
+        return true;
+    if (batteryAlertDialog_ && batteryAlertDialog_->isOpen() &&
+        IsDialogMessageW(batteryAlertDialog_->hwnd(), &msg))
         return true;
     // 设置、手动搜索和选择字体使用窗口级自绘输入框，字符输入必须经过
     // TranslateMessage 生成 WM_CHAR，再由各自窗口处理；不能交给
@@ -455,6 +470,7 @@ bool App::initialize(HINSTANCE inst, bool wantTaskbar, bool startedAfterUiHang) 
     appVolume_.setTrackOthers(settings_.showOtherAppVolumes_);
     pushAppVolume();
 
+    updateBatteryStatusMonitor();
     runtime_log::writef(L"%s started, waiting for QQ Music, NetEase Music, Soda Music, Spotify or "
                         L"Salt Player...",
                         app_info::kEnglishName);
