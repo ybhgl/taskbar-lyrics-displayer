@@ -310,6 +310,8 @@ void App::applyMonitorSettingsToAll() {
         profile.dockResourceDownload = source.dockResourceDownload;
         profile.dockResourceUpload = source.dockResourceUpload;
         profile.dockResourceCpuFrequency = source.dockResourceCpuFrequency;
+        profile.dockResourceDiskUsage = source.dockResourceDiskUsage;
+        profile.dockResourceBatteryUsage = source.dockResourceBatteryUsage;
         profile.dockResourceSmallFont = source.dockResourceSmallFont;
         profile.dockResourceHideLabels = source.dockResourceHideLabels;
         profile.dockResourcePlacement = source.dockResourcePlacement;
@@ -717,6 +719,13 @@ void App::configureTaskbarHostCallbacks(TaskbarHost* host, bool primary) {
             applyTaskbarViewModeForMonitor(host->monitorDeviceName(), 0);
     });
     host->setDockQuickAppsCallback([this](POINT pt) { showDockQuickApps(pt); });
+    host->setResourceHardwareCatalogCallback([this](const ResourceHardwareCatalog& catalog) {
+        if (catalog == resourceHardwareCatalog_)
+            return;
+        resourceHardwareCatalog_ = catalog;
+        if (settingsDialog)
+            refreshSettingsDialog(false);
+    });
     host->setImmersiveMenuCallback([this, host](POINT pt) {
         if (isLiveTaskbarHost(host))
             activeMenuMonitorId_ = host->monitorDeviceName();

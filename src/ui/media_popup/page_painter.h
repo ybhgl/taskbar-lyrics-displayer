@@ -117,7 +117,7 @@ struct PagePaintState {
 };
 struct PagePaintContext {
     IDWriteFactory* factory;
-    std::array<bool, 2> contrast, frosted;
+    std::array<bool, 2> contrast, materialBackdrop;
     std::array<D2D1_COLOR_F, 2> cardFills;
     PagePaintResources resources;
     PagePaintMedia media;

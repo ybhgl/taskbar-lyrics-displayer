@@ -3,6 +3,7 @@
 #include "ui/taskbar/interaction.h"
 #include "ui/taskbar/karaoke_tracker.h"
 #include "ui/taskbar/lyric_transition.h"
+#include "ui/taskbar/popup_cards.h"
 #include "ui/taskbar/render_state.h"
 #include "ui/taskbar/scene_transition.h"
 #include "ui/taskbar/text_scroll.h"
@@ -34,6 +35,45 @@ TEST_CASE("render_state.invalidation_snapshot_preserves_concurrent_dirty_bits") 
     EXPECT_FALSE(state.isInvalidated(RenderInvalidation::Paint));
     EXPECT_TRUE(state.isInvalidated(RenderInvalidation::Text));
     EXPECT_TRUE(state.isInvalidated(RenderInvalidation::Layout));
+}
+
+TEST_CASE("popup_cards.zone_routing_and_session_memory") {
+    using taskbar_popup::CardAvailability;
+    using taskbar_popup::PopupCard;
+    using taskbar_popup::cardForZone;
+    using taskbar_popup::nextCard;
+    using taskbar_popup::resourceGroupCard;
+
+    const CardAvailability all{true, true, true, true};
+    // 歌词区域始终显示媒体卡片，无论上次记住的是哪张资源组卡片。
+    EXPECT_EQ(cardForZone(all, false, PopupCard::Resource), PopupCard::Media);
+    EXPECT_EQ(cardForZone(all, false, PopupCard::QuickStart), PopupCard::Media);
+    // 资源监视区域首次默认快捷启动；记住资源监视后重新悬停仍显示资源监视。
+    EXPECT_EQ(cardForZone(all, true, PopupCard::QuickStart), PopupCard::QuickStart);
+    EXPECT_EQ(cardForZone(all, true, PopupCard::Resource), PopupCard::Resource);
+
+    // 没有媒体卡片（或没有歌词显示区域）时，资源区回退快捷启动/资源监视。
+    const CardAvailability noMedia{false, true, true, true};
+    EXPECT_EQ(cardForZone(noMedia, false, PopupCard::QuickStart), PopupCard::QuickStart);
+    EXPECT_EQ(cardForZone(noMedia, false, PopupCard::Resource), PopupCard::Resource);
+    const CardAvailability resourceOnly{true, true, true, false};
+    EXPECT_EQ(cardForZone(resourceOnly, true, PopupCard::QuickStart), PopupCard::QuickStart);
+    EXPECT_EQ(cardForZone(resourceOnly, true, PopupCard::Resource), PopupCard::Resource);
+
+    // 记住项不可用时回退到仍可用的资源组卡片。
+    const CardAvailability quickOnly{true, true, false, true};
+    EXPECT_EQ(resourceGroupCard(quickOnly, PopupCard::Resource), PopupCard::QuickStart);
+    const CardAvailability resourceMonOnly{true, false, true, true};
+    EXPECT_EQ(resourceGroupCard(resourceMonOnly, PopupCard::QuickStart), PopupCard::Resource);
+
+    // 资源组只做快捷启动与资源监视互切，不再轮询到媒体卡片。
+    EXPECT_EQ(nextCard(all, PopupCard::QuickStart), PopupCard::Resource);
+    EXPECT_EQ(nextCard(all, PopupCard::Resource), PopupCard::QuickStart);
+    EXPECT_EQ(nextCard(quickOnly, PopupCard::QuickStart), PopupCard::QuickStart);
+    EXPECT_EQ(nextCard(resourceMonOnly, PopupCard::QuickStart), PopupCard::Resource);
+    EXPECT_EQ(nextCard(resourceMonOnly, PopupCard::Resource), PopupCard::Resource);
+    EXPECT_EQ(nextCard(quickOnly, PopupCard::Resource), PopupCard::QuickStart);
+    EXPECT_EQ(nextCard(all, PopupCard::Media), PopupCard::Media);
 }
 
 TEST_CASE("lyric_transition.queueing_reversal_and_seek_reset") {

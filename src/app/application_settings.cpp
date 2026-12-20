@@ -862,6 +862,36 @@ void App::applyDockResourceCpuFrequency(bool on) {
     saveSettings();
 }
 
+void App::applyDockResourceDiskUsage(bool on) {
+    const auto displays = enumerateTaskbarDisplays();
+    const std::wstring targetId = resolveEditingMonitorDeviceName(displays);
+    const bool hadAny = monitorSettingsForDevice(targetId).hasAnyResourceMetric();
+    updateMonitorSettings(targetId, [on](MonitorTaskbarSettings& profile) {
+        profile.dockResourceDiskUsage = on;
+    });
+    const bool hasAny = monitorSettingsForDevice(targetId).hasAnyResourceMetric();
+    applyDockResourceVisibility();
+    if (hadAny != hasAny)
+        publishPresentationFrame(monitor.snapshot(), {.lyricsChanged = true});
+    logSettingBool(L"dock-resource-disk", on);
+    saveSettings();
+}
+
+void App::applyDockResourceBatteryUsage(bool on) {
+    const auto displays = enumerateTaskbarDisplays();
+    const std::wstring targetId = resolveEditingMonitorDeviceName(displays);
+    const bool hadAny = monitorSettingsForDevice(targetId).hasAnyResourceMetric();
+    updateMonitorSettings(targetId, [on](MonitorTaskbarSettings& profile) {
+        profile.dockResourceBatteryUsage = on;
+    });
+    const bool hasAny = monitorSettingsForDevice(targetId).hasAnyResourceMetric();
+    applyDockResourceVisibility();
+    if (hadAny != hasAny)
+        publishPresentationFrame(monitor.snapshot(), {.lyricsChanged = true});
+    logSettingBool(L"dock-resource-battery", on);
+    saveSettings();
+}
+
 void App::applyDockResourceSmallFont(bool on) {
     const auto displays = enumerateTaskbarDisplays();
     const std::wstring targetId = resolveEditingMonitorDeviceName(displays);
@@ -911,6 +941,54 @@ void App::applyDockResourceReorder(int metric, int targetIndex) {
     applyDockResourceVisibility();
     logSettingInt(L"dock-resource-reorder", metric * static_cast<int>(kDockResourceMetricCount) +
                                                 targetIndex);
+    saveSettings();
+}
+
+void App::applyResourceHardwareSelection(ResourceHardwareKind kind,
+                                         const std::wstring& hardwareId) {
+    auto& selection = settings_.resourceHardwareSelection_;
+    switch (kind) {
+    case ResourceHardwareKind::Gpu:
+        selection.gpu = hardwareId;
+        break;
+    case ResourceHardwareKind::Network:
+        selection.network = hardwareId;
+        break;
+    case ResourceHardwareKind::Disk:
+        selection.disk = hardwareId;
+        break;
+    case ResourceHardwareKind::Battery:
+        selection.batteries = hardwareId.empty() ? defaultResourceBatteries()
+                                                 : std::vector<std::wstring>{hardwareId};
+        selection.batteryOrder = selection.batteries;
+        break;
+    }
+    publishTaskbarAppearance();
+    runtime_log::writef(L"[setting] resource-hardware kind=%d manual=%d", static_cast<int>(kind),
+                        hardwareId.empty() ? 0 : 1);
+    refreshSettingsDialog(true);
+    saveSettings();
+}
+
+void App::applyResourceBatterySelection(const std::vector<std::wstring>& batteries,
+                                        const std::vector<std::wstring>& order) {
+    auto& selection = settings_.resourceHardwareSelection_;
+    selection.batteries = batteries;
+    selection.batteryOrder = order;
+    if (selection.batteryOrder.empty())
+        selection.batteryOrder = selection.batteries;
+    publishTaskbarAppearance();
+    runtime_log::writef(L"[setting] resource-battery count=%zu order=%zu", batteries.size(),
+                        selection.batteryOrder.size());
+    refreshSettingsDialog(true);
+    saveSettings();
+}
+
+void App::applyResourcePublicNetworkProbe(bool on) {
+    settings_.resourcePublicNetworkProbe_ = on;
+    publishTaskbarAppearance();
+    runtime_log::writef(L"[setting] resource-public-probe=%d", on ? 1 : 0);
+    refreshSettingsDialog(true);
     saveSettings();
 }
 
@@ -2725,11 +2803,16 @@ SettingsState App::currentSettingsState() const {
     st.dockResourceDownload = editingProfile.dockResourceDownload;
     st.dockResourceUpload = editingProfile.dockResourceUpload;
     st.dockResourceCpuFrequency = editingProfile.dockResourceCpuFrequency;
+    st.dockResourceDiskUsage = editingProfile.dockResourceDiskUsage;
+    st.dockResourceBatteryUsage = editingProfile.dockResourceBatteryUsage;
     st.dockResourceSmallFont = editingProfile.dockResourceSmallFont;
     st.dockResourceHideLabels = editingProfile.dockResourceHideLabels;
     st.dockResourcePlacement =
         editingProfile.dockResourcePlacement == ResourcePlacement::Start ? 0 : 1;
     st.dockResourceOrder = editingProfile.dockResourceOrder;
+    st.resourceHardwareSelection = settings_.resourceHardwareSelection_;
+    st.resourcePublicNetworkProbe = settings_.resourcePublicNetworkProbe_;
+    st.resourceHardwareCatalog = resourceHardwareCatalog_;
     st.songInfoVisible = view.songInfoVisible;
     st.albumCoverVisible = settings_.albumCoverVisible_;
     st.platformIconVisible = settings_.platformIconVisible_;
@@ -2958,6 +3041,17 @@ SettingsActions App::buildSettingsActions() {
     act.onDockResourceDownload = [this](bool on) { applyDockResourceNetwork(true, on); };
     act.onDockResourceUpload = [this](bool on) { applyDockResourceNetwork(false, on); };
     act.onDockResourceCpuFrequency = [this](bool on) { applyDockResourceCpuFrequency(on); };
+    act.onDockResourceDiskUsage = [this](bool on) { applyDockResourceDiskUsage(on); };
+    act.onDockResourceBatteryUsage = [this](bool on) { applyDockResourceBatteryUsage(on); };
+    act.onResourceHardwareChanged = [this](ResourceHardwareKind kind, const std::wstring& id) {
+        applyResourceHardwareSelection(kind, id);
+    };
+    act.onResourceBatterySelectionChanged =
+        [this](const std::vector<std::wstring>& batteries,
+               const std::vector<std::wstring>& order) {
+            applyResourceBatterySelection(batteries, order);
+        };
+    act.onResourcePublicNetworkProbe = [this](bool on) { applyResourcePublicNetworkProbe(on); };
     act.onDockResourceSmallFont = [this](bool on) { applyDockResourceSmallFont(on); };
     act.onDockResourceHideLabels = [this](bool on) { applyDockResourceHideLabels(on); };
     act.onDockResourcePlacement = [this](int placement) { applyDockResourcePlacement(placement); };

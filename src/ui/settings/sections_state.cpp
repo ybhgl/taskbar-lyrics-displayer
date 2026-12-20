@@ -64,17 +64,19 @@ void SettingsSections::updateFloatingCardRowsEnabled() {
         !minimalModeActive() && state.editingMonitorInlineLayout &&
         (state.idleTextEnabled || state.quickStartEnabled || state.tickTickEnabled ||
          mediaCardEnabled);
-    const bool frosted = cardEnabled && background && background->selected == 1;
+    // 自定义颜色与专辑色跟随只作用于纯色；字体颜色动态变化对所有背景生效。
+    const bool solid = cardEnabled && background &&
+                       background->selected == static_cast<int>(MediaPopupBackground::Solid);
     if (auto* row = findRow(kIdFloatingCardTrigger))
         row->enabled = cardEnabled;
     if (auto* row = findRow(kIdFloatingCardBackground))
         row->enabled = cardEnabled;
     if (auto* row = findRow(kIdFloatingCardBackgroundColor))
-        row->enabled = frosted;
+        row->enabled = solid;
     if (auto* row = findRow(kIdFloatingCardFollowAlbum))
-        row->enabled = frosted;
+        row->enabled = solid;
     if (auto* row = findRow(kIdFloatingCardAutoTextContrast))
-        row->enabled = frosted;
+        row->enabled = cardEnabled;
 }
 
 bool SettingsSections::backgroundWaveActive() const {
@@ -256,7 +258,9 @@ void SettingsSections::updateImmersiveRowsEnabled() {
         appBarEnabled || (embeddedResources && state.embeddedResourceMonitor);
     const bool anyResourceMetric = state.dockResourceCpuUsage || state.dockResourceMemoryUsage ||
                                    state.dockResourceDownload || state.dockResourceUpload ||
-                                   state.dockResourceGpuUsage || state.dockResourceCpuFrequency;
+                                   state.dockResourceGpuUsage || state.dockResourceCpuFrequency ||
+                                   state.dockResourceDiskUsage ||
+                                   state.dockResourceBatteryUsage;
     if (auto* row = findRow(kIdEmbeddedResourceMonitor)) {
         row->enabled = embeddedResources;
         row->hint =
@@ -280,10 +284,15 @@ void SettingsSections::updateImmersiveRowsEnabled() {
     if (auto* row = findRow(kIdDockResourcePlacement))
         row->enabled = embeddedResources && state.embeddedResourceMonitor && anyResourceMetric;
     syncResourceMetricsRow(resourceExtrasEnabled, appBarEnabled);
+    syncResourceHardwareRows(resourceExtrasEnabled);
     if (auto* row = findRow(kIdDockResourceSmallFont))
         row->enabled = resourceExtrasEnabled && anyResourceMetric;
     if (auto* row = findRow(kIdDockResourceHideLabels))
         row->enabled = resourceExtrasEnabled && anyResourceMetric;
+    if (auto* row = findRow(kIdResourcePublicNetworkProbe)) {
+        row->checked = state.resourcePublicNetworkProbe;
+        row->enabled = resourceExtrasEnabled && anyResourceMetric;
+    }
     updateMediaControlRowsEnabled();
 }
 
@@ -293,12 +302,13 @@ void SettingsSections::syncResourceMetricsRow(bool enabled, bool appBarEnabled) 
         return;
     row->enabled = enabled;
     const bool checked[kDockResourceMetricCount] = {
-        state.dockResourceCpuUsage,  state.dockResourceMemoryUsage,
-        state.dockResourceUpload,    state.dockResourceDownload,
-        state.dockResourceGpuUsage,  state.dockResourceCpuFrequency,
+        state.dockResourceCpuUsage,      state.dockResourceMemoryUsage,
+        state.dockResourceUpload,        state.dockResourceDownload,
+        state.dockResourceGpuUsage,      state.dockResourceCpuFrequency,
+        state.dockResourceDiskUsage,     state.dockResourceBatteryUsage,
     };
     static constexpr const wchar_t* kShortNames[kDockResourceMetricCount] = {
-        L"CPU", L"内存", L"上行", L"下行", L"GPU", L"频率",
+        L"CPU", L"内存", L"上行", L"下行", L"GPU", L"频率", L"磁盘", L"电池",
     };
     std::wstring summary;
     int selectedCount = 0;
@@ -327,6 +337,89 @@ void SettingsSections::syncResourceMetricsRow(bool enabled, bool appBarEnabled) 
         row->hint = L"未选择任何监控项";
     }
     row->showHint = true;
+}
+
+void SettingsSections::syncResourceHardwareRows(bool resourceExtrasEnabled) {
+    const auto optionsFor = [&](ResourceHardwareKind kind) -> const std::vector<ResourceHardwareOption>* {
+        switch (kind) {
+        case ResourceHardwareKind::Gpu:
+            return &state.resourceHardwareCatalog.gpus;
+        case ResourceHardwareKind::Network:
+            return &state.resourceHardwareCatalog.networks;
+        case ResourceHardwareKind::Disk:
+            return &state.resourceHardwareCatalog.disks;
+        case ResourceHardwareKind::Battery:
+            return &state.resourceHardwareCatalog.batteries;
+        }
+        return nullptr;
+    };
+    const auto update = [&](int rowId, ResourceHardwareKind kind, const std::wstring& selected,
+                            bool metricEnabled) {
+        auto* row = findRow(rowId);
+        if (!row)
+            return;
+        row->enabled = resourceExtrasEnabled && metricEnabled;
+        std::wstring label = L"自动";
+        bool found = false;
+        if (!selected.empty()) {
+            const auto* options = optionsFor(kind);
+            if (options) {
+                for (const auto& option : *options) {
+                    if (option.id == selected) {
+                        label = option.name;
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found)
+                label = L"未检测到设备（自动回退）";
+        }
+        std::wstring hint;
+        if (!selected.empty()) {
+            hint = found ? (L"当前设备：" + label)
+                         : L"所选设备当前未检测到，已自动回退；设备重新连接后恢复。";
+        }
+        row->controlText = std::move(label);
+        row->hint = std::move(hint);
+        row->showHint = !row->hint.empty();
+    };
+    const auto& selection = state.resourceHardwareSelection;
+    update(kIdResourceHardwareGpu, ResourceHardwareKind::Gpu, selection.gpu,
+           state.dockResourceGpuUsage);
+    update(kIdResourceHardwareNetwork, ResourceHardwareKind::Network, selection.network,
+           state.dockResourceDownload || state.dockResourceUpload);
+    update(kIdResourceHardwareDisk, ResourceHardwareKind::Disk, selection.disk,
+           state.dockResourceDiskUsage);
+
+    // 电池：固定“电脑电池”选项 + 当前连接外设，多选并支持排序，摘要列出已选设备。
+    if (auto* row = findRow(kIdResourceHardwareBattery)) {
+        row->enabled = resourceExtrasEnabled && state.dockResourceBatteryUsage;
+        const auto options = orderedBatteryOptions(state.resourceHardwareCatalog, selection);
+        std::wstring summary;
+        int count = 0;
+        for (const auto& id : selection.batteries) {
+            std::wstring name = id;
+            for (const auto& option : options) {
+                if (option.id == id) {
+                    name = option.name.empty() ? option.id : option.name;
+                    break;
+                }
+            }
+            if (!summary.empty())
+                summary += L"、";
+            summary += name;
+            ++count;
+        }
+        row->controlText = count > 0 ? L"已选 " + std::to_wstring(count) + L" 项"
+                                     : L"选择电池…";
+        if (count > 0)
+            row->hint = L"已选 " + std::to_wstring(count) + L" 项：" + summary +
+                        L"；点击按钮可勾选并调整顺序";
+        else
+            row->hint = row->enabled ? L"未选择任何电池，暂不显示电池监控项。" : L"未选择任何电池";
+        row->showHint = true;
+    }
 }
 
 void SettingsSections::updateMediaControlRowsEnabled() {
@@ -660,7 +753,9 @@ void SettingsSections::syncFloatingCardRows(const SettingsState& s) {
     if (auto* row = findRow(kIdFloatingCardTrigger))
         row->selected = std::clamp(s.floatingCardTrigger, 0, 1);
     if (auto* row = findRow(kIdFloatingCardBackground))
-        row->selected = std::clamp(s.floatingCardBackground, 0, 2);
+        row->selected =
+            std::clamp(s.floatingCardBackground, 0,
+                       static_cast<int>(MediaPopupBackground::AlbumGlow));
     if (auto* row = findRow(kIdFloatingCardBackgroundColor))
         row->controlText = colorText(s.floatingCardBackgroundColor);
     if (auto* row = findRow(kIdFloatingCardFollowAlbum))

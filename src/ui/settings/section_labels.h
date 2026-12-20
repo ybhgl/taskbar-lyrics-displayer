@@ -167,6 +167,16 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::SidePlacement;
     case kIdDockResourceMetrics:
         return Kind::Checklist;
+    case kIdResourceHardwareGpu:
+        return Kind::Performance;
+    case kIdResourceHardwareNetwork:
+        return Kind::Globe;
+    case kIdResourceHardwareDisk:
+        return Kind::Drive;
+    case kIdResourceHardwareBattery:
+        return Kind::Battery;
+    case kIdResourcePublicNetworkProbe:
+        return Kind::Target;
     case kIdDockResourceSmallFont:
         return Kind::Compact;
     case kIdDockResourceHideLabels:

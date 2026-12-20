@@ -95,19 +95,39 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
         monitor ? monitor->immersiveBackgroundBlur : settings.immersiveBackgroundBlur_;
     result.dockBackgroundBlur =
         monitor ? monitor->dockBackgroundBlur : settings.dockBackgroundBlur_;
-    result.dockResourceVisibility = monitor
-        ? DockResourceVisibility{monitor->embeddedResourceMonitor, monitor->dockResourceCpuUsage,
-                                 monitor->dockResourceMemoryUsage, monitor->dockResourceDownload,
-                                 monitor->dockResourceUpload, monitor->dockResourceGpuUsage,
-                                 monitor->dockResourceCpuFrequency, monitor->dockResourceSmallFont,
-                                 monitor->dockResourceHideLabels, monitor->dockResourcePlacement,
-                                 monitor->dockResourceOrder}
-        : DockResourceVisibility{settings.embeddedResourceMonitor_, settings.dockResourceCpuUsage_,
-                                 settings.dockResourceMemoryUsage_, settings.dockResourceDownload_,
-                                 settings.dockResourceUpload_, settings.dockResourceGpuUsage_,
-                                 settings.dockResourceCpuFrequency_, settings.dockResourceSmallFont_,
-                                 settings.dockResourceHideLabels_, settings.dockResourcePlacement_,
-                                 settings.dockResourceOrder_};
+    DockResourceVisibility resourceVisibility;
+    if (monitor) {
+        resourceVisibility.embeddedEnabled = monitor->embeddedResourceMonitor;
+        resourceVisibility.cpuUsage = monitor->dockResourceCpuUsage;
+        resourceVisibility.memoryUsage = monitor->dockResourceMemoryUsage;
+        resourceVisibility.download = monitor->dockResourceDownload;
+        resourceVisibility.upload = monitor->dockResourceUpload;
+        resourceVisibility.gpuUsage = monitor->dockResourceGpuUsage;
+        resourceVisibility.cpuFrequency = monitor->dockResourceCpuFrequency;
+        resourceVisibility.diskUsage = monitor->dockResourceDiskUsage;
+        resourceVisibility.batteryUsage = monitor->dockResourceBatteryUsage;
+        resourceVisibility.smallFont = monitor->dockResourceSmallFont;
+        resourceVisibility.hideLabels = monitor->dockResourceHideLabels;
+        resourceVisibility.placement = monitor->dockResourcePlacement;
+        resourceVisibility.order = monitor->dockResourceOrder;
+    } else {
+        resourceVisibility.embeddedEnabled = settings.embeddedResourceMonitor_;
+        resourceVisibility.cpuUsage = settings.dockResourceCpuUsage_;
+        resourceVisibility.memoryUsage = settings.dockResourceMemoryUsage_;
+        resourceVisibility.download = settings.dockResourceDownload_;
+        resourceVisibility.upload = settings.dockResourceUpload_;
+        resourceVisibility.gpuUsage = settings.dockResourceGpuUsage_;
+        resourceVisibility.cpuFrequency = settings.dockResourceCpuFrequency_;
+        resourceVisibility.diskUsage = settings.dockResourceDiskUsage_;
+        resourceVisibility.batteryUsage = settings.dockResourceBatteryUsage_;
+        resourceVisibility.smallFont = settings.dockResourceSmallFont_;
+        resourceVisibility.hideLabels = settings.dockResourceHideLabels_;
+        resourceVisibility.placement = settings.dockResourcePlacement_;
+        resourceVisibility.order = settings.dockResourceOrder_;
+    }
+    result.dockResourceVisibility = resourceVisibility;
+    result.resourceHardwareSelection = settings.resourceHardwareSelection_;
+    result.resourcePublicNetworkProbe = settings.resourcePublicNetworkProbe_;
     result.floatingLayout = monitor ? monitor->floating : FloatingLayout{};
     result.embeddedWidthPercent =
         monitor ? std::clamp(monitor->embeddedWidthPercent, kEmbeddedWidthPercentMin,

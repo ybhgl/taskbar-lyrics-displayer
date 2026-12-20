@@ -1,160 +1,57 @@
-#include "resource_monitor.h"
-
-#include <winsock2.h>
-#include <ws2ipdef.h>
-#include <windows.h>
-#include <iphlpapi.h>
-#include <netioapi.h>
-#include <pdh.h>
-#include <pdhmsg.h>
-#include <powrprof.h>
+#include "monitor/resource_monitor.h"
+#include "monitor/process_image_path.h"
+#include "monitor/resource_selection.h"
 
 #include <algorithm>
 #include <chrono>
+#include <iterator>
 #include <cmath>
-#include <cstdint>
-#include <memory>
-#include <vector>
+#include <set>
+#include <string>
+#include <unordered_map>
+#include <utility>
 
 namespace system_monitor {
 namespace {
 
-// 当前 Windows SDK 的 powrprof.h 不总是公开这个结构体，但
-// CallNtPowerInformation(ProcessorInformation) 仍要求使用该固定布局。
-struct ProcessorPowerInformation {
-    ULONG number = 0;
-    ULONG maxMhz = 0;
-    ULONG currentMhz = 0;
-    ULONG mhzLimit = 0;
-    ULONG maxIdleState = 0;
-    ULONG currentIdleState = 0;
-};
-
-uint64_t fileTimeValue(const FILETIME& value) {
-    ULARGE_INTEGER combined{};
-    combined.LowPart = value.dwLowDateTime;
-    combined.HighPart = value.dwHighDateTime;
-    return combined.QuadPart;
+void applyNetworkConnectionInfo(NetworkAdapterSample& adapter,
+                                const NetworkConnectionInfo& info) {
+    if (!info.available || info.adapterId != adapter.id)
+        return;
+    adapter.infoAvailable = true;
+    adapter.connectionType = info.connectionType;
+    adapter.wifi = info.wifi;
+    adapter.ssid = info.ssid;
+    adapter.wifiStandard = info.wifiStandard;
+    adapter.wifiBand = info.wifiBand;
+    adapter.wifiChannelWidth = info.wifiChannelWidth;
+    adapter.linkRxBitsPerSecond = info.linkRxBitsPerSecond;
+    adapter.linkTxBitsPerSecond = info.linkTxBitsPerSecond;
+    adapter.ipv6 = info.ipv6;
+    adapter.gateway = info.gateway;
+    adapter.gatewayRttMs = info.gatewayRttMs;
+    adapter.publicIp = info.publicIp;
+    adapter.publicRttMs = info.publicRttMs;
+    adapter.publicProbeEnabled = info.publicProbeEnabled;
 }
 
-uint64_t monotonicMilliseconds() {
-    return static_cast<uint64_t>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now().time_since_epoch())
-            .count());
+const wchar_t* batteryCategoryShortName(const std::wstring& deviceType) {
+    if (deviceType == L"mouse")
+        return L"鼠标";
+    if (deviceType == L"keyboard")
+        return L"键盘";
+    if (deviceType == L"headset")
+        return L"耳机";
+    if (deviceType == L"controller")
+        return L"手柄";
+    if (deviceType == L"bluetooth")
+        return L"蓝牙";
+    if (deviceType == L"audio")
+        return L"音频";
+    return L"";
 }
 
 } // namespace
-
-struct ResourceMonitor::PerformanceCounters {
-    HQUERY query = nullptr;
-    HCOUNTER gpuUsage = nullptr;
-    HCOUNTER diskRead = nullptr;
-    HCOUNTER diskWrite = nullptr;
-    bool primed = false;
-
-    ~PerformanceCounters() {
-        if (query)
-            PdhCloseQuery(query);
-    }
-
-    void open() {
-        if (PdhOpenQueryW(nullptr, 0, &query) != ERROR_SUCCESS)
-            return;
-
-        PdhAddEnglishCounterW(query, L"\\GPU Engine(*)\\Utilization Percentage", 0,
-                              &gpuUsage);
-        PdhAddEnglishCounterW(query, L"\\PhysicalDisk(_Total)\\Disk Read Bytes/sec", 0,
-                              &diskRead);
-        PdhAddEnglishCounterW(query, L"\\PhysicalDisk(_Total)\\Disk Write Bytes/sec", 0,
-                              &diskWrite);
-    }
-
-    static bool readCounter(HCOUNTER counter, double& value) {
-        if (!counter)
-            return false;
-        PDH_FMT_COUNTERVALUE formatted{};
-        if (PdhGetFormattedCounterValue(counter, PDH_FMT_DOUBLE, nullptr, &formatted) !=
-                ERROR_SUCCESS ||
-            formatted.CStatus != ERROR_SUCCESS || !std::isfinite(formatted.doubleValue))
-            return false;
-        value = formatted.doubleValue;
-        return true;
-    }
-
-    static bool readMaximum(HCOUNTER counter, double& value) {
-        if (!counter)
-            return false;
-
-        DWORD bufferSize = 0;
-        DWORD itemCount = 0;
-        PDH_STATUS status = PdhGetFormattedCounterArrayW(
-            counter, PDH_FMT_DOUBLE, &bufferSize, &itemCount, nullptr);
-        if (status != PDH_MORE_DATA || bufferSize == 0 || itemCount == 0)
-            return false;
-
-        std::vector<std::uint8_t> buffer(bufferSize);
-        auto* items = reinterpret_cast<PDH_FMT_COUNTERVALUE_ITEM_W*>(buffer.data());
-        status = PdhGetFormattedCounterArrayW(counter, PDH_FMT_DOUBLE, &bufferSize, &itemCount,
-                                              items);
-        if (status != ERROR_SUCCESS)
-            return false;
-
-        bool found = false;
-        double maximum = 0.0;
-        for (DWORD i = 0; i < itemCount; ++i) {
-            const auto& item = items[i];
-            if (item.FmtValue.CStatus != ERROR_SUCCESS ||
-                !std::isfinite(item.FmtValue.doubleValue))
-                continue;
-            maximum = found ? std::max(maximum, item.FmtValue.doubleValue)
-                            : item.FmtValue.doubleValue;
-            found = true;
-        }
-        if (!found)
-            return false;
-        value = maximum;
-        return true;
-    }
-
-    bool collect(ResourceSnapshot& result) {
-        if (!query || PdhCollectQueryData(query) != ERROR_SUCCESS) {
-            primed = false;
-            return false;
-        }
-        if (!primed) {
-            primed = true;
-            return false;
-        }
-
-        bool any = false;
-        double value = 0.0;
-        if (readMaximum(gpuUsage, value)) {
-            result.gpuPercent = std::clamp(value, 0.0, 100.0);
-            result.gpuAvailable = true;
-            any = true;
-        }
-
-        double readBytes = 0.0;
-        double writeBytes = 0.0;
-        const bool haveRead = readCounter(diskRead, readBytes);
-        const bool haveWrite = readCounter(diskWrite, writeBytes);
-        if (haveRead || haveWrite) {
-            result.diskReadBytesPerSecond = haveRead
-                                                ? static_cast<uint64_t>(std::llround(
-                                                      std::max(0.0, readBytes)))
-                                                : 0;
-            result.diskWriteBytesPerSecond = haveWrite
-                                                 ? static_cast<uint64_t>(std::llround(
-                                                       std::max(0.0, writeBytes)))
-                                                 : 0;
-            result.diskAvailable = true;
-            any = true;
-        }
-
-        return any;
-    }
-};
 
 ResourceMonitor::ResourceMonitor() = default;
 
@@ -163,18 +60,42 @@ ResourceMonitor::~ResourceMonitor() {
 }
 
 void ResourceMonitor::start() {
-    std::lock_guard lock(mutex_);
-    if (running_)
-        return;
+    {
+        std::lock_guard lock(mutex_);
+        if (running_)
+            return;
+        stopRequested_ = false;
+        selectionDirty_ = false;
+        ResourceSnapshot empty;
+        empty.revision = snapshot_.revision + 1;
+        snapshot_ = std::move(empty);
+        running_ = true;
+    }
 
-    haveCpuBaseline_ = false;
-    previousNetworkCounters_.clear();
-    previousNetworkTickMs_.reset();
-    stopRequested_ = false;
-    ResourceSnapshot empty;
-    empty.revision = snapshot_.revision + 1;
-    snapshot_ = empty;
-    running_ = true;
+    cpuSampler_.reset();
+    gpuSampler_.reset();
+    networkSampler_.reset();
+    diskSampler_.reset();
+    batterySampler_.reset();
+    processSampler_.reset();
+    processGpuSampler_.reset();
+    processNetSampler_.reset();
+    netInfoSampler_.setPublicProbeEnabled(publicNetworkProbe_.load(std::memory_order_relaxed));
+    netInfoSampler_.start();
+    haveAppliedSelection_ = false;
+    cpuHistory_.clear();
+    memoryHistory_.clear();
+    gpuHistory_.clear();
+    diskHistory_.clear();
+    downloadHistory_.clear();
+    uploadHistory_.clear();
+    batteryHistory_.clear();
+    batteryHistories_.clear();
+    gpuHistories_.clear();
+    diskHistories_.clear();
+    downloadHistories_.clear();
+    uploadHistories_.clear();
+
     worker_ = std::thread([this] { run(); });
 }
 
@@ -188,9 +109,37 @@ void ResourceMonitor::stop() {
     wake_.notify_all();
     if (worker_.joinable())
         worker_.join();
+    batterySampler_.reset();
+    netInfoSampler_.stop();
+    netInfoSampler_.setAdapter(L"");
 
     std::lock_guard lock(mutex_);
     running_ = false;
+}
+
+void ResourceMonitor::setHardwareSelection(const ResourceHardwareSelection& selection) {
+    {
+        std::lock_guard lock(mutex_);
+        if (hardwareSelection_ == selection)
+            return;
+        hardwareSelection_ = selection;
+        selectionDirty_ = true;
+    }
+    wake_.notify_all();
+}
+
+ResourceHardwareSelection ResourceMonitor::hardwareSelection() const {
+    std::lock_guard lock(mutex_);
+    return hardwareSelection_;
+}
+
+void ResourceMonitor::setPublicNetworkProbe(bool enabled) {
+    publicNetworkProbe_.store(enabled, std::memory_order_relaxed);
+    netInfoSampler_.setPublicProbeEnabled(enabled);
+}
+
+void ResourceMonitor::requestNetworkWifiDetails() {
+    netInfoSampler_.requestWifiDetails();
 }
 
 ResourceSnapshot ResourceMonitor::snapshot() const {
@@ -199,156 +148,267 @@ ResourceSnapshot ResourceMonitor::snapshot() const {
 }
 
 void ResourceMonitor::run() {
-    performanceCounters_ = std::make_unique<PerformanceCounters>();
-    performanceCounters_->open();
     for (;;) {
-        ResourceSnapshot next = sample();
+        ResourceHardwareSelection selection;
+        {
+            std::lock_guard lock(mutex_);
+            selection = hardwareSelection_;
+            selectionDirty_ = false;
+        }
+
+        ResourceSnapshot next = sample(selection);
         {
             std::lock_guard lock(mutex_);
             next.revision = snapshot_.revision + 1;
-            snapshot_ = next;
+            snapshot_ = std::move(next);
         }
 
         std::unique_lock lock(mutex_);
-        if (wake_.wait_for(lock, std::chrono::seconds(1), [this] { return stopRequested_; }))
-            break;
-    }
-    performanceCounters_.reset();
-}
-
-void ResourceMonitor::sampleNetwork(ResourceSnapshot& result) {
-    const uint64_t nowMs = monotonicMilliseconds();
-    MIB_IF_TABLE2* rawTable = nullptr;
-    if (GetIfTable2(&rawTable) != NO_ERROR || !rawTable)
-        return;
-    const std::unique_ptr<MIB_IF_TABLE2, decltype(&FreeMibTable)> table(rawTable, FreeMibTable);
-
-    // 基础过滤：已连接、非回环、非隧道，以及会重复上报所属网卡计数的 NDIS 过滤驱动伪接口。
-    const auto isUsable = [](const MIB_IF_ROW2& row) {
-        return row.OperStatus == IfOperStatusUp && row.Type != IF_TYPE_SOFTWARE_LOOPBACK &&
-               row.Type != IF_TYPE_TUNNEL && !row.InterfaceAndOperStatusFlags.FilterInterface;
-    };
-    // 代理/VPN 的虚拟适配器（IF_TYPE_PROP_VIRTUAL，HardwareInterface=false）会把同一条代理
-    // 流量的收发都累加进自己的计数器，与物理网卡叠加后上下行读数几乎相同。因此优先只统计
-    // 物理网卡；虚拟机等没有物理网卡的场景退回全部可用接口，避免完全没有读数。
-    bool havePhysical = false;
-    for (ULONG i = 0; i < table->NumEntries; ++i) {
-        const MIB_IF_ROW2& row = table->Table[i];
-        if (isUsable(row) && row.InterfaceAndOperStatusFlags.HardwareInterface) {
-            havePhysical = true;
-            break;
+        if (wake_.wait_for(lock, std::chrono::seconds(1),
+                           [this] { return stopRequested_ || selectionDirty_; })) {
+            if (stopRequested_)
+                break;
         }
     }
-
-    std::unordered_map<uint64_t, NetworkCounters> currentCounters;
-    uint64_t receivedDelta = 0;
-    uint64_t sentDelta = 0;
-    for (ULONG i = 0; i < table->NumEntries; ++i) {
-        const MIB_IF_ROW2& row = table->Table[i];
-        // 只统计物理网卡：虚拟接口转发的流量同时会计入底层物理网卡。
-        // 没有物理网卡的环境（如虚拟机）退回全部可用接口，避免完全没有读数。
-        if (!isUsable(row))
-            continue;
-        if (havePhysical && !row.InterfaceAndOperStatusFlags.HardwareInterface)
-            continue;
-
-        const uint64_t luid = row.InterfaceLuid.Value;
-        const NetworkCounters counters{row.InOctets, row.OutOctets};
-        currentCounters.emplace(luid, counters);
-        const auto previous = previousNetworkCounters_.find(luid);
-        if (previous == previousNetworkCounters_.end())
-            continue;
-        if (counters.received >= previous->second.received)
-            receivedDelta += counters.received - previous->second.received;
-        if (counters.sent >= previous->second.sent)
-            sentDelta += counters.sent - previous->second.sent;
-    }
-
-    if (previousNetworkTickMs_ && nowMs > *previousNetworkTickMs_) {
-        const auto elapsedMs = static_cast<long double>(nowMs - *previousNetworkTickMs_);
-        result.downloadBytesPerSecond = static_cast<uint64_t>(
-            std::llround(static_cast<long double>(receivedDelta) * 1000.0L / elapsedMs));
-        result.uploadBytesPerSecond = static_cast<uint64_t>(
-            std::llround(static_cast<long double>(sentDelta) * 1000.0L / elapsedMs));
-        result.networkAvailable = true;
-    }
-    previousNetworkCounters_.swap(currentCounters);
-    previousNetworkTickMs_ = nowMs;
 }
 
-ResourceSnapshot ResourceMonitor::sample() {
+ResourceSnapshot ResourceMonitor::sample(const ResourceHardwareSelection& selection) {
+    if (!haveAppliedSelection_ || !(appliedSelection_ == selection)) {
+        // 切换监控硬件后历史曲线不再与旧硬件连续，清空避免图表混用两套数据。
+        cpuHistory_.clear();
+        memoryHistory_.clear();
+        gpuHistory_.clear();
+        diskHistory_.clear();
+        downloadHistory_.clear();
+        uploadHistory_.clear();
+        batteryHistory_.clear();
+        batteryHistories_.clear();
+        appliedSelection_ = selection;
+        haveAppliedSelection_ = true;
+    }
+
     ResourceSnapshot result;
 
-    if (performanceCounters_)
-        performanceCounters_->collect(result);
+    double cpuPercent = 0.0;
+    double frequencyGHz = 0.0;
+    bool frequencyAvailable = false;
+    result.cpuAvailable =
+        cpuSampler_.sample(result.cpuDetails, cpuPercent, frequencyGHz, frequencyAvailable);
+    result.cpuPercent = cpuPercent;
+    result.cpuFrequencyGHz = frequencyGHz;
+    result.cpuFrequencyAvailable = frequencyAvailable;
 
-    FILETIME idle{};
-    FILETIME kernel{};
-    FILETIME user{};
-    if (GetSystemTimes(&idle, &kernel, &user)) {
-        const uint64_t idleValue = fileTimeValue(idle);
-        const uint64_t kernelValue = fileTimeValue(kernel);
-        const uint64_t userValue = fileTimeValue(user);
-        if (haveCpuBaseline_ && idleValue >= previousCpuIdle_ &&
-            kernelValue >= previousCpuKernel_ && userValue >= previousCpuUser_) {
-            const uint64_t idleDelta = idleValue - previousCpuIdle_;
-            const uint64_t kernelDelta = kernelValue - previousCpuKernel_;
-            const uint64_t userDelta = userValue - previousCpuUser_;
-            const uint64_t totalDelta = kernelDelta + userDelta;
-            if (totalDelta > 0) {
-                const uint64_t busyDelta = totalDelta > idleDelta ? totalDelta - idleDelta : 0;
-                result.cpuPercent = std::clamp(
-                    static_cast<double>(busyDelta) * 100.0 / static_cast<double>(totalDelta),
-                    0.0, 100.0);
-                result.cpuAvailable = true;
-            }
-        }
-        previousCpuIdle_ = idleValue;
-        previousCpuKernel_ = kernelValue;
-        previousCpuUser_ = userValue;
-        haveCpuBaseline_ = true;
+    unsigned memoryLoad = 0;
+    bool memoryAvailable = false;
+    sampleMemory(result.memoryDetails, memoryLoad, memoryAvailable);
+    result.memoryAvailable = memoryAvailable;
+    result.memoryPercent = memoryAvailable ? memoryLoad : 0;
+
+    result.gpus = gpuSampler_.sample();
+    for (auto& gpu : result.gpus) {
+        auto& history = gpuHistories_[gpu.id];
+        history.push(gpu.utilizationAvailable
+                         ? static_cast<float>(std::clamp(gpu.utilizationPercent, 0.0, 100.0))
+                         : 0.0f);
+        gpu.utilizationHistory = history;
     }
-
-    MEMORYSTATUSEX memory{};
-    memory.dwLength = sizeof(memory);
-    if (GlobalMemoryStatusEx(&memory)) {
-        result.memoryPercent = std::min<unsigned>(memory.dwMemoryLoad, 100U);
-        result.memoryAvailable = true;
+    for (auto it = gpuHistories_.begin(); it != gpuHistories_.end();) {
+        const bool present = std::any_of(result.gpus.begin(), result.gpus.end(),
+                                         [&](const GpuAdapterSample& gpu) {
+                                             return gpu.id == it->first;
+                                         });
+        it = present ? std::next(it) : gpuHistories_.erase(it);
     }
-
-    sampleNetwork(result);
-
-    SYSTEM_POWER_STATUS powerStatus{};
-    if (GetSystemPowerStatus(&powerStatus) && powerStatus.BatteryFlag != 128 &&
-        powerStatus.BatteryLifePercent <= 100) {
-        result.batteryPercent = powerStatus.BatteryLifePercent;
-        result.batteryCharging = powerStatus.ACLineStatus == 1 &&
-                                 result.batteryPercent < 100;
-        result.batteryAvailable = true;
-    }
-
-    const DWORD processorCount = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
-    if (processorCount > 0) {
-        std::vector<ProcessorPowerInformation> processors(processorCount);
-        if (CallNtPowerInformation(ProcessorInformation, nullptr, 0, processors.data(),
-                                   static_cast<ULONG>(processors.size() *
-                                                      sizeof(ProcessorPowerInformation))) ==
-            ERROR_SUCCESS) {
-            double totalMhz = 0.0;
-            size_t validCount = 0;
-            for (const auto& processor : processors) {
-                if (processor.currentMhz > 0) {
-                    totalMhz += processor.currentMhz;
-                    ++validCount;
-                }
-            }
-            if (validCount > 0) {
-                result.cpuFrequencyGHz = totalMhz / static_cast<double>(validCount) / 1000.0;
-                result.cpuFrequencyAvailable = true;
-            }
+    const size_t gpuIndex = selectGpuAdapterIndex(result.gpus, selection.gpu);
+    if (gpuIndex != kNoResourceSelection) {
+        const auto& gpu = result.gpus[gpuIndex];
+        result.selectedGpuId = gpu.id;
+        if (gpu.utilizationAvailable) {
+            result.gpuAvailable = true;
+            result.gpuPercent = std::clamp(gpu.utilizationPercent, 0.0, 100.0);
         }
     }
 
+    // 进程级 Top8：一次系统进程遍历同时喂给 CPU/内存/磁盘列表与 GPU/网络名称映射。
+    std::unordered_map<uint32_t, std::wstring> pidNames;
+    uint64_t compressedBytes = 0;
+    if (processSampler_.sample(result.cpuProcesses, result.memoryProcesses,
+                               result.diskProcesses, compressedBytes, pidNames)) {
+        result.memoryDetails.compressedBytes = compressedBytes;
+    }
+    std::unordered_map<std::wstring, std::vector<ProcessUsageSample>> gpuProcessesByAdapter;
+    result.gpuProcesses = processGpuSampler_.sample(pidNames, &gpuProcessesByAdapter);
+    result.gpuProcessesByAdapter.resize(result.gpus.size());
+    for (size_t i = 0; i < result.gpus.size(); ++i) {
+        const auto found = gpuProcessesByAdapter.find(result.gpus[i].id);
+        if (found != gpuProcessesByAdapter.end())
+            result.gpuProcessesByAdapter[i] = found->second;
+    }
+    result.networkProcesses = processNetSampler_.sample(pidNames);
+
+    // 为五类 Top8 进程解析可执行文件路径（详情页显示进程真实图标），按 PID + 名称缓存，
+    // 名称变化视为 PID 复用重新查询，已从列表消失的 PID 清理掉。
+    std::set<uint32_t> activeProcessPids;
+    const auto attachProcessImages = [&](std::vector<ProcessUsageSample>& processes) {
+        for (auto& process : processes) {
+            activeProcessPids.insert(process.pid);
+            auto found = processImagePaths_.find(process.pid);
+            if (found == processImagePaths_.end() || found->second.name != process.name) {
+                ProcessImageCacheEntry entry;
+                entry.name = process.name;
+                entry.path = queryProcessImagePath(process.pid);
+                found = processImagePaths_.insert_or_assign(process.pid, std::move(entry)).first;
+            }
+            process.imagePath = found->second.path;
+        }
+    };
+    attachProcessImages(result.cpuProcesses);
+    attachProcessImages(result.memoryProcesses);
+    attachProcessImages(result.diskProcesses);
+    attachProcessImages(result.gpuProcesses);
+    for (auto& processes : result.gpuProcessesByAdapter)
+        attachProcessImages(processes);
+    attachProcessImages(result.networkProcesses);
+    for (auto it = processImagePaths_.begin(); it != processImagePaths_.end();) {
+        if (activeProcessPids.count(it->first) == 0)
+            it = processImagePaths_.erase(it);
+        else
+            ++it;
+    }
+
+    result.networks = networkSampler_.sample();
+    for (auto& adapter : result.networks) {
+        auto& down = downloadHistories_[adapter.id];
+        auto& up = uploadHistories_[adapter.id];
+        down.push(static_cast<float>(static_cast<double>(adapter.downloadBytesPerSecond) /
+                                     (1024.0 * 1024.0)));
+        up.push(static_cast<float>(static_cast<double>(adapter.uploadBytesPerSecond) /
+                                   (1024.0 * 1024.0)));
+        adapter.downloadHistory = down;
+        adapter.uploadHistory = up;
+    }
+    for (auto it = downloadHistories_.begin(); it != downloadHistories_.end();) {
+        const bool present = std::any_of(result.networks.begin(), result.networks.end(),
+                                         [&](const NetworkAdapterSample& adapter) {
+                                             return adapter.id == it->first;
+                                         });
+        if (!present) {
+            uploadHistories_.erase(it->first);
+            it = downloadHistories_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    const size_t networkIndex =
+        selectNetworkAdapterIndex(result.networks, selection.network);
+    if (networkIndex != kNoResourceSelection) {
+        auto& adapter = result.networks[networkIndex];
+        result.selectedNetworkId = adapter.id;
+        netInfoSampler_.setAdapter(adapter.id);
+        applyNetworkConnectionInfo(adapter, netInfoSampler_.latest());
+        if (networkSampler_.baselineReady()) {
+            result.networkAvailable = true;
+            result.downloadBytesPerSecond = adapter.downloadBytesPerSecond;
+            result.uploadBytesPerSecond = adapter.uploadBytesPerSecond;
+        }
+    } else {
+        netInfoSampler_.setAdapter(L"");
+    }
+
+    result.disks = diskSampler_.sample();
+    for (auto& disk : result.disks) {
+        auto& history = diskHistories_[disk.id];
+        history.push(disk.metricsAvailable
+                         ? static_cast<float>(std::clamp(disk.utilizationPercent, 0.0, 100.0))
+                         : 0.0f);
+        disk.utilizationHistory = history;
+    }
+    for (auto it = diskHistories_.begin(); it != diskHistories_.end();) {
+        const bool present = std::any_of(result.disks.begin(), result.disks.end(),
+                                         [&](const DiskDeviceSample& disk) {
+                                             return disk.id == it->first;
+                                         });
+        it = present ? std::next(it) : diskHistories_.erase(it);
+    }
+    const DiskHeadline disk = computeDiskHeadline(result.disks, selection.disk);
+    if (disk.index != kNoResourceSelection) {
+        // 无论手动选择还是自动汇总，都记录当前用于任务栏展示的磁盘（自动时为参与汇总的首块盘），
+        // 详情页打开时据此自动选中对应页签。
+        result.selectedDiskId = result.disks[disk.index].id;
+        if (disk.metricsAvailable) {
+            result.diskAvailable = true;
+            result.diskPercent = std::clamp(disk.utilizationPercent, 0.0, 100.0);
+            result.diskReadBytesPerSecond = disk.readBytesPerSecond;
+            result.diskWriteBytesPerSecond = disk.writeBytesPerSecond;
+        }
+    }
+
+    result.batteries = batterySampler_.sample();
+    // 电池按用户多选顺序输出；每个已选项独立维护历史，断开的设备暂不输出。
+    result.batterySelected = !selection.batteries.empty();
+    for (const auto& optionId : selection.batteries) {
+        const size_t batteryIndex = selectBatterySampleIndex(result.batteries, optionId);
+        if (batteryIndex == kNoResourceSelection)
+            continue;
+        const auto& battery = result.batteries[batteryIndex];
+        BatteryMetricSample reading;
+        reading.id = optionId;
+        reading.name = optionId == kSystemBatteryOptionId
+                           ? std::wstring(L"电脑电池")
+                           : (batteryDeviceDisplayName(battery).empty()
+                                  ? battery.id
+                                  : batteryDeviceDisplayName(battery));
+        // 任务栏短标签只显示设备类型；未知类型用“外设”，不把完整产品名塞进任务栏。
+        if (optionId == kSystemBatteryOptionId)
+            reading.label = L"电脑";
+        else {
+            const wchar_t* category = batteryCategoryShortName(battery.deviceType);
+            reading.label = category && category[0] != L'\0' ? std::wstring(category)
+                                                             : std::wstring(L"外设");
+        }
+        reading.sample = battery;
+        auto& history = batteryHistories_[optionId];
+        history.push(battery.percent >= 0 ? static_cast<float>(battery.percent) : 0.0f);
+        reading.history = history;
+        result.batteryReadings.push_back(std::move(reading));
+    }
+    if (!result.batteryReadings.empty()) {
+        const auto& first = result.batteryReadings.front();
+        result.selectedBatteryId = first.id;
+        if (first.sample.present && first.sample.percent >= 0) {
+            result.batteryAvailable = true;
+            result.batteryPercent =
+                static_cast<unsigned>(std::clamp(first.sample.percent, 0, 100));
+            result.batteryCharging = first.sample.charging;
+        }
+    }
+    // 清理已取消选择的电池历史，避免重新勾选后混入旧曲线。
+    for (auto it = batteryHistories_.begin(); it != batteryHistories_.end();) {
+        const bool selected = resourceSelectionContains(selection.batteries, it->first);
+        it = selected ? std::next(it) : batteryHistories_.erase(it);
+    }
+
+    cpuHistory_.push(result.cpuAvailable ? static_cast<float>(result.cpuPercent) : 0.0f);
+    memoryHistory_.push(result.memoryAvailable
+                            ? static_cast<float>(result.memoryPercent)
+                            : 0.0f);
+    gpuHistory_.push(result.gpuAvailable ? static_cast<float>(result.gpuPercent) : 0.0f);
+    diskHistory_.push(result.diskAvailable ? static_cast<float>(result.diskPercent) : 0.0f);
+    downloadHistory_.push(static_cast<float>(
+        static_cast<double>(result.downloadBytesPerSecond) / (1024.0 * 1024.0)));
+    uploadHistory_.push(static_cast<float>(
+        static_cast<double>(result.uploadBytesPerSecond) / (1024.0 * 1024.0)));
+    if (!result.batteryReadings.empty())
+        batteryHistory_ = result.batteryReadings.front().history;
+    else
+        batteryHistory_.push(0.0f);
+    result.cpuHistory = cpuHistory_;
+    result.memoryHistory = memoryHistory_;
+    result.gpuHistory = gpuHistory_;
+    result.diskHistory = diskHistory_;
+    result.downloadHistory = downloadHistory_;
+    result.uploadHistory = uploadHistory_;
+    result.batteryHistory = batteryHistory_;
     return result;
 }
 

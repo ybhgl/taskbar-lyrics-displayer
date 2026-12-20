@@ -114,6 +114,57 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/ui/markdown_document.cpp
     src/ui/media_popup/page_layout.cpp
     src/ui/text_edit_buffer.cpp
+    src/monitor/battery/device_table.cpp
+    src/monitor/battery/hid_catalog.cpp
+    src/monitor/battery/table_data_a.cpp
+    src/monitor/battery/table_data_b.cpp
+    src/monitor/battery/table_data_c.cpp
+    src/monitor/battery/razer_devices.cpp
+    src/monitor/battery/lightspeed.cpp
+    src/monitor/battery/charging_trend.cpp
+    src/monitor/battery/driver.cpp
+    src/monitor/battery/driver_util.cpp
+    src/monitor/battery/hid_io.cpp
+    src/monitor/battery/table_driver.cpp
+    src/monitor/battery/drivers/akko.cpp
+    src/monitor/battery/drivers/atk_holtek.cpp
+    src/monitor/battery/drivers/atk_serial.cpp
+    src/monitor/battery/drivers/audeze.cpp
+    src/monitor/battery/drivers/barracuda_x.cpp
+    src/monitor/battery/drivers/beken.cpp
+    src/monitor/battery/drivers/bitmouse.cpp
+    src/monitor/battery/drivers/bloody.cpp
+    src/monitor/battery/drivers/bytech.cpp
+    src/monitor/battery/drivers/bytech_8k.cpp
+    src/monitor/battery/drivers/cherry.cpp
+    src/monitor/battery/drivers/compx.cpp
+    src/monitor/battery/drivers/controllers.cpp
+    src/monitor/battery/drivers/corsair_nxp.cpp
+    src/monitor/battery/drivers/darmoshark.cpp
+    src/monitor/battery/drivers/elecom.cpp
+    src/monitor/battery/drivers/gearhub.cpp
+    src/monitor/battery/drivers/glorious_v2.cpp
+    src/monitor/battery/drivers/hidpp.cpp
+    src/monitor/battery/drivers/hs6209.cpp
+    src/monitor/battery/drivers/inzone.cpp
+    src/monitor/battery/drivers/inzone_serial.cpp
+    src/monitor/battery/drivers/kraken_serial.cpp
+    src/monitor/battery/drivers/kysona.cpp
+    src/monitor/battery/drivers/logitech_f2.cpp
+    src/monitor/battery/drivers/mchose.cpp
+    src/monitor/battery/drivers/mchose_mouse.cpp
+    src/monitor/battery/drivers/msi_gm41.cpp
+    src/monitor/battery/drivers/nintendo.cpp
+    src/monitor/battery/drivers/playstation.cpp
+    src/monitor/battery/drivers/pulse3d.cpp
+    src/monitor/battery/drivers/rapoo.cpp
+    src/monitor/battery/drivers/rawm.cpp
+    src/monitor/battery/drivers/razer.cpp
+    src/monitor/battery/drivers/rog_omni.cpp
+    src/monitor/battery/drivers/sinowealth.cpp
+    src/monitor/battery/drivers/turtle_beach.cpp
+    src/monitor/battery/drivers/yjx.cpp
+    src/monitor/battery/drivers/zowie.cpp
     src/ui/settings/ai_section.cpp
     src/ui/settings/lyric_section.cpp
     src/ui/settings/search_model.cpp
@@ -143,7 +194,7 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
 )
 
 add_library(WindowsTaskbarLyricsCore OBJECT ${WINDOWS_TASKBAR_LYRICS_CORE_SOURCES})
-target_include_directories(WindowsTaskbarLyricsCore PUBLIC src)
+target_include_directories(WindowsTaskbarLyricsCore PUBLIC src third_party)
 target_compile_definitions(WindowsTaskbarLyricsCore PUBLIC
     UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
 target_compile_options(WindowsTaskbarLyricsCore PUBLIC /utf-8 /EHsc)
@@ -167,11 +218,15 @@ target_link_libraries(WindowsTaskbarLyricsCore PUBLIC
     advapi32
     pdh
     psapi
+    setupapi
+    hid
 )
 
 add_executable(WindowsTaskbarLyrics
     src/main.cpp
     src/ui/taskbar/resource_panel.cpp
+    src/ui/resource_hover_panel.cpp
+    src/ui/resource_detail_popup.cpp
     src/ui/taskbar/cover_image.cpp
     src/ui/taskbar/floating_renderer.cpp
     src/ui/taskbar/lyric_panel_renderer.cpp
@@ -227,6 +282,19 @@ add_executable(WindowsTaskbarLyrics
     src/media/audio_spectrum.cpp
     src/media/app_volume.cpp
     src/monitor/resource_monitor.cpp
+    src/monitor/cpu_memory_sampler.cpp
+    src/monitor/gpu_sampler.cpp
+    src/monitor/gpu_sensors.cpp
+    src/monitor/network_sampler.cpp
+    src/monitor/disk_sampler.cpp
+    src/monitor/battery_sampler.cpp
+    src/monitor/battery/battery_engine.cpp
+    src/monitor/battery/system_batteries.cpp
+    src/monitor/battery/ble_batteries.cpp
+    src/monitor/process_sampler.cpp
+    src/monitor/process_gpu_sampler.cpp
+    src/monitor/process_net_sampler.cpp
+    src/monitor/net_info_sampler.cpp
     src/monitor/ui_hang_watchdog.cpp
     src/idle/idle_quote_provider.cpp
     src/idle/ticktick_provider.cpp
@@ -301,7 +369,11 @@ target_link_libraries(WindowsTaskbarLyrics PRIVATE
     comctl32
     windowscodecs
     iphlpapi
+    ws2_32
     powrprof
+    setupapi
+    hid
+    cfgmgr32
     winmm
     version
 )
@@ -338,6 +410,8 @@ if(BUILD_TESTING)
         tests/lrc_parser_tests.cpp
         tests/lyric_sources_and_local_tests.cpp
         tests/settings_logic_tests.cpp
+        tests/resource_monitor_tests.cpp
+        tests/battery_hid_tests.cpp
         tests/smtc_ipc_tests.cpp
         tests/transition_and_state_tests.cpp
         tests/layout_and_sections_tests.cpp

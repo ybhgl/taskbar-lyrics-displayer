@@ -48,6 +48,8 @@ public:
     void onCommand(int id, int option = -1);
     // 监控项顺序不挂在任何设置行上，用独立入口接收拖拽落位，避免被行查找拦截。
     void reorderDockResourceMetric(int metric, int targetIndex);
+    void setResourceBatterySelection(std::vector<std::wstring> batteries,
+                                     std::vector<std::wstring> order);
     // 取出最近一次开关操作产生的提示并清空。
     SettingsNotice takeNotice() { return std::exchange(notice_, {}); }
     // 设置项（option >= 0 时为其中的选项）当前不可用的原因；无已知原因时返回空。
@@ -70,6 +72,7 @@ public:
 private:
     bool rowOnPage(int page, int id) const;
     void handleCommand(int id, int option);
+    void syncResourceHardwareRows(bool resourceExtrasEnabled);
     SettingsNotice notice_;
     Row& addRow(int page, int id, ControlKind kind, const wchar_t* text, const wchar_t* hint,
                 float controlW, float height);

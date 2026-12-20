@@ -6,7 +6,7 @@
 
 namespace media_popup_detail {
 
-/// 管理媒体弹窗磨砂背景抓屏、高斯模糊、动态底色画刷以及背景亮度采样状态。
+/// 管理悬浮卡片材质背景（Mica / Mica Alt / 亚克力）抓屏、高斯模糊与背景亮度采样状态。
 class MediaPopupBackdrop {
 public:
     void markDirty() { dirty_ = true; }
@@ -34,9 +34,11 @@ public:
                                 float widthDip, float heightDip, float cornerDip);
     bool ensureDynamicTintBrush(ID2D1DeviceContext* rt, D2D1_COLOR_F tintColor);
 
+    // skipSelfHide=true 时窗口已用 WDA_EXCLUDEFROMCAPTURE 从抓屏排除，捕获期间无需隐藏自身（避免周期刷新闪烁）。
     bool capture(HWND hwnd, HWND anchor, const RECT& cardScreenRect, UINT dpi,
                  ID2D1DeviceContext* rt, bool categoryTransitionActive,
-                 bool frostedActive, bool force);
+                 bool frostedActive, bool force, bool skipSelfHide = false,
+                 float blurSigmaDip = 16.0f);
 
     void drawBackdrop(ID2D1DeviceContext* rt, float widthDip, float heightDip,
                       bool enabled, bool useCachedLayer) const;

@@ -246,6 +246,7 @@ private:
     void dispatchAppMessage(const MSG& msg);
     bool translateDialogMessage(MSG& msg);
     AppSettings settings_;
+    ResourceHardwareCatalog resourceHardwareCatalog_; // 采样器上报的可用硬件目录
     DWORD mainThread = GetCurrentThreadId();
     HWND appMessageHwnd_ = nullptr;
     runtime_log::RuntimeLogger runtimeLogger_;
@@ -666,6 +667,10 @@ private:
 
     void applyDockResourceCpuFrequency(bool on);
 
+    void applyDockResourceDiskUsage(bool on);
+
+    void applyDockResourceBatteryUsage(bool on);
+
     void applyDockResourceSmallFont(bool on);
 
     void applyDockResourceHideLabels(bool on);
@@ -673,6 +678,12 @@ private:
     void applyDockResourcePlacement(int placement);
 
     void applyDockResourceReorder(int metric, int targetIndex);
+
+    void applyResourceHardwareSelection(ResourceHardwareKind kind, const std::wstring& hardwareId);
+    void applyResourceBatterySelection(const std::vector<std::wstring>& batteries,
+                                       const std::vector<std::wstring>& order);
+
+    void applyResourcePublicNetworkProbe(bool on);
 
     bool isRenderMode(RenderMode mode) const;
 

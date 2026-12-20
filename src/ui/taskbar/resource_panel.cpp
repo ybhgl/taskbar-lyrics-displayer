@@ -50,31 +50,63 @@ std::vector<ResourcePanel::Reading> ResourcePanel::readings() const {
         switch (static_cast<DockResourceMetric>(metric)) {
         case DockResourceMetric::Cpu:
             if (dockResourceVisibility_.cpuUsage)
-                result.push_back({L"CPU", resourceCpuText_});
+                result.push_back({DockResourceMetric::Cpu, L"CPU", resourceCpuText_});
             break;
         case DockResourceMetric::Memory:
             if (dockResourceVisibility_.memoryUsage)
-                result.push_back({L"内存", resourceMemoryText_});
+                result.push_back({DockResourceMetric::Memory, L"内存", resourceMemoryText_});
             break;
         case DockResourceMetric::Upload:
             if (dockResourceVisibility_.upload)
-                result.push_back({L"上行", resourceUploadText_});
+                result.push_back({DockResourceMetric::Upload, L"上行", resourceUploadText_,
+                                  lastSnapshot_.selectedNetworkId});
             break;
         case DockResourceMetric::Download:
             if (dockResourceVisibility_.download)
-                result.push_back({L"下行", resourceDownloadText_});
+                result.push_back({DockResourceMetric::Download, L"下行", resourceDownloadText_,
+                                  lastSnapshot_.selectedNetworkId});
             break;
         case DockResourceMetric::Gpu:
             if (dockResourceVisibility_.gpuUsage)
-                result.push_back({L"GPU", resourceGpuText_});
+                result.push_back({DockResourceMetric::Gpu, L"GPU", resourceGpuText_,
+                                  lastSnapshot_.selectedGpuId});
             break;
         case DockResourceMetric::CpuFrequency:
             if (dockResourceVisibility_.cpuFrequency)
-                result.push_back({L"频率", resourceCpuFrequencyText_});
+                result.push_back({DockResourceMetric::CpuFrequency, L"频率",
+                                  resourceCpuFrequencyText_});
+            break;
+        case DockResourceMetric::Disk:
+            if (dockResourceVisibility_.diskUsage)
+                result.push_back({DockResourceMetric::Disk, L"磁盘", resourceDiskText_,
+                                  lastSnapshot_.selectedDiskId});
+            break;
+        case DockResourceMetric::Battery:
+            if (!dockResourceVisibility_.batteryUsage || !batterySelected_)
+                break;
+            if (batteryReadingsText_.empty()) {
+                result.push_back({DockResourceMetric::Battery, L"电池", resourceBatteryText_,
+                                  lastSnapshot_.selectedBatteryId});
+            } else {
+                for (const auto& entry : batteryReadingsText_) {
+                    result.push_back({DockResourceMetric::Battery, entry.label.c_str(),
+                                      entry.value, entry.id});
+                }
+            }
             break;
         }
     }
     return result;
+}
+
+std::optional<ResourcePanel::ResourceMetricHit> ResourcePanel::metricAt(float clientX,
+                                                                        float clientY) const {
+    for (auto it = metricHits_.rbegin(); it != metricHits_.rend(); ++it) {
+        if (clientX >= it->rect.left && clientX <= it->rect.right &&
+            clientY >= it->rect.top && clientY <= it->rect.bottom)
+            return ResourceMetricHit{it->metric, it->detailId};
+    }
+    return std::nullopt;
 }
 
 std::vector<ResourcePanel::DockResourceRow> ResourcePanel::rows() const {
@@ -135,6 +167,7 @@ float ResourcePanel::verticalHeight(float width) const {
 
 void ResourcePanel::drawVertical(ID2D1DeviceContext* rt, IDWriteTextFormat* format,
                                  ID2D1Brush* brush, const D2D1_RECT_F& area) const {
+    metricHits_.clear();
     if (!rt || !format || !brush || area.bottom <= area.top)
         return;
 
@@ -168,22 +201,32 @@ void ResourcePanel::drawVertical(ID2D1DeviceContext* rt, IDWriteTextFormat* form
         if (hideLabels) {
             if (index != first)
                 top += kVerticalResourceGroupGap;
+            const float itemTop = top;
             const float labelAlpha = transientLabelAlpha_;
             if (labelAlpha < 0.999f)
                 drawText(shortVerticalValue(reading.value), top, 1.0f - labelAlpha);
             if (labelAlpha > 0.001f)
                 drawText(reading.label, top, labelAlpha);
             top += verticalLineHeight_;
+            metricHits_.push_back({reading.metric, reading.detailId,
+                                   D2D1::RectF(area.left, itemTop, area.right, itemTop + verticalLineHeight_)});
         } else if (stacked) {
             if (index != first)
                 top += kVerticalResourceGroupGap;
+            const float itemTop = top;
             drawText(reading.label, top, 1.0f);
             top += verticalLineHeight_ + kVerticalResourceLabelGap;
             drawText(shortVerticalValue(reading.value), top, 1.0f);
             top += verticalLineHeight_;
+            metricHits_.push_back(
+                {reading.metric, reading.detailId,
+                 D2D1::RectF(area.left, itemTop, area.right, top)});
         } else {
+            const float itemTop = top;
             drawText(std::wstring(reading.label) + L" " + reading.value, top, 1.0f);
             top += verticalLineHeight_;
+            metricHits_.push_back({reading.metric, reading.detailId,
+                                   D2D1::RectF(area.left, itemTop, area.right, itemTop + verticalLineHeight_)});
         }
     }
     format->SetTextAlignment(previousAlignment);
@@ -230,6 +273,11 @@ void ResourcePanel::start() {
     resourceUploadText_ = L"—";
     resourceGpuText_ = L"—";
     resourceCpuFrequencyText_ = L"—";
+    resourceDiskText_ = L"—";
+    resourceBatteryText_ = L"—";
+    batteryReadingsText_.clear();
+    batterySelected_ = false;
+    cellLayoutKey_.clear();
     resourceSnapshotRevision_ = UINT64_MAX;
     nextResourceSnapshotPollMs_ = 0;
     resourceMonitor_.start();
@@ -298,6 +346,7 @@ bool ResourcePanel::refresh() {
     if (snapshot.revision == resourceSnapshotRevision_)
         return false;
     resourceSnapshotRevision_ = snapshot.revision;
+    lastSnapshot_ = snapshot;
     resourceCpuText_ =
         snapshot.cpuAvailable ? ResourcePanel::formatResourcePercent(snapshot.cpuPercent) : L"—";
     resourceMemoryText_ = snapshot.memoryAvailable
@@ -313,19 +362,56 @@ bool ResourcePanel::refresh() {
         snapshot.gpuAvailable ? ResourcePanel::formatResourcePercent(snapshot.gpuPercent) : L"—";
     resourceCpuFrequencyText_ =
         ResourcePanel::formatFrequency(snapshot.cpuFrequencyAvailable, snapshot.cpuFrequencyGHz);
+    resourceDiskText_ =
+        snapshot.diskAvailable ? ResourcePanel::formatResourcePercent(snapshot.diskPercent) : L"—";
+    batteryReadingsText_.clear();
+    batterySelected_ = snapshot.batterySelected;
+    for (const auto& reading : snapshot.batteryReadings) {
+        const std::wstring value =
+            reading.sample.percent >= 0
+                ? ResourcePanel::formatResourcePercent(
+                      static_cast<double>(reading.sample.percent))
+                : L"—";
+        batteryReadingsText_.push_back(
+            {reading.id, reading.label.empty() ? L"电池" : reading.label, value});
+    }
+    resourceBatteryText_ =
+        !batteryReadingsText_.empty()
+            ? batteryReadingsText_.front().value
+            : (snapshot.batteryAvailable
+                   ? ResourcePanel::formatResourcePercent(
+                         static_cast<double>(snapshot.batteryPercent))
+                   : L"—");
+    // 电池条目数与标签决定任务栏格子结构；变化时通知宿主重测列宽并重排布局。
+    std::wstring cellLayoutKey = batterySelected_ ? L"1" : L"0";
+    for (const auto& entry : batteryReadingsText_) {
+        cellLayoutKey += L'\x1f';
+        cellLayoutKey += entry.label;
+    }
+    if (cellLayoutKey != cellLayoutKey_) {
+        cellLayoutKey_ = std::move(cellLayoutKey);
+        ++cellLayoutRevision_;
+    }
     return true;
 }
 
 void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D1Brush* brush,
                          float x, float h, float width) const {
+    metricHits_.clear();
     if (!rt || !format || width <= 0.0f || !brush)
         return;
 
+    const auto readingsList = ResourcePanel::readings();
     const auto rows = ResourcePanel::rows();
     const size_t pageCount = compact_ ? rows.size() : rows.size() / 2;
     if (rows.empty() || pageCount == 0)
         return;
     const size_t page = std::min(dockResourcePage_, pageCount - 1);
+    const auto recordHit = [&](size_t readingIndex, const D2D1_RECT_F& rect) {
+        if (readingIndex < readingsList.size())
+            metricHits_.push_back(
+                {readingsList[readingIndex].metric, readingsList[readingIndex].detailId, rect});
+    };
     const float gap = columnGap();
     const bool hideLabels = dockResourceVisibility_.hideLabels;
     const auto previousAlignment = format->GetTextAlignment();
@@ -381,6 +467,7 @@ void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D
     if (compact_) {
         const std::array<const DockResourceCell*, 2> cells{&rows[page].left, &rows[page].right};
         rt->PushAxisAlignedClip(D2D1::RectF(x, 0.0f, x + width, h), D2D1_ANTIALIAS_MODE_ALIASED);
+        const size_t firstReading = page * 2;
         float cellX = x;
         for (size_t i = 0; i < cells.size(); ++i) {
             if (cells[i]->value.empty() && cells[i]->label.empty())
@@ -389,6 +476,7 @@ void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D
             if (cellRight <= cellX)
                 break;
             const bool fullCell = cellRight - cellX >= resourceSingleLineWidths_[i];
+            recordHit(firstReading + i, D2D1::RectF(cellX, 0.0f, cellRight, h));
             drawCell(*cells[i], cellX, 0.0f, cellRight - cellX, h, D2D1_DRAW_TEXT_OPTIONS_CLIP,
                      i == 1 && fullCell);
             cellX += resourceSingleLineWidths_[i] + gap;
@@ -418,12 +506,20 @@ void ResourcePanel::draw(ID2D1DeviceContext* rt, IDWriteTextFormat* format, ID2D
     const bool singleRow =
         visibleRows[1].left.value.empty() && visibleRows[1].left.label.empty() &&
         visibleRows[1].right.value.empty() && visibleRows[1].right.label.empty();
+    const size_t firstReading = page * 4;
     for (size_t row = 0; row < (singleRow ? 1u : visibleRows.size()); ++row) {
         const auto& current = visibleRows[row];
         const float rowTop = singleRow ? top + (blockH - rowH) * 0.5f : top + row * rowH;
         if (current.right.value.empty() && current.right.label.empty()) {
+            recordHit(firstReading + row,
+                      D2D1::RectF(x, rowTop, x + width, rowTop + rowH));
             drawCell(current.left, x, rowTop, width, rowH, drawOptions, false);
         } else {
+            recordHit(firstReading + row,
+                      D2D1::RectF(x, rowTop, x + leftColumnW, rowTop + rowH));
+            recordHit(firstReading + 2 + row,
+                      D2D1::RectF(rightColumnX, rowTop, rightColumnX + rightColumnW,
+                                  rowTop + rowH));
             drawCell(current.left, x, rowTop, leftColumnW, rowH, drawOptions, false);
             drawCell(current.right, rightColumnX, rowTop, rightColumnW, rowH, drawOptions,
                      fullWidth);
@@ -482,23 +578,20 @@ ResourcePanel::ColumnMetrics ResourcePanel::measureColumnMetrics(IDWriteFactory*
     const std::wstring threeDigits = twoDigits + singleDigit;
     const std::wstring decimalDigits = twoDigits + L"." + singleDigit;
 
-    const auto values = readings();
-    if (values.empty())
-        return result;
     float verticalInlineWidth = 0.0f;
     float verticalStackedWidth = 0.0f;
     float verticalMinWidth = 0.0f;
     float verticalLineHeight = 0.0f;
     float trailingOverhang = 0.0f;
     size_t cellIndex = 0;
-    auto measureCell = [&](const std::vector<std::wstring>& samples) {
+    // 按 readings() 的实际条目展开测宽：电池多选会产生 0/1/N 个格子，不能按指标数一一对应。
+    auto measureCell = [&](const std::wstring& label,
+                           const std::vector<std::wstring>& samples) {
         const size_t indexInPage = cellIndex % 4;
         if (indexInPage == 0)
             result.pageColumnWidths.push_back({});
         float& columnWidth = result.pageColumnWidths.back()[indexInPage / 2];
         const bool hideLabels = dockResourceVisibility_.hideLabels;
-        const auto& reading = values[cellIndex];
-        const std::wstring label = reading.label;
         const std::wstring prefix = label + L": ";
         const float labelWidth = measureResourceTextWidth(dwrite, format, label, &verticalLineHeight);
         verticalMinWidth = std::max(verticalMinWidth, labelWidth);
@@ -527,43 +620,62 @@ ResourcePanel::ColumnMetrics ResourcePanel::measureColumnMetrics(IDWriteFactory*
         ++cellIndex;
     };
     static constexpr const wchar_t* rateUnits[] = {L"B/s", L"KB/s", L"MB/s", L"GB/s", L"TB/s"};
-    auto measureRate = [&] {
+    auto measureRate = [&](const std::wstring& label) {
         std::vector<std::wstring> samples;
         for (size_t i = 0; i < std::size(rateUnits); ++i) {
             if (i > 0)
                 samples.push_back(decimalDigits + rateUnits[i]);
             samples.push_back(threeDigits + rateUnits[i]);
         }
-        measureCell(samples);
+        measureCell(label, samples);
     };
+    const std::vector<std::wstring> percentSamples = {L"100%", twoDigits + L"%"};
     for (int metric : dockResourceVisibility_.order) {
         switch (static_cast<DockResourceMetric>(metric)) {
         case DockResourceMetric::Cpu:
             if (dockResourceVisibility_.cpuUsage)
-                measureCell({L"100%", twoDigits + L"%"});
+                measureCell(L"CPU", percentSamples);
             break;
         case DockResourceMetric::Memory:
             if (dockResourceVisibility_.memoryUsage)
-                measureCell({L"100%", twoDigits + L"%"});
+                measureCell(L"内存", percentSamples);
             break;
         case DockResourceMetric::Upload:
             if (dockResourceVisibility_.upload)
-                measureRate();
+                measureRate(L"上行");
             break;
         case DockResourceMetric::Download:
             if (dockResourceVisibility_.download)
-                measureRate();
+                measureRate(L"下行");
             break;
         case DockResourceMetric::Gpu:
             if (dockResourceVisibility_.gpuUsage)
-                measureCell({L"100%", twoDigits + L"%"});
+                measureCell(L"GPU", percentSamples);
             break;
         case DockResourceMetric::CpuFrequency:
             if (dockResourceVisibility_.cpuFrequency)
-                measureCell({decimalDigits + L"GHz"});
+                measureCell(L"频率", {decimalDigits + L"GHz"});
+            break;
+        case DockResourceMetric::Disk:
+            if (dockResourceVisibility_.diskUsage)
+                measureCell(L"磁盘", percentSamples);
+            break;
+        case DockResourceMetric::Battery:
+            if (dockResourceVisibility_.batteryUsage && batterySelected_) {
+                if (batteryReadingsText_.empty()) {
+                    measureCell(L"电池", percentSamples);
+                } else {
+                    for (const auto& entry : batteryReadingsText_) {
+                        measureCell(entry.label.empty() ? std::wstring(L"电池") : entry.label,
+                                    percentSamples);
+                    }
+                }
+            }
             break;
         }
     }
+    if (cellIndex == 0)
+        return result;
 
     // 靠右绘制的数值会内缩字形外延，右列需同时容纳这段内缩，避免与左侧标签贴合。
     trailingOverhang = std::ceil(std::max(0.0f, trailingOverhang));

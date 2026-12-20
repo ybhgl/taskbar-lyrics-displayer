@@ -187,7 +187,7 @@ void drawAdaptiveControlSurface(const PagePaintContext& context, ID2D1DeviceCont
     if (!brush)
         return;
     if (!context.contrast[static_cast<size_t>(page)]) {
-        if (!context.frosted[static_cast<size_t>(page)] && hoverSurface) {
+        if (!context.materialBackdrop[static_cast<size_t>(page)] && hoverSurface) {
             // 纯色模式不读取背后应用亮度，但悬浮/按下仍使用固定的反色表面。
             const D2D1_COLOR_F previousColor = brush->GetColor();
             brush->SetColor(staticControlFill(context, pressed, page));
@@ -195,7 +195,7 @@ void drawAdaptiveControlSurface(const PagePaintContext& context, ID2D1DeviceCont
             brush->SetColor(previousColor);
             return;
         }
-        // 磨砂动态适配关闭时，保持原有主题画刷，不读取背后应用亮度。
+        // 材质动态适配关闭时，保持原有主题画刷，不读取背后应用亮度。
         rt->FillRoundedRectangle(D2D1::RoundedRect(rect, radius, radius), brush);
         return;
     }

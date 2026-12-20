@@ -4,9 +4,14 @@
 #include "logging/ui_timing.h"
 #include "media/smtc_host.h"
 #include "ui/dock_backdrop.h"
+#include <tlhelp32.h>
+
+#include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cwctype>
 #include <mutex>
+#include <string>
 namespace lyrics_app {
 namespace {
 // 同一进程在显示线程卡死自动重启后的这段时间内再次卡死时，不再继续重启。
@@ -603,6 +608,87 @@ StartupOptions parseStartupOptions() {
 
     return options;
 }
+constexpr wchar_t kSingleInstanceMutexName[] =
+    L"Local\\QQMusicLyric.SingleInstance.{7E3A9C41-2B5D-4F1E-9A6C-0D8B3E5F2A74}";
+
+bool processIsElevated() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token)
+        return false;
+    TOKEN_ELEVATION elevation{};
+    DWORD size = sizeof(elevation);
+    const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, size, &size) &&
+                          elevation.TokenIsElevated != 0;
+    CloseHandle(token);
+    return elevated;
+}
+
+bool fileStemIsAppExecutable(const std::wstring& path) {
+    const size_t slash = path.find_last_of(L"\\/");
+    std::wstring name = slash == std::wstring::npos ? path : path.substr(slash + 1);
+    for (auto& ch : name)
+        ch = static_cast<wchar_t>(std::towlower(ch));
+    return name == L"windowstaskbarlyrics.exe" || name == L"taskbar-toolbox-displayer.exe";
+}
+
+// 请求已运行的旧实例退出：先向托盘/任务栏窗口发 WM_CLOSE 走正常清理；
+// 超时或未找到窗口时，按进程名结束同会话的旧应用进程。
+bool closeExistingInstance() {
+    std::vector<DWORD> pids;
+    const auto addWindowPid = [&pids](const wchar_t* className) {
+        HWND window = FindWindowW(className, nullptr);
+        if (!window)
+            return;
+        DWORD pid = 0;
+        GetWindowThreadProcessId(window, &pid);
+        if (pid != 0 && pid != GetCurrentProcessId() &&
+            std::find(pids.begin(), pids.end(), pid) == pids.end()) {
+            pids.push_back(pid);
+            PostMessageW(window, WM_CLOSE, 0, 0);
+        }
+    };
+    addWindowPid(L"QQMusicLyricTray");
+    addWindowPid(L"QQMusicLyricTaskbar");
+
+    if (pids.empty()) {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot != INVALID_HANDLE_VALUE) {
+            PROCESSENTRY32W entry{};
+            entry.dwSize = sizeof(entry);
+            if (Process32FirstW(snapshot, &entry)) {
+                do {
+                    if (entry.th32ProcessID != GetCurrentProcessId() &&
+                        fileStemIsAppExecutable(entry.szExeFile)) {
+                        pids.push_back(entry.th32ProcessID);
+                    }
+                } while (Process32NextW(snapshot, &entry));
+            }
+            CloseHandle(snapshot);
+        }
+    }
+    if (pids.empty())
+        return false;
+
+    std::vector<HANDLE> processes;
+    for (DWORD pid : pids) {
+        HANDLE process = OpenProcess(SYNCHRONIZE | PROCESS_TERMINATE, FALSE, pid);
+        if (process)
+            processes.push_back(process);
+    }
+    const DWORD waitMs = pids.size() > 0 ? 4000 : 0;
+    if (!processes.empty() && waitMs > 0)
+        WaitForMultipleObjects(static_cast<DWORD>(processes.size()), processes.data(), TRUE,
+                               waitMs);
+    for (HANDLE process : processes) {
+        if (WaitForSingleObject(process, 0) != WAIT_OBJECT_0) {
+            TerminateProcess(process, 0);
+            WaitForSingleObject(process, 1500);
+        }
+        CloseHandle(process);
+    }
+    return true;
+}
+
 } // namespace
 
 int runApplication() {
@@ -642,19 +728,50 @@ int runApplication() {
 
     // 单实例限制：命名互斥体（Local\ 会话级）。进程退出（含崩溃）时内核自动销毁，
     // 无需手动释放；句柄保持到进程结束即可
-    HANDLE singleInstance =
-        CreateMutexW(nullptr, TRUE,
-                     L"Local\\QQMusicLyric.SingleInstance.{7E3A9C41-2B5D-4F1E-9A6C-0D8B3E5F2A74}");
+    HANDLE singleInstance = CreateMutexW(nullptr, TRUE, kSingleInstanceMutexName);
     if (singleInstance && GetLastError() == ERROR_ALREADY_EXISTS) {
         // 卡死重启由程序自动发起，用户未主动启动，不弹出重复运行提示。
         if (options.afterUiHang) {
             CloseHandle(singleInstance);
             return 1;
         }
-        message_dialog::showModal(GetModuleHandleW(nullptr), nullptr, L"QQ 音乐任务栏歌词",
-                                  L"QQ 音乐任务栏歌词已在运行中，请勿重复启动。", L"确定");
-        CloseHandle(singleInstance);
-        return 0;
+        // 以管理员身份启动时，若已有普通权限实例在运行，提示后关闭旧实例再继续，
+        // 否则管理员运行会直接被单实例拦截，SRUM 进程网络等需要管理员的功能仍不可用。
+        if (processIsElevated()) {
+            const auto choice = message_dialog::showModal(
+                GetModuleHandleW(nullptr), nullptr, L"以管理员权限运行",
+                L"检测到已有普通权限的实例正在运行。是否关闭旧实例并以管理员权限继续运行？",
+                L"继续并关闭旧实例", L"取消");
+            if (choice == message_dialog::Result::Primary) {
+                CloseHandle(singleInstance);
+                singleInstance = nullptr;
+                closeExistingInstance();
+                for (int attempt = 0; attempt < 100 && !singleInstance; ++attempt) {
+                    HANDLE retried = CreateMutexW(nullptr, TRUE, kSingleInstanceMutexName);
+                    if (retried && GetLastError() != ERROR_ALREADY_EXISTS) {
+                        singleInstance = retried;
+                        break;
+                    }
+                    if (retried)
+                        CloseHandle(retried);
+                    Sleep(50);
+                }
+                if (!singleInstance) {
+                    message_dialog::showModal(GetModuleHandleW(nullptr), nullptr,
+                                              L"以管理员权限运行",
+                                              L"旧实例未能退出，请手动退出后重试。", L"确定");
+                    return 1;
+                }
+            } else {
+                CloseHandle(singleInstance);
+                return 0;
+            }
+        } else {
+            message_dialog::showModal(GetModuleHandleW(nullptr), nullptr, L"QQ 音乐任务栏歌词",
+                                      L"QQ 音乐任务栏歌词已在运行中，请勿重复启动。", L"确定");
+            CloseHandle(singleInstance);
+            return 0;
+        }
     }
 
     SetConsoleOutputCP(CP_UTF8);

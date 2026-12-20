@@ -97,6 +97,7 @@ struct MenuWnd {
         float detailWidth = 0.0f;
     };
     std::vector<RowText> rowText;
+    Microsoft::WRL::ComPtr<IDWriteInlineObject> ellipsisSign;
     float textWidthDip = 0.0f;
     bool frameReady = false;
     bool backdrop = false;
@@ -115,6 +116,15 @@ struct MenuWnd {
         rowText.resize(items.size());
         textWidthDip = widthDip;
         auto* dw = renderer.dwrite();
+        if (dw && fmt && !ellipsisSign)
+            dw->CreateEllipsisTrimmingSign(fmt, ellipsisSign.GetAddressOf());
+        const DWRITE_TRIMMING trimming{DWRITE_TRIMMING_GRANULARITY_CHARACTER, 0, 0};
+        const auto applyTrimming = [&](IDWriteTextLayout* layout) {
+            if (!layout)
+                return;
+            layout->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+            layout->SetTrimming(&trimming, ellipsisSign.Get());
+        };
         for (size_t i = 0; i < items.size(); ++i) {
             const auto& item = items[i];
             if (item.separator)
@@ -131,11 +141,13 @@ struct MenuWnd {
                 DWRITE_TEXT_METRICS metrics{};
                 text.detail->GetMetrics(&metrics);
                 text.detailWidth = metrics.width;
+                applyTrimming(text.detail.Get());
                 labelRight -= text.detailWidth + kRightTextGap;
             }
             dw->CreateTextLayout(item.text.c_str(), static_cast<UINT32>(item.text.size()), fmt,
                                  std::max(1.0f, labelRight - textLeft), kItemH,
                                  text.label.GetAddressOf());
+            applyTrimming(text.label.Get());
         }
     }
 
@@ -588,12 +600,14 @@ MenuWnd* createMenuLevel(HWND owner, MenuWnd* parent, std::vector<FluentMenuItem
     UINT dpi = 96;
     GetDpiForMonitor(mon, MDT_EFFECTIVE_DPI, &dpi, &dpi);
     float s = dipScale(dpi);
-    int w = static_cast<int>(std::lround(wDip * s));
-    int h = static_cast<int>(std::lround(hDip * s));
-
-    // 边界修正：保持在工作区内
+    // 边界修正：保持在工作区内；过长条目在菜单宽度内用省略号裁切，避免菜单越出屏幕。
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(mon, &mi);
+    const float maxWidthDip =
+        std::max(kMinWidth, static_cast<float>(mi.rcWork.right - mi.rcWork.left) / s - 16.0f);
+    wDip = std::min(wDip, maxWidthDip);
+    int w = static_cast<int>(std::lround(wDip * s));
+    int h = static_cast<int>(std::lround(hDip * s));
     int x = screenPt.x;
     int y = screenPt.y;
     if (parent) {
@@ -991,6 +1005,7 @@ LRESULT MenuWnd::handleMsg(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (fmt) {
             fmt->Release();
             fmt = nullptr;
+            ellipsisSign.Reset();
         }
         if (this == g_root)
             g_root = nullptr;
@@ -1170,11 +1185,14 @@ void MenuWnd::widenToFit() {
     const float s = dipScale(GetDpiForWindow(hwnd));
     RECT rc{};
     GetWindowRect(hwnd, &rc);
-    const int needed = static_cast<int>(std::lround(wDip * s));
-    if (needed <= rc.right - rc.left)
-        return;
     MONITORINFO mi{sizeof(mi)};
     GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mi);
+    const int maxNeededPx =
+        std::max(1, static_cast<int>(static_cast<float>(mi.rcWork.right - mi.rcWork.left) -
+                                     16.0f * s));
+    const int needed = std::min(static_cast<int>(std::lround(wDip * s)), maxNeededPx);
+    if (needed <= rc.right - rc.left)
+        return;
     int left = rc.left;
     if (left + needed > mi.rcWork.right)
         left = std::max<int>(mi.rcWork.left, mi.rcWork.right - needed);

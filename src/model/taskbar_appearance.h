@@ -61,6 +61,8 @@ struct TaskbarAppearance {
     int immersiveBackgroundBlur{};
     int dockBackgroundBlur{};
     DockResourceVisibility dockResourceVisibility{};
+    ResourceHardwareSelection resourceHardwareSelection{}; // 资源监视全局硬件选择
+    bool resourcePublicNetworkProbe = false; // 公网 IP 与公网延迟探测（默认关闭）
     FloatingLayout floatingLayout{};
     int embeddedWidthPercent = kEmbeddedLengthPercentDefault;
     int embeddedVerticalLengthPercent = kEmbeddedLengthPercentDefault;

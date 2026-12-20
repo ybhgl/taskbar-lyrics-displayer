@@ -82,6 +82,9 @@ public:
     void setImmersiveMenuCallback(std::function<void(POINT)> cb);
     // Dock 模式快捷应用按钮：显示每日一言“快捷启动”配置中的应用；沉浸模式不显示。
     void setDockQuickAppsCallback(std::function<void(POINT)> cb);
+    // 资源监视硬件目录变化时推送到主线程，供设置页硬件选择菜单使用。
+    void setResourceHardwareCatalogCallback(
+        std::function<void(const ResourceHardwareCatalog&)> cb);
     // 拖动歌词并吸附到另一有效锚点后通知应用层持久化位置。
     void setAnchorChangedCallback(std::function<void(TaskbarAnchorSpec)> cb);
     // 可用锚点集合或当前命中锚点发生变化时同步给应用层（供右键菜单使用）。

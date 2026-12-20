@@ -481,7 +481,7 @@ TEST_CASE("resource_monitor.zero_metrics_layout_and_settings_guard") {
     EXPECT_TRUE(embedded != nullptr && metrics != nullptr && placement != nullptr &&
                 smallFont != nullptr && hideLabels != nullptr);
     EXPECT_EQ(metrics->kind, settings_ui::ControlKind::Button);
-    EXPECT_EQ(metrics->controlText, L"已选 2/6 项");
+    EXPECT_EQ(metrics->controlText, L"已选 2/8 项");
     EXPECT_TRUE(metrics->hint.find(L"已选 2 项") != std::wstring::npos);
     EXPECT_EQ(metrics->options.size(), static_cast<size_t>(settings_ui::kDockResourceMetricCount));
 
@@ -502,7 +502,7 @@ TEST_CASE("resource_monitor.zero_metrics_layout_and_settings_guard") {
     // 重新勾选任意一项后立即恢复样式项、按钮计数与摘要提示
     sections.onCommand(settings_ui::kIdDockResourceMetrics, settings_ui::kDockResourceMetricCpu);
     EXPECT_TRUE(sections.state.dockResourceCpuUsage);
-    EXPECT_EQ(metrics->controlText, L"已选 1/6 项");
+    EXPECT_EQ(metrics->controlText, L"已选 1/8 项");
     EXPECT_TRUE(metrics->hint.find(L"已选 1 项：CPU") != std::wstring::npos);
     EXPECT_TRUE(placement->enabled);
     EXPECT_TRUE(smallFont->enabled);
@@ -512,6 +512,88 @@ TEST_CASE("resource_monitor.zero_metrics_layout_and_settings_guard") {
     // 关闭资源监视开关时禁用监控项选择按钮
     sections.onCommand(settings_ui::kIdEmbeddedResourceMonitor);
     EXPECT_FALSE(metrics->enabled);
+}
+
+TEST_CASE("resource_hardware_settings.rows_selection_fallback_and_metric_gate") {
+    SettingsSections sections;
+    auto& st = sections.state;
+    st.taskbarViewMode = 2; // Dock 模式资源监视可用
+    st.dockResourceGpuUsage = true;
+    st.dockResourceDownload = true;
+    st.dockResourceUpload = false;
+    st.dockResourceDiskUsage = true;
+    st.dockResourceBatteryUsage = true;
+    st.resourceHardwareSelection = {};
+    st.resourceHardwareCatalog.gpus = {{L"gpu-a", L"GPU A"}, {L"gpu-b", L"GPU B"}};
+    st.resourceHardwareCatalog.networks = {{L"nic-a", L"以太网"}};
+    st.resourceHardwareCatalog.disks = {{L"disk0", L"磁盘 0 · SSD (C:)"}};
+    st.resourceHardwareCatalog.batteries = {{L"bat-a", L"电脑电池"}};
+    sections.create();
+
+    const auto* gpuRow = sections.findRow(settings_ui::kIdResourceHardwareGpu);
+    const auto* diskRow = sections.findRow(settings_ui::kIdResourceHardwareDisk);
+    const auto* nicRow = sections.findRow(settings_ui::kIdResourceHardwareNetwork);
+    const auto* batteryRow = sections.findRow(settings_ui::kIdResourceHardwareBattery);
+    EXPECT_TRUE(gpuRow && diskRow && nicRow && batteryRow);
+    EXPECT_TRUE(gpuRow->enabled);
+    EXPECT_TRUE(diskRow->enabled);
+    EXPECT_TRUE(nicRow->enabled);
+    EXPECT_TRUE(batteryRow->enabled);
+    EXPECT_EQ(gpuRow->controlText, L"自动");
+
+    int changedKind = -1;
+    std::wstring changedId;
+    sections.actions.onResourceHardwareChanged =
+        [&](ResourceHardwareKind kind, const std::wstring& id) {
+            changedKind = static_cast<int>(kind);
+            changedId = id;
+        };
+    sections.onCommand(settings_ui::kIdResourceHardwareGpu, 2); // 菜单选项 0=自动，2=第二项
+    EXPECT_EQ(st.resourceHardwareSelection.gpu, L"gpu-b");
+    EXPECT_EQ(gpuRow->controlText, L"GPU B");
+    EXPECT_EQ(changedKind, static_cast<int>(ResourceHardwareKind::Gpu));
+    EXPECT_EQ(changedId, L"gpu-b");
+
+    sections.onCommand(settings_ui::kIdResourceHardwareGpu, 0);
+    EXPECT_TRUE(st.resourceHardwareSelection.gpu.empty());
+    EXPECT_EQ(gpuRow->controlText, L"自动");
+
+    // 指定硬件不在目录中时保留配置并显示自动回退提示。
+    st.resourceHardwareSelection.disk = L"disk-missing";
+    sections.update(st);
+    EXPECT_EQ(diskRow->controlText, L"未检测到设备（自动回退）");
+
+    // 对应监控项关闭后该硬件选择行禁用并给出原因。
+    sections.onCommand(settings_ui::kIdDockResourceMetrics, settings_ui::kDockResourceMetricDisk);
+    EXPECT_FALSE(st.dockResourceDiskUsage);
+    EXPECT_FALSE(diskRow->enabled);
+    EXPECT_FALSE(sections.disabledReason(settings_ui::kIdResourceHardwareDisk).empty());
+    sections.onCommand(settings_ui::kIdDockResourceMetrics, settings_ui::kDockResourceMetricDisk);
+    EXPECT_TRUE(diskRow->enabled);
+
+    // 公网 IP 与延迟探测开关：默认关闭，切换上报动作；无任何监控项时禁用并给出原因。
+    const auto* probeRow = sections.findRow(settings_ui::kIdResourcePublicNetworkProbe);
+    EXPECT_TRUE(probeRow != nullptr);
+    EXPECT_TRUE(probeRow->enabled);
+    EXPECT_FALSE(probeRow->checked);
+    bool probeChanged = false;
+    sections.actions.onResourcePublicNetworkProbe = [&](bool on) { probeChanged = on; };
+    sections.onCommand(settings_ui::kIdResourcePublicNetworkProbe);
+    EXPECT_TRUE(st.resourcePublicNetworkProbe);
+    EXPECT_TRUE(probeRow->checked);
+    EXPECT_TRUE(probeChanged);
+
+    st.dockResourceCpuUsage = false;
+    st.dockResourceMemoryUsage = false;
+    st.dockResourceGpuUsage = false;
+    st.dockResourceDownload = false;
+    st.dockResourceUpload = false;
+    st.dockResourceCpuFrequency = false;
+    st.dockResourceDiskUsage = false;
+    st.dockResourceBatteryUsage = false;
+    sections.update(st);
+    EXPECT_FALSE(probeRow->enabled);
+    EXPECT_FALSE(sections.disabledReason(settings_ui::kIdResourcePublicNetworkProbe).empty());
 }
 
 TEST_CASE("lyric_section.dynamic_source_order_preview") {
@@ -663,4 +745,90 @@ TEST_CASE("settings_sections.monitor_scope_and_ai_easter_eggs_sync") {
     const auto offReason = sections.disabledReason(settings_ui::kIdAiEasterEggsEnabled);
     EXPECT_EQ(offReason.size(), 2u);
     EXPECT_EQ(offReason[1].rowId, settings_ui::kIdAiServiceEnabled);
+}
+
+TEST_CASE("resource_battery.multiselect_reorder_and_summary") {
+    SettingsSections sections;
+    sections.state.taskbarViewMode = 2;
+    sections.state.dockResourceBatteryUsage = true;
+    sections.state.resourceHardwareCatalog.batteries = {
+        {kSystemBatteryOptionId, L"电脑电池"},
+        {L"mouse-1", L"罗技鼠标"},
+        {L"kbd-1", L"蓝牙键盘"},
+    };
+    sections.state.resourceHardwareSelection.batteries = {kSystemBatteryOptionId};
+    sections.state.resourceHardwareSelection.batteryOrder = {kSystemBatteryOptionId, L"mouse-1",
+                                                             L"kbd-1"};
+    sections.create();
+
+    const auto* row = sections.findRow(settings_ui::kIdResourceHardwareBattery);
+    EXPECT_TRUE(row != nullptr);
+    if (!row)
+        return;
+    EXPECT_TRUE(row->enabled);
+    EXPECT_EQ(row->controlText, L"已选 1 项");
+
+    std::vector<std::wstring> changedBatteries;
+    std::vector<std::wstring> changedOrder;
+    sections.actions.onResourceBatterySelectionChanged =
+        [&](const std::vector<std::wstring>& batteries, const std::vector<std::wstring>& order) {
+            changedBatteries = batteries;
+            changedOrder = order;
+        };
+    // 勾选鼠标与键盘并调整为 键盘 → 电脑电池 → 鼠标；显示顺序按菜单顺序重排。
+    sections.setResourceBatterySelection(
+        {L"mouse-1", L"kbd-1", kSystemBatteryOptionId},
+        {L"kbd-1", kSystemBatteryOptionId, L"mouse-1"});
+    EXPECT_EQ(sections.state.resourceHardwareSelection.batteries,
+              (std::vector<std::wstring>{L"kbd-1", kSystemBatteryOptionId, L"mouse-1"}));
+    EXPECT_EQ(changedBatteries, sections.state.resourceHardwareSelection.batteries);
+    EXPECT_EQ(changedOrder, (std::vector<std::wstring>{L"kbd-1", kSystemBatteryOptionId, L"mouse-1"}));
+    EXPECT_EQ(row->controlText, L"已选 3 项");
+
+    // 取消全部勾选后给出占位与提示。
+    sections.setResourceBatterySelection({}, {kSystemBatteryOptionId, L"mouse-1", L"kbd-1"});
+    EXPECT_TRUE(sections.state.resourceHardwareSelection.batteries.empty());
+    EXPECT_EQ(row->controlText, L"选择电池…");
+    EXPECT_TRUE(row->hint.find(L"未选择任何电池") != std::wstring::npos);
+}
+
+TEST_CASE("settings_sections.card_background_modes_and_text_contrast_availability") {
+    SettingsSections sections;
+    SettingsState state;
+    state.taskbarViewMode = static_cast<int>(TaskbarViewMode::Embedded);
+    state.editingMonitorInlineLayout = true;
+    state.idleTextEnabled = true;
+    state.floatingCardBackground = 0;
+    sections.state = state;
+    sections.create();
+
+    const auto* background = sections.findRow(settings_ui::kIdFloatingCardBackground);
+    EXPECT_TRUE(background != nullptr);
+    if (!background)
+        return;
+    EXPECT_EQ(background->options.size(), 5u);
+    if (background->options.size() == 5u) {
+        EXPECT_EQ(background->options[0], L"纯色");
+        EXPECT_EQ(background->options[1], L"Mica");
+        EXPECT_EQ(background->options[2], L"Mica Alt");
+        EXPECT_EQ(background->options[3], L"亚克力");
+        EXPECT_EQ(background->options[4], L"动态凝光");
+    }
+
+    const int modes[] = {0, 1, 2, 3, 4};
+    for (int mode : modes) {
+        SettingsState updated = state;
+        updated.floatingCardBackground = mode;
+        sections.update(updated);
+        const auto* color = sections.findRow(settings_ui::kIdFloatingCardBackgroundColor);
+        const auto* follow = sections.findRow(settings_ui::kIdFloatingCardFollowAlbum);
+        const auto* contrast = sections.findRow(settings_ui::kIdFloatingCardAutoTextContrast);
+        EXPECT_TRUE(color != nullptr && follow != nullptr && contrast != nullptr);
+        if (!color || !follow || !contrast)
+            continue;
+        // 颜色与跟随专辑仅纯色可调；字体动态变化对所有背景都可用。
+        EXPECT_EQ(color->enabled, mode == 0);
+        EXPECT_EQ(follow->enabled, mode == 0);
+        EXPECT_TRUE(contrast->enabled);
+    }
 }

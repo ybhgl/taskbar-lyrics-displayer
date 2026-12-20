@@ -17,13 +17,29 @@ using text_encoding::toWide;
 
 DockResourceOrder dockResourceOrderFromJson(const nlohmann::json& j, const char* key,
                                              DockResourceOrder fallback) {
-    if (!j.contains(key) || !j[key].is_array() || j[key].size() != kDockResourceMetricCount)
+    if (!j.contains(key) || !j[key].is_array())
+        return fallback;
+    const auto& array = j[key];
+    // 兼容旧版本保存的 6 项顺序：解析后按枚举顺序把缺失的新指标补到末尾。
+    if (array.size() < kLegacyDockResourceMetricCount || array.empty() ||
+        array.size() > kDockResourceMetricCount)
         return fallback;
     DockResourceOrder order{};
-    for (size_t i = 0; i < kDockResourceMetricCount; ++i) {
-        if (!j[key][i].is_number_integer())
+    std::array<bool, kDockResourceMetricCount> seen{};
+    size_t filled = 0;
+    for (const auto& item : array) {
+        if (!item.is_number_integer())
             return fallback;
-        order[i] = j[key][i].get<int>();
+        const int metric = item.get<int>();
+        if (metric < 0 || metric >= static_cast<int>(kDockResourceMetricCount) ||
+            seen[static_cast<size_t>(metric)])
+            return fallback;
+        order[filled++] = metric;
+        seen[static_cast<size_t>(metric)] = true;
+    }
+    for (size_t metric = 0; metric < kDockResourceMetricCount; ++metric) {
+        if (!seen[metric])
+            order[filled++] = static_cast<int>(metric);
     }
     return isValidDockResourceOrder(order) ? order : fallback;
 }
@@ -321,6 +337,8 @@ MonitorTaskbarSettings AppSettings::defaultMonitorTaskbarSettings(const std::wst
     profile.dockResourceDownload = dockResourceDownload_;
     profile.dockResourceUpload = dockResourceUpload_;
     profile.dockResourceCpuFrequency = dockResourceCpuFrequency_;
+    profile.dockResourceDiskUsage = dockResourceDiskUsage_;
+    profile.dockResourceBatteryUsage = dockResourceBatteryUsage_;
     profile.dockResourceSmallFont = dockResourceSmallFont_;
     profile.dockResourceHideLabels = dockResourceHideLabels_;
     profile.dockResourcePlacement = dockResourcePlacement_;
@@ -366,6 +384,8 @@ void AppSettings::syncLegacyTaskbarFieldsFromMonitor(const MonitorTaskbarSetting
     dockResourceDownload_ = profile.dockResourceDownload;
     dockResourceUpload_ = profile.dockResourceUpload;
     dockResourceCpuFrequency_ = profile.dockResourceCpuFrequency;
+    dockResourceDiskUsage_ = profile.dockResourceDiskUsage;
+    dockResourceBatteryUsage_ = profile.dockResourceBatteryUsage;
     dockResourceSmallFont_ = profile.dockResourceSmallFont;
     dockResourceHideLabels_ = profile.dockResourceHideLabels;
     dockResourcePlacement_ = profile.dockResourcePlacement;
@@ -500,7 +520,48 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     dockResourceDownload_ = j.value("dockResourceDownload", true);
     dockResourceUpload_ = j.value("dockResourceUpload", true);
     dockResourceCpuFrequency_ = j.value("dockResourceCpuFrequency", false);
+    dockResourceDiskUsage_ = j.value("dockResourceDiskUsage", false);
+    dockResourceBatteryUsage_ = j.value("dockResourceBatteryUsage", false);
     dockResourceOrder_ = dockResourceOrderFromJson(j, "dockResourceOrder", dockResourceOrder_);
+    resourceHardwareSelection_.gpu =
+        toWide(j.value("resourceHardwareGpu", std::string()));
+    resourceHardwareSelection_.network =
+        toWide(j.value("resourceHardwareNetwork", std::string()));
+    resourceHardwareSelection_.disk =
+        toWide(j.value("resourceHardwareDisk", std::string()));
+    resourceHardwareSelection_.batteries = defaultResourceBatteries();
+    resourceHardwareSelection_.batteryOrder = defaultResourceBatteries();
+    const auto readIdArray = [&j](const char* key) {
+        std::vector<std::wstring> ids;
+        if (!j.contains(key) || !j[key].is_array())
+            return ids;
+        for (const auto& item : j[key]) {
+            if (item.is_string()) {
+                std::wstring id = toWide(item.get<std::string>());
+                if (!id.empty())
+                    ids.push_back(std::move(id));
+            }
+        }
+        return ids;
+    };
+    if (j.contains("resourceHardwareBatteries") && j["resourceHardwareBatteries"].is_array()) {
+        resourceHardwareSelection_.batteries = readIdArray("resourceHardwareBatteries");
+        resourceHardwareSelection_.batteryOrder = readIdArray("resourceHardwareBatteryOrder");
+        if (resourceHardwareSelection_.batteryOrder.empty())
+            resourceHardwareSelection_.batteryOrder = resourceHardwareSelection_.batteries;
+    } else {
+        // 旧版单选配置：空=自动（等价电脑电池），非空=指定设备。
+        const std::wstring legacy =
+            toWide(j.value("resourceHardwareBattery", std::string()));
+        if (legacy.empty()) {
+            resourceHardwareSelection_.batteries = defaultResourceBatteries();
+            resourceHardwareSelection_.batteryOrder = defaultResourceBatteries();
+        } else {
+            resourceHardwareSelection_.batteries = {legacy};
+            resourceHardwareSelection_.batteryOrder = {kSystemBatteryOptionId, legacy};
+        }
+    }
+    resourcePublicNetworkProbe_ = j.value("resourcePublicNetworkProbe", false);
     monitorTaskbarSettings_.clear();
     if (j.contains("monitorTaskbarSettings") && j["monitorTaskbarSettings"].is_array()) {
         for (const auto& entry : j["monitorTaskbarSettings"]) {
@@ -629,6 +690,10 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
             profile.dockResourceUpload = entry.value("dockResourceUpload", dockResourceUpload_);
             profile.dockResourceCpuFrequency =
                 entry.value("dockResourceCpuFrequency", dockResourceCpuFrequency_);
+            profile.dockResourceDiskUsage =
+                entry.value("dockResourceDiskUsage", dockResourceDiskUsage_);
+            profile.dockResourceBatteryUsage =
+                entry.value("dockResourceBatteryUsage", dockResourceBatteryUsage_);
             profile.dockResourceOrder =
                 dockResourceOrderFromJson(entry, "dockResourceOrder", dockResourceOrder_);
             monitorTaskbarSettings_.push_back(std::move(profile));
@@ -654,9 +719,14 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     const std::string floatingCardBackgroundValue = j.value(
         "floatingCardBackground",
         j.value("mediaPopupBackground", j.value("idleCardBackground", std::string("solid"))));
-    floatingCardBackground_ = floatingCardBackgroundValue == "frosted"     ? MediaPopupBackground::Frosted
-                              : floatingCardBackgroundValue == "albumGlow" ? MediaPopupBackground::AlbumGlow
-                                                                           : MediaPopupBackground::Solid;
+    floatingCardBackground_ =
+        floatingCardBackgroundValue == "mica"      ? MediaPopupBackground::Mica
+        : floatingCardBackgroundValue == "micaAlt" ? MediaPopupBackground::MicaAlt
+        : floatingCardBackgroundValue == "acrylic" ? MediaPopupBackground::Acrylic
+        : floatingCardBackgroundValue == "albumGlow" ? MediaPopupBackground::AlbumGlow
+        // 旧版本“磨砂玻璃”已移除，按用户确认迁移为观感最接近的亚克力。
+        : floatingCardBackgroundValue == "frosted" ? MediaPopupBackground::Acrylic
+                                                   : MediaPopupBackground::Solid;
     floatingCardFollowAlbum_ =
         j.value("floatingCardFollowAlbum",
                 j.value("mediaPopupFollowAlbum", j.value("idleCardFollowAlbum", false)));
@@ -1001,7 +1071,22 @@ nlohmann::json AppSettings::toJson() const {
     j.erase("dockResourceBattery");
     j.erase("dockResourceTemperature");
     j["dockResourceCpuFrequency"] = dockResourceCpuFrequency_;
+    j["dockResourceDiskUsage"] = dockResourceDiskUsage_;
+    j["dockResourceBatteryUsage"] = dockResourceBatteryUsage_;
     j["dockResourceOrder"] = dockResourceOrderToJson(dockResourceOrder_);
+    j["resourceHardwareGpu"] = toUtf8(resourceHardwareSelection_.gpu);
+    j["resourceHardwareNetwork"] = toUtf8(resourceHardwareSelection_.network);
+    j["resourceHardwareDisk"] = toUtf8(resourceHardwareSelection_.disk);
+    const auto idArrayToJson = [](const std::vector<std::wstring>& ids) {
+        nlohmann::json array = nlohmann::json::array();
+        for (const auto& id : ids)
+            array.push_back(toUtf8(id));
+        return array;
+    };
+    j["resourceHardwareBatteries"] = idArrayToJson(resourceHardwareSelection_.batteries);
+    j["resourceHardwareBatteryOrder"] = idArrayToJson(resourceHardwareSelection_.batteryOrder);
+    j.erase("resourceHardwareBattery");
+    j["resourcePublicNetworkProbe"] = resourcePublicNetworkProbe_;
     if (!monitorTaskbarSettings_.empty()) {
         nlohmann::json monitors = nlohmann::json::array();
         for (const auto& profile : monitorTaskbarSettings_) {
@@ -1056,6 +1141,8 @@ nlohmann::json AppSettings::toJson() const {
                 {"dockResourceDownload", profile.dockResourceDownload},
                 {"dockResourceUpload", profile.dockResourceUpload},
                 {"dockResourceCpuFrequency", profile.dockResourceCpuFrequency},
+                {"dockResourceDiskUsage", profile.dockResourceDiskUsage},
+                {"dockResourceBatteryUsage", profile.dockResourceBatteryUsage},
                 {"dockResourceOrder", dockResourceOrderToJson(profile.dockResourceOrder)},
             };
             if (profile.taskbarPosition == 2) {
@@ -1086,7 +1173,9 @@ nlohmann::json AppSettings::toJson() const {
     j["showOtherAppVolumes"] = showOtherAppVolumes_;
     j["floatingCardTrigger"] = floatingCardTrigger_ == MediaPopupTrigger::Click ? 1 : 0;
     j["floatingCardBackground"] =
-        floatingCardBackground_ == MediaPopupBackground::Frosted     ? "frosted"
+        floatingCardBackground_ == MediaPopupBackground::Mica      ? "mica"
+        : floatingCardBackground_ == MediaPopupBackground::MicaAlt ? "micaAlt"
+        : floatingCardBackground_ == MediaPopupBackground::Acrylic ? "acrylic"
         : floatingCardBackground_ == MediaPopupBackground::AlbumGlow ? "albumGlow"
                                                                      : "solid";
     if (floatingCardBackgroundColorCustomized_)

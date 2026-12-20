@@ -286,17 +286,20 @@ struct SettingsDialog::Impl {
     void openResourceMetricsMenu(const Row& row) {
         const auto& s = sections_.state;
         const bool checked[settings_ui::kDockResourceMetricCount] = {
-            s.dockResourceCpuUsage,  s.dockResourceMemoryUsage,
-            s.dockResourceUpload,    s.dockResourceDownload,
-            s.dockResourceGpuUsage,  s.dockResourceCpuFrequency,
+            s.dockResourceCpuUsage,      s.dockResourceMemoryUsage,
+            s.dockResourceUpload,        s.dockResourceDownload,
+            s.dockResourceGpuUsage,      s.dockResourceCpuFrequency,
+            s.dockResourceDiskUsage,     s.dockResourceBatteryUsage,
         };
         static constexpr const wchar_t* kLabels[settings_ui::kDockResourceMetricCount] = {
             L"CPU 使用率", L"内存使用率", L"上行速度",
             L"下行速度",   L"GPU 使用率", L"CPU 频率",
+            L"磁盘使用率", L"电池电量",
         };
         static constexpr const wchar_t* kExamples[settings_ui::kDockResourceMetricCount] = {
             L"CPU: 12%",      L"内存: 48%",  L"上行: 120KB/s",
             L"下行: 2.4MB/s", L"GPU: 7%",    L"频率: 3.6GHz",
+            L"磁盘: 9%",      L"电池: 86%",
         };
         const DockResourceOrder order = isValidDockResourceOrder(s.dockResourceOrder)
                                             ? s.dockResourceOrder
@@ -342,6 +345,153 @@ struct SettingsDialog::Impl {
             });
     }
 
+    void openResourceBatteryMenu(const Row& row, int rowId) {
+        (void)rowId;
+        const auto& s = sections_.state;
+        auto options = std::make_shared<std::vector<ResourceHardwareOption>>(
+            orderedBatteryOptions(s.resourceHardwareCatalog, s.resourceHardwareSelection));
+        // 菜单行 id 使用创建时的原始下标池：拖拽重排后菜单内 items 顺序变化，
+        // 回调仍返回行自身固定 id，必须经池映射回稳定的选项 ID，不能按当前下标取。
+        auto poolIds = std::make_shared<std::vector<std::wstring>>();
+        poolIds->reserve(options->size());
+        for (const auto& option : *options)
+            poolIds->push_back(option.id);
+        auto selected = std::make_shared<std::vector<std::wstring>>(
+            s.resourceHardwareSelection.batteries);
+        const auto apply = [this, options, selected]() {
+            std::vector<std::wstring> order;
+            order.reserve(options->size());
+            for (const auto& option : *options)
+                order.push_back(option.id);
+            sections_.setResourceBatterySelection(*selected, std::move(order));
+            if (hwnd)
+                surface.invalidate();
+        };
+        std::vector<fluent::FluentMenuItem> items;
+        items.reserve(options->size());
+        for (size_t i = 0; i < options->size(); ++i) {
+            fluent::FluentMenuItem item;
+            item.id = static_cast<int>(i);
+            item.text = (*options)[i].name.empty() ? (*options)[i].id : (*options)[i].name;
+            item.checked = resourceSelectionContains(*selected, (*options)[i].id);
+            // 与「显示监控项」一致：行首勾选框负责多选，行尾手柄负责排序。
+            item.keepOpen = true;
+            item.dragHandle = true;
+            items.push_back(std::move(item));
+        }
+
+        POINT anchor{};
+        if (hwnd && row.controlRect.right > row.controlRect.left) {
+            const float scale = surface.dipScale();
+            anchor.x = static_cast<LONG>(std::lround(row.controlRect.left * scale));
+            anchor.y = static_cast<LONG>(std::lround((row.controlRect.bottom + 4.0f) * scale));
+            ClientToScreen(hwnd, &anchor);
+        } else {
+            GetCursorPos(&anchor);
+        }
+        fluent::FluentMenu::show(
+            hwnd, anchor, std::move(items),
+            [apply, poolIds, selected](int id) {
+                if (id < 0 || static_cast<size_t>(id) >= poolIds->size())
+                    return;
+                const std::wstring& optionId = (*poolIds)[static_cast<size_t>(id)];
+                const auto it = std::find(selected->begin(), selected->end(), optionId);
+                if (it == selected->end())
+                    selected->push_back(optionId);
+                else
+                    selected->erase(it);
+                apply();
+            },
+            [apply, options, poolIds](int id, int targetIndex) {
+                if (id < 0 || static_cast<size_t>(id) >= poolIds->size())
+                    return;
+                const std::wstring& optionId = (*poolIds)[static_cast<size_t>(id)];
+                const auto current = std::find_if(
+                    options->begin(), options->end(),
+                    [&optionId](const ResourceHardwareOption& option) {
+                        return option.id == optionId;
+                    });
+                if (current == options->end())
+                    return;
+                const int target =
+                    std::clamp(targetIndex, 0, static_cast<int>(options->size()) - 1);
+                ResourceHardwareOption moved = std::move(*current);
+                options->erase(current);
+                options->insert(options->begin() + target, std::move(moved));
+                apply();
+            });
+    }
+
+    void openResourceHardwareMenu(const Row& row, int rowId, ResourceHardwareKind kind) {
+        const auto& s = sections_.state;
+        const std::vector<ResourceHardwareOption>* options = nullptr;
+        const std::wstring* selected = nullptr;
+        const wchar_t* autoHint = L"自动";
+        switch (kind) {
+        case ResourceHardwareKind::Gpu:
+            options = &s.resourceHardwareCatalog.gpus;
+            selected = &s.resourceHardwareSelection.gpu;
+            autoHint = L"自动（占用最高）";
+            break;
+        case ResourceHardwareKind::Network:
+            options = &s.resourceHardwareCatalog.networks;
+            selected = &s.resourceHardwareSelection.network;
+            autoHint = L"自动（默认出口）";
+            break;
+        case ResourceHardwareKind::Disk:
+            options = &s.resourceHardwareCatalog.disks;
+            selected = &s.resourceHardwareSelection.disk;
+            autoHint = L"自动（全部磁盘平均）";
+            break;
+        case ResourceHardwareKind::Battery:
+            break; // 电池使用独立的多选排序菜单 openResourceBatteryMenu
+        }
+        std::vector<fluent::FluentMenuItem> items;
+        fluent::FluentMenuItem autoItem;
+        autoItem.id = 0;
+        autoItem.text = L"自动";
+        autoItem.rightText = autoHint;
+        autoItem.checked = selected && selected->empty();
+        items.push_back(std::move(autoItem));
+        bool selectedFound = selected && selected->empty();
+        if (options) {
+            for (size_t i = 0; i < options->size(); ++i) {
+                fluent::FluentMenuItem item;
+                item.id = static_cast<int>(i + 1);
+                item.text = (*options)[i].name.empty() ? (*options)[i].id : (*options)[i].name;
+                item.checked = selected && *selected == (*options)[i].id;
+                if (item.checked)
+                    selectedFound = true;
+                items.push_back(std::move(item));
+            }
+        }
+        if (selected && !selectedFound) {
+            fluent::FluentMenuItem missing;
+            missing.id = -1;
+            missing.text = L"当前选择（未检测到）";
+            missing.enabled = false;
+            missing.checked = true;
+            items.push_back(std::move(missing));
+        }
+
+        POINT anchor{};
+        if (hwnd && row.controlRect.right > row.controlRect.left) {
+            const float scale = surface.dipScale();
+            anchor.x = static_cast<LONG>(std::lround(row.controlRect.left * scale));
+            anchor.y = static_cast<LONG>(std::lround((row.controlRect.bottom + 4.0f) * scale));
+            ClientToScreen(hwnd, &anchor);
+        } else {
+            GetCursorPos(&anchor);
+        }
+        fluent::FluentMenu::show(
+            hwnd, anchor, std::move(items),
+            [this, rowId](int id) {
+                if (!hwnd || !IsWindow(hwnd) || id < 0)
+                    return;
+                onCommand(rowId, id);
+            });
+    }
+
     void onCommand(int id, int option = -1) {
         const auto* row = sections_.findRow(id);
         // 滑块数值变化不改变任何行的文字与提示高度，只重绘内容区，避免整页重新量测和整窗重绘。
@@ -356,6 +506,24 @@ struct SettingsDialog::Impl {
         if (id == kIdDockResourceMetrics && option < 0 && row && row->enabled) {
             openResourceMetricsMenu(*row);
             return;
+        }
+        if (row && row->enabled && option < 0) {
+            if (id == kIdResourceHardwareGpu) {
+                openResourceHardwareMenu(*row, id, ResourceHardwareKind::Gpu);
+                return;
+            }
+            if (id == kIdResourceHardwareNetwork) {
+                openResourceHardwareMenu(*row, id, ResourceHardwareKind::Network);
+                return;
+            }
+            if (id == kIdResourceHardwareDisk) {
+                openResourceHardwareMenu(*row, id, ResourceHardwareKind::Disk);
+                return;
+            }
+            if (id == kIdResourceHardwareBattery) {
+                openResourceBatteryMenu(*row, id);
+                return;
+            }
         }
         const bool toggle = row && row->kind == ControlKind::Toggle;
         const bool checkedBefore = toggle && row->checked;

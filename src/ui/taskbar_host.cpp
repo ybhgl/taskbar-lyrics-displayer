@@ -18,6 +18,7 @@
 #include "ui/taskbar/lyric_effects_renderer.h"
 #include "ui/taskbar/appbar_registration.h"
 #include "ui/taskbar/placement.h"
+#include "ui/taskbar/popup_cards.h"
 #include "ui/taskbar/placement_probe.h"
 #include "ui/taskbar/floating_controller.h"
 #include "ui/taskbar/floating_renderer.h"
@@ -80,7 +81,10 @@ using taskbar_detail::VerticalLayout;
 #include "util/dominant_color.h"
 #include "platform_icon.h"
 #include "progress_popup.h"
+#include "resource_detail_popup.h"
+#include "resource_hover_panel.h"
 #include "settings_icons.h"
+#include "ui/resource_format.h"
 #include "song_transition.h"
 #include "volume_popup.h"
 
@@ -182,6 +186,8 @@ constexpr int kExpandedControlCount = 10;
 constexpr float kAppBarHeightDip = 48.0f;
 // 悬浮模式光标轮询定时器（逻辑与延迟常量归属 FloatingController）。
 constexpr UINT_PTR kFloatingPollTimerId = 8;
+constexpr UINT_PTR kResourceDetailTimerId = 9;
+constexpr UINT_PTR kPinnedCardTimerId = 10;
 constexpr float kImmersiveControlRadiusFactor = 0.24f;
 constexpr float kImmersiveControlMinRadius = 8.0f;
 constexpr float kImmersiveControlMaxRadius = 12.0f;
@@ -248,8 +254,20 @@ std::wstring mediaPopupLyricPlaceholder(const PresentationFrame& frame) {
 } // namespace
 
 struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
+    using PopupCard = taskbar_popup::PopupCard;
 
     bool destroying_ = false;
+    // 统一居中卡片浮层：同一时刻显示一张卡片（媒体/快捷启动/资源监视），按钮在会话内轮询。
+    PopupCard activeCard_ = PopupCard::None;
+    // 资源区（快捷启动/资源监视）会话内记住上次显示或手动切换到的卡片，不持久化配置。
+    PopupCard rememberedResourceCard_ = PopupCard::QuickStart;
+    bool contextMenuActive_ = false;
+    uint64_t contextMenuSetMs_ = 0;
+    bool unifiedTimerRunning_ = false;
+    bool pinnedCursorResting_ = false;
+    POINT pinnedCursor_{};
+    uint64_t hoverStartMs_ = 0;
+    uint64_t outsideSinceMs_ = 0;
 
     mutable SpectrumRenderer spectrum_;
     SpectrumContext spectrumContext(ID2D1DeviceContext* target = nullptr) const {
@@ -456,6 +474,24 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             setFloatingCardAutoTextContrast(value.floatingCardAutoTextContrast);
         if (!appearance_ || appearance_->floatingCardLyricPanel != value.floatingCardLyricPanel)
             mediaPopup.setLyricPanelEnabled(value.floatingCardLyricPanel);
+        applyResourceCardTheme(value);
+    }
+
+    void applyResourceCardTheme(const TaskbarAppearance& value) {
+        PopupCardTheme theme;
+        theme.enabled = true;
+        theme.mode = value.floatingCardBackground;
+        theme.color = value.floatingCardBackgroundColor.color;
+        theme.colorCustomized = value.floatingCardBackgroundColor.customized;
+        theme.followAlbum = value.floatingCardFollowAlbum;
+        theme.autoTextContrast = value.floatingCardAutoTextContrast;
+        theme.albumColorAvailable = media.hasDominantColor;
+        theme.albumColor = media.hasDominantColor ? media.dominantColor : fluent::accentColor();
+        theme.albumPaletteAvailable = media.hasDominantColor;
+        theme.albumPalette = media.albumPalette;
+        theme.flowEnabled = clientAnimations_ && !isRenderMode(RenderMode::Low);
+        resourceHoverPanel_.setCardTheme(theme);
+        resourceDetailPopup_.setCardTheme(theme);
     }
 
     void applyPlaybackVisualAppearance(const TaskbarAppearance& value) {
@@ -500,6 +536,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             setDockBackgroundBlur(value.dockBackgroundBlur);
         if (!appearance_ || appearance_->dockResourceVisibility != value.dockResourceVisibility)
             setDockResourceVisibility(value.dockResourceVisibility);
+        if (!appearance_ ||
+            appearance_->resourceHardwareSelection != value.resourceHardwareSelection)
+            setResourceHardwareSelection(value.resourceHardwareSelection);
+        if (!appearance_ ||
+            appearance_->resourcePublicNetworkProbe != value.resourcePublicNetworkProbe)
+            setResourcePublicNetworkProbe(value.resourcePublicNetworkProbe);
         if (!appearance_ || appearance_->floatingLayout != value.floatingLayout)
             setFloatingLayout(value.floatingLayout);
         if (!appearance_ || appearance_->embeddedWidthPercent != value.embeddedWidthPercent ||
@@ -636,6 +678,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     std::function<void(TaskbarContextMenuRequest)> onContextMenu;
     std::function<void(POINT)> onImmersiveMenu;
     std::function<void(POINT)> onDockQuickApps;
+    std::function<void(const std::wstring&)> onIdleAppOpen;
+    std::function<void(const ResourceHardwareCatalog&)> onResourceHardwareCatalog;
     std::function<void(TaskbarAnchorSpec)> onAnchorChanged_;
     std::function<void(std::vector<TaskbarAnchorOption>)> onAnchorOptionsChanged_;
     std::vector<TaskbarAnchorOption> publishedAnchorOptions_;
@@ -647,6 +691,20 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     std::wstring resourceLaunchApp_;
     DWORD lastResourceClickTime_ = 0;
     POINT lastResourceClickPos_{};
+    bool resourceDetailPending_ = false;
+    DockResourceMetric pendingResourceDetail_ = DockResourceMetric::Cpu;
+    std::wstring pendingResourceDetailId_;
+    POINT pendingResourceDetailPoint_{};
+    // 统一卡片打开时记录触发光标位置，卡片切换与尺寸变化沿用同一锚点避免漂移。
+    POINT unifiedAnchorPoint_{};
+    bool unifiedAnchorSet_ = false;
+    bool resourceHoverSuppressedByMedia_ = false;
+    ResourceHardwareSelection resourceHardwareSelection_;
+    bool resourcePublicNetworkProbe_ = false;
+    bool hasPublishedResourceCatalog_ = false;
+    ResourceHardwareCatalog lastPublishedResourceCatalog_;
+    ResourceHoverPanel resourceHoverPanel_;
+    ResourceDetailPopup resourceDetailPopup_;
     bool verticalResourceHovered_ = false;
     bool trackingLeave_ = false;
     int immersiveControlHover_ = -1;
@@ -1258,6 +1316,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const bool canSeekChanged = previousSeekAvailable != nextSeekAvailable;
         bool durationChanged = info.durationMs != media.durationMs;
         media = info;
+        if (appearance_ && dominantColorChanged)
+            applyResourceCardTheme(*appearance_);
         if ((canRepeatChanged || canSwitchSourceChanged || canSeekChanged) &&
             (isExpandedView() || pinnedInlineControlsConfigured())) {
             requestInvalidation(RenderInvalidation::Layout);
@@ -1538,6 +1598,17 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             runtime_log::writef(L"[taskbar] volume popup creation failed");
         if (!progressPopup_.create(inst))
             runtime_log::writef(L"[taskbar] progress popup creation failed");
+        if (!resourceHoverPanel_.create(inst))
+            runtime_log::writef(L"[taskbar] resource hover panel creation failed");
+        if (!resourceDetailPopup_.create(inst))
+            runtime_log::writef(L"[taskbar] resource detail popup creation failed");
+        resourceHoverPanel_.setLaunchAppCallback([this](const std::wstring& path) {
+            if (onIdleAppOpen)
+                onIdleAppOpen(path);
+        });
+        resourceHoverPanel_.setSwitchCardHandler(
+            [this] { onResourcePanelSwitchCard(); },
+            [this] { return resourcePanelSwitchLabel(); });
         progressPopup_.setCallback([this](uint64_t generation, int64_t posMs) {
             if (onControl)
                 onControl(MediaControl::Seek, generation, posMs);
@@ -3654,11 +3725,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         if (isExpandedView() || isMinimalMode() || isStoppedMode())
             return false;
         if (scene_ == DisplayScene::Idle)
-            return isSessionVisible() && idle.hasContent();
+            return isSessionVisible() && mediaIdleHasContent();
         // 歌词面板只承载内嵌控件，不展开媒体卡片；空闲内容卡片照常展开。
         if (hoverControlStyle_ == HoverControlStyle::Popup && !isFloatingPanel())
             return controlsOnHover_;
-        return isSessionVisible() && idle.hasContent();
+        return isSessionVisible() && mediaIdleHasContent();
     }
 
     // 媒体卡片是否按内嵌控件样式只展示空闲内容；歌词面板始终如此。
@@ -3676,7 +3747,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             // 让弹窗的可用状态和展示类别不依赖下一次 SMTC 事件。
             const bool available = mediaPopupAvailable(isSessionVisible());
             mediaPopup.beginPresentationUpdate();
-            mediaPopup.setIdleContent(idle, available);
+            mediaPopup.setIdleContent(mediaIdlePresentation(idle), available);
             mediaPopup.setPresentationMode(scene_, available,
                                            popupUsesInlineStyle());
             mediaPopup.setMedia(media, available);
@@ -3689,7 +3760,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             mediaPopup.endPresentationUpdate();
         }
         mediaPopup.setTriggerOnHover(floatingCardTrigger_ == MediaPopupTrigger::Hover);
-        if (enabled && mouseOver_) {
+        if (isFloatingView() && enabled && mouseOver_) {
             POINT cursor{};
             const bool cursorKnown = hwnd && GetCursorPos(&cursor) && ScreenToClient(hwnd, &cursor);
             if (!cursorKnown || mediaPopupBlockedAt(static_cast<float>(cursor.x),
@@ -3697,6 +3768,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 mediaPopup.onAnchorLeave();
             else
                 mediaPopup.onAnchorEnter();
+        } else if (!enabled) {
+            if (activeCard_ == PopupCard::Media)
+                closeUnifiedCardAnimated();
+            mediaPopup.onAnchorLeave();
+        } else if (mouseOver_) {
+            ensureUnifiedTimer();
         }
     }
 
@@ -4166,6 +4243,432 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             backgroundBlurSupported_ = false;
     }
 
+    void setResourceHardwareSelection(const ResourceHardwareSelection& selection) {
+        resourceHardwareSelection_ = selection;
+        resourcePanel_.setHardwareSelection(selection);
+        syncResourcePopupData();
+        requestFrameAndFlush();
+    }
+
+    void setResourcePublicNetworkProbe(bool enabled) {
+        resourcePublicNetworkProbe_ = enabled;
+        resourcePanel_.setPublicNetworkProbe(enabled);
+        syncResourcePopupData();
+    }
+
+    void syncResourcePopupData() {
+        const auto& snapshot = resourcePanel_.snapshot();
+        resourceHoverPanel_.setResourceData(snapshot, resourceHardwareSelection_);
+        resourceDetailPopup_.setData(snapshot, resourceHardwareSelection_);
+    }
+
+    void publishResourceHardwareCatalog() {
+        const auto& snapshot = resourcePanel_.snapshot();
+        ResourceHardwareCatalog catalog;
+        for (const auto& gpu : snapshot.gpus)
+            catalog.gpus.push_back({gpu.id, gpu.name.empty() ? gpu.id : gpu.name});
+        for (const auto& adapter : snapshot.networks) {
+            // 选项显示真实描述名（如 Intel(R) Wi-Fi 7 BE200 320MHz），别名不同时附在括号里。
+            std::wstring name = !adapter.description.empty() ? adapter.description : adapter.name;
+            if (!adapter.description.empty() && !adapter.name.empty() &&
+                adapter.name != adapter.description) {
+                name += L" (";
+                name += adapter.name;
+                name += L")";
+            }
+            if (name.empty())
+                name = adapter.id;
+            catalog.networks.push_back({adapter.id, std::move(name)});
+        }
+        for (const auto& disk : snapshot.disks)
+            catalog.disks.push_back({disk.id, resource_ui::diskDisplayName(disk)});
+        // 电池菜单固定提供“电脑电池”，其后为当前连接的电池外设。
+        catalog.batteries.push_back({kSystemBatteryOptionId, L"电脑电池"});
+        for (const auto& battery : snapshot.batteries) {
+            if (battery.kind == system_monitor::BatteryDeviceKind::System)
+                continue;
+            std::wstring name = resource_ui::batteryOptionLabel(battery);
+            if (name.empty())
+                name = battery.id;
+            catalog.batteries.push_back({battery.id, std::move(name)});
+        }
+        if (hasPublishedResourceCatalog_ && catalog == lastPublishedResourceCatalog_)
+            return;
+        lastPublishedResourceCatalog_ = std::move(catalog);
+        hasPublishedResourceCatalog_ = true;
+        if (onResourceHardwareCatalog)
+            onResourceHardwareCatalog(lastPublishedResourceCatalog_);
+    }
+
+    std::optional<ResourcePanel::ResourceMetricHit> resourceMetricAt(float clientX,
+                                                                     float clientY) const {
+        if (!resourceMonitoringEnabled())
+            return std::nullopt;
+        float logicalX = 0.0f;
+        float logicalY = 0.0f;
+        clientPointToLogicalDip(clientX, clientY, logicalX, logicalY);
+        return resourcePanel_.metricAt(logicalX, logicalY);
+    }
+
+    RECT resourceZoneScreenRect() const {
+        if (!hwnd)
+            return RECT{};
+        float left = 0.0f;
+        float top = 0.0f;
+        float right = 0.0f;
+        float bottom = 0.0f;
+        if (isVerticalTaskbar()) {
+            const auto area = verticalLayout(false).resources;
+            left = area.left;
+            top = area.top;
+            right = area.right;
+            bottom = area.bottom;
+        } else {
+            int pxW = 0;
+            int pxH = 0;
+            logicalClientPixelSize(pxW, pxH);
+            const auto area = horizontalResourceRect(dip(pxW), dip(pxH));
+            left = area.left;
+            top = area.top;
+            right = area.right;
+            bottom = area.bottom;
+        }
+        POINT p1 = logicalDipToClientPoint(left, top);
+        POINT p2 = logicalDipToClientPoint(right, bottom);
+        ClientToScreen(hwnd, &p1);
+        ClientToScreen(hwnd, &p2);
+        return RECT{p1.x, p1.y, p2.x, p2.y};
+    }
+
+    bool resourceHoverPopupEligible() const {
+        // 资源区悬停与歌词区悬停解绑：资源监控开启即可显示，不再被媒体会话压制。
+        // 极简/停止模式不显示附加悬停浮窗；未固定的详情弹窗打开期间与资源悬停浮窗互斥。
+        if (resourceDetailPopup_.isVisible() && !resourceDetailPopup_.isPinned())
+            return false;
+        return resourceMonitoringEnabled() && !isStoppedMode() && !isMinimalMode();
+    }
+
+    IdlePresentation mediaIdlePresentation(IdlePresentation content) const {
+        // 快捷启动统一由资源区统一浮窗的 QuickStart 页承载；
+        // 媒体弹窗的空闲卡片只保留每日一言与今日待办，不再作为快捷启动的第二入口。
+        content.quickStartEnabled = false;
+        return content;
+    }
+
+    bool mediaIdleHasContent() const { return idle.showText || idle.todayTasksEnabled; }
+
+    // 统一居中卡片浮层的锚点：任务栏宿主窗口居中（媒体卡片、快捷启动、资源监视与详情共用）。
+    RECT cardAnchorScreenRect() const {
+        RECT r{};
+        if (hwnd)
+            GetWindowRect(hwnd, &r);
+        return r;
+    }
+
+    // 触发瞬间的光标屏幕坐标：统一卡片与详情弹窗以此为中心弹出，取不到时退回宿主中心。
+    POINT cursorScreenPoint() const {
+        POINT point{};
+        if (GetCursorPos(&point))
+            return point;
+        const RECT host = cardAnchorScreenRect();
+        return POINT{(host.left + host.right) / 2, (host.top + host.bottom) / 2};
+    }
+
+    bool unifiedCardsSuppressed() const {
+        if (contextMenuActive_)
+            return true;
+        if (isStoppedMode() || isMinimalMode())
+            return true;
+        // 未固定的详情弹窗打开期间不弹出悬停卡片，避免与详情叠在一起。
+        if (resourceDetailPopup_.isVisible() && !resourceDetailPopup_.isPinned())
+            return true;
+        return false;
+    }
+
+    bool popupCardAvailable(PopupCard card) const {
+        switch (card) {
+        case PopupCard::Media:
+            return mediaPopupEnabledForScene();
+        case PopupCard::QuickStart:
+            return resourceHoverPopupEligible() && idle.quickStartEnabled;
+        case PopupCard::Resource:
+            return resourceHoverPopupEligible();
+        default:
+            return false;
+        }
+    }
+
+    // 任务栏是否仍有歌词显示区域：仅资源监视占满宿主（空闲且无状态文字）时没有歌词区。
+    bool lyricZoneVisible() const { return !embeddedResourceOnly() && !verticalResourceOnly(); }
+
+    taskbar_popup::CardAvailability cardAvailability() const {
+        taskbar_popup::CardAvailability availability;
+        availability.media = popupCardAvailable(PopupCard::Media);
+        availability.quickStart = popupCardAvailable(PopupCard::QuickStart);
+        availability.resource = popupCardAvailable(PopupCard::Resource);
+        availability.lyricZone = lyricZoneVisible();
+        return availability;
+    }
+
+    PopupCard nextPopupCardFrom(PopupCard current) const {
+        return taskbar_popup::nextCard(cardAvailability(), current);
+    }
+
+    std::wstring resourcePanelSwitchLabel() const {
+        const PopupCard current =
+            resourceHoverPanel_.page() == ResourceHoverPanel::Page::QuickStart
+                ? PopupCard::QuickStart
+                : PopupCard::Resource;
+        switch (nextPopupCardFrom(current)) {
+        case PopupCard::Media:
+            return L"媒体卡片";
+        case PopupCard::QuickStart:
+            return L"快捷启动";
+        case PopupCard::Resource:
+            return L"资源监视";
+        default:
+            return {};
+        }
+    }
+
+    // 悬停区域对应的卡片：歌词区域显示媒体卡片（不可用或没有歌词区时回退资源组），
+    // 资源监视区域显示上次记住的快捷启动/资源监视卡片（首次默认快捷启动）。
+    PopupCard cardForZone(bool resourceZone) const {
+        return taskbar_popup::cardForZone(cardAvailability(), resourceZone,
+                                          rememberedResourceCard_);
+    }
+
+    bool mediaPopupHoldsCursor(POINT cursor) const {
+        const HWND popup = FindWindowW(L"QQMusicLyricMediaPopup", nullptr);
+        RECT bounds{};
+        return popup && IsWindowVisible(popup) && GetWindowRect(popup, &bounds) &&
+               PtInRect(&bounds, cursor);
+    }
+
+    void ensureUnifiedTimer() {
+        if (!hwnd || unifiedTimerRunning_)
+            return;
+        unifiedTimerRunning_ = SetTimer(hwnd, kPinnedCardTimerId, 100, nullptr) != 0;
+    }
+
+    void stopUnifiedTimer() {
+        if (hwnd)
+            KillTimer(hwnd, kPinnedCardTimerId);
+        unifiedTimerRunning_ = false;
+        hoverStartMs_ = 0;
+        outsideSinceMs_ = 0;
+    }
+
+    void showUnifiedCard(PopupCard card) {
+        if (card == PopupCard::None || !hwnd)
+            return;
+        const POINT anchorPoint = cursorScreenPoint();
+        unifiedAnchorPoint_ = anchorPoint;
+        unifiedAnchorSet_ = true;
+        if (card == PopupCard::Media) {
+            if (resourceHoverPanel_.isVisible())
+                resourceHoverPanel_.hide();
+            mediaPopup.showNow(anchorPoint);
+        } else {
+            rememberedResourceCard_ = card;
+            mediaPopup.hideAnimatedNow();
+            resourceHoverPanel_.setQuickStartEnabled(idle.quickStartEnabled);
+            resourceHoverPanel_.setQuickStartApps(idle.apps);
+            syncResourcePopupData();
+            resourceHoverPanel_.setPage(card == PopupCard::QuickStart
+                                            ? ResourceHoverPanel::Page::QuickStart
+                                            : ResourceHoverPanel::Page::Resources);
+            resourceHoverPanel_.onAnchorEnter();
+            resourceHoverPanel_.showNow(anchorPoint, isVerticalTaskbar(), verticalPopupOnRight());
+        }
+        activeCard_ = card;
+        hoverStartMs_ = 0;
+        outsideSinceMs_ = 0;
+        ensureUnifiedTimer();
+    }
+
+    void hideUnifiedCardNow() {
+        if (activeCard_ == PopupCard::Media)
+            mediaPopup.hideImmediate();
+        else if (activeCard_ != PopupCard::None)
+            resourceHoverPanel_.hideNow();
+        activeCard_ = PopupCard::None;
+        unifiedAnchorSet_ = false;
+        hoverStartMs_ = 0;
+        outsideSinceMs_ = 0;
+        pinnedCursorResting_ = false;
+        stopUnifiedTimer();
+    }
+
+    void closeUnifiedCardAnimated() {
+        if (activeCard_ == PopupCard::Media) {
+            mediaPopup.onAnchorLeave();
+            mediaPopup.hideAnimatedNow();
+        } else if (activeCard_ != PopupCard::None) {
+            resourceHoverPanel_.onAnchorLeave();
+            resourceHoverPanel_.hide();
+        }
+        activeCard_ = PopupCard::None;
+        unifiedAnchorSet_ = false;
+        hoverStartMs_ = 0;
+        outsideSinceMs_ = 0;
+        pinnedCursorResting_ = false;
+    }
+
+    // 快捷启动 ↔ 资源监视互切：宿主立即记录目标卡片，面板内部先播退出动画，
+    // 结束后切页并播新卡片的进入动画。
+    void onResourcePanelSwitchCard() {
+        const PopupCard current =
+            resourceHoverPanel_.page() == ResourceHoverPanel::Page::QuickStart
+                ? PopupCard::QuickStart
+                : PopupCard::Resource;
+        const PopupCard next = nextPopupCardFrom(current);
+        if (next == current)
+            return;
+        rememberedResourceCard_ = next;
+        pinnedCursorResting_ = GetCursorPos(&pinnedCursor_) != FALSE;
+        resourceHoverPanel_.setQuickStartEnabled(idle.quickStartEnabled);
+        resourceHoverPanel_.setQuickStartApps(idle.apps);
+        activeCard_ = next;
+        outsideSinceMs_ = 0;
+        hoverStartMs_ = 0;
+        ensureUnifiedTimer();
+        resourceHoverPanel_.switchPageAnimated(next == PopupCard::QuickStart
+                                                  ? ResourceHoverPanel::Page::QuickStart
+                                                  : ResourceHoverPanel::Page::Resources);
+    }
+
+    // 菜单窗口已关闭时解除外部弹窗抑制，允许下一次悬停重新显示卡片。
+    // 菜单由主线程异步创建，抑制开启后的短暂保护期内不因尚未看到菜单窗口而误解除。
+    void clearClosedContextMenuState() {
+        if (!contextMenuActive_)
+            return;
+        if (FindWindowW(L"QQMusicLyricFluentMenu", nullptr))
+            return;
+        if (GetTickCount64() - contextMenuSetMs_ < 350)
+            return;
+        contextMenuActive_ = false;
+    }
+
+    void notePointerOverHost() {
+        clearClosedContextMenuState();
+        if (unifiedCardsSuppressed())
+            return;
+        ensureUnifiedTimer();
+    }
+
+    // 统一轮询：根据光标是否位于任务栏宿主/当前卡片/点击停留位置决定首次展开、保持或收起。
+    void updateUnifiedCards() {
+        if (!hwnd)
+            return;
+        clearClosedContextMenuState();
+        if (contextMenuActive_)
+            return;
+        if (isFloatingView()) {
+            stopUnifiedTimer();
+            return;
+        }
+        if (unifiedCardsSuppressed()) {
+            if (activeCard_ != PopupCard::None)
+                hideUnifiedCardNow();
+            stopUnifiedTimer();
+            return;
+        }
+        POINT cursor{};
+        if (!GetCursorPos(&cursor))
+            return;
+        RECT hostRect{};
+        const bool inHost = GetWindowRect(hwnd, &hostRect) && PtInRect(&hostRect, cursor);
+        bool inResourceZone = false;
+        if (inHost) {
+            if (!lyricZoneVisible()) {
+                // 任务栏只剩资源监视区域时整块宿主都按资源区处理。
+                inResourceZone = true;
+            } else {
+                POINT client = cursor;
+                ScreenToClient(hwnd, &client);
+                inResourceZone = pointInResourceArea(static_cast<float>(client.x),
+                                                     static_cast<float>(client.y));
+            }
+        }
+        const bool inCard =
+            activeCard_ == PopupCard::Media
+                ? mediaPopupHoldsCursor(cursor)
+                : (activeCard_ != PopupCard::None && resourceHoverPanel_.holdsPointer(cursor));
+        if (pinnedCursorResting_ &&
+            (std::abs(cursor.x - pinnedCursor_.x) > 3 ||
+             std::abs(cursor.y - pinnedCursor_.y) > 3)) {
+            pinnedCursorResting_ = false;
+        }
+        const bool resting = pinnedCursorResting_;
+        const uint64_t now = GetTickCount64();
+        if (inHost || inCard || resting) {
+            outsideSinceMs_ = 0;
+            if (activeCard_ == PopupCard::None) {
+                if (!inHost && !inCard)
+                    return;
+                if (hoverStartMs_ == 0)
+                    hoverStartMs_ = now;
+                if (now - hoverStartMs_ < 180)
+                    return;
+                const PopupCard card = cardForZone(inResourceZone);
+                if (card == PopupCard::None) {
+                    stopUnifiedTimer();
+                    return;
+                }
+                showUnifiedCard(card);
+                return;
+            }
+            // 光标在宿主内跨到另一区域时自动切换到该区域对应的卡片：
+            // 歌词区域 → 媒体卡片；资源监视区域 → 记住的快捷启动/资源监视卡片。
+            if (inHost) {
+                const PopupCard wanted = cardForZone(inResourceZone);
+                if (wanted != PopupCard::None && wanted != activeCard_) {
+                    showUnifiedCard(wanted);
+                    return;
+                }
+            }
+            // 卡片显示期间持续保活，真实收起由光标离开宿主与卡片后触发。
+            if (activeCard_ == PopupCard::Media)
+                mediaPopup.onAnchorEnter();
+            else
+                resourceHoverPanel_.onAnchorEnter();
+            return;
+        }
+        hoverStartMs_ = 0;
+        if (activeCard_ != PopupCard::None) {
+            if (outsideSinceMs_ == 0)
+                outsideSinceMs_ = now;
+            if (now - outsideSinceMs_ >= 220)
+                closeUnifiedCardAnimated();
+        }
+        if (activeCard_ == PopupCard::None && !inHost)
+            stopUnifiedTimer();
+    }
+
+    void cancelPendingResourceDetail() {
+        pendingResourceDetailId_.clear();
+        if (!resourceDetailPending_)
+            return;
+        resourceDetailPending_ = false;
+        if (hwnd)
+            KillTimer(hwnd, kResourceDetailTimerId);
+    }
+
+    void openResourceDetail(DockResourceMetric metric, POINT anchorPoint,
+                            const std::wstring& preferredDeviceId = {}) {
+        cancelPendingResourceDetail();
+        hideUnifiedCardNow();
+        resourceHoverPanel_.onAnchorLeave();
+        resourceHoverPanel_.hide();
+        if (metric == DockResourceMetric::Upload || metric == DockResourceMetric::Download)
+            resourcePanel_.requestNetworkWifiDetails();
+        syncResourcePopupData();
+        resourceDetailPopup_.openForMetric(metric, cardAnchorScreenRect(), anchorPoint,
+                                           isVerticalTaskbar(), verticalPopupOnRight(),
+                                           preferredDeviceId);
+    }
+
     void setDockResourceVisibility(const DockResourceVisibility& visibility) {
         if (resourcePanel_.visibility() == visibility)
             return;
@@ -4191,6 +4694,21 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 startResourceMonitoring();
             else
                 stopResourceMonitoring();
+        }
+        if (!nowMonitoring) {
+            if (activeCard_ == PopupCard::QuickStart || activeCard_ == PopupCard::Resource)
+                hideUnifiedCardNow();
+            resourceHoverPanel_.onAnchorLeave();
+            resourceHoverPanel_.hide();
+            if (resourceDetailPopup_.isVisible() && !resourceDetailPopup_.isPinned())
+                resourceDetailPopup_.close();
+        } else if (activeCard_ == PopupCard::QuickStart ||
+                   activeCard_ == PopupCard::Resource) {
+            resourceHoverPanel_.setQuickStartEnabled(idle.quickStartEnabled);
+            const POINT anchorPoint =
+                unifiedAnchorSet_ ? unifiedAnchorPoint_ : cursorScreenPoint();
+            resourceHoverPanel_.showNow(anchorPoint, isVerticalTaskbar(),
+                                        verticalPopupOnRight());
         }
         resourcePanel_.resetPage();
         requestInvalidation(toMask(RenderInvalidation::Layout) | toMask(RenderInvalidation::Paint) |
@@ -4477,7 +4995,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const bool mediaChanged = updateMediaInfo(frame.media, trackChanged && !durationOnlyMediaUpdate);
         const bool popupAvailable = mediaPopupAvailable(frame.visible);
         mediaPopup.beginPresentationUpdate();
-        mediaPopup.setIdleContent(frame.idle, popupAvailable);
+        mediaPopup.setIdleContent(mediaIdlePresentation(frame.idle), popupAvailable);
         mediaPopup.setMedia(frame.media, popupAvailable, songChanged);
         // 先同步完整媒体数据，再建立页面转场层，避免 Idle → Media 时目标层
         // 先绘制旧歌曲、随后才收到本帧最新标题/歌手而在转场结束时跳变。
@@ -4537,6 +5055,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             }
         }
         idle = frame.idle;
+        resourceHoverPanel_.setQuickStartEnabled(idle.quickStartEnabled);
+        resourceHoverPanel_.setQuickStartApps(idle.apps);
+        // 统一卡片浮层不再按媒体会话压制快捷启动/资源卡片；三张卡片通过按钮轮询切换。
+        resourceHoverSuppressedByMedia_ = false;
         positionMs_ = frame.actualPositionMs;
         if (statusOneShotChanged || (statusChanged && frame.statusTextOneShot)) {
             scroll_.setOneShot(frame.statusTextOneShot, monotonicNowMs());
@@ -4908,7 +5430,21 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     void stopResourceMonitoring() { resourcePanel_.stop(); }
 
     bool refreshResourceSnapshot() {
-        return resourceMonitoringEnabled() && resourcePanel_.refresh();
+        if (!resourceMonitoringEnabled())
+            return false;
+        const uint64_t layoutRevision = resourcePanel_.cellLayoutRevision();
+        if (!resourcePanel_.refresh())
+            return false;
+        syncResourcePopupData();
+        publishResourceHardwareCatalog();
+        if (resourcePanel_.cellLayoutRevision() != layoutRevision) {
+            // 电池多选/断开导致任务栏资源格子数量或标签变化：重测列宽并触发布局重排。
+            updateResourceColumnWidths();
+            requestInvalidation(toMask(RenderInvalidation::Layout) |
+                                toMask(RenderInvalidation::Paint) |
+                                toMask(RenderInvalidation::Text));
+        }
+        return true;
     }
 
     void drawImmersiveClock(float x, float h, float width) {
@@ -7055,6 +7591,15 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         volumePopup_.onAnchorLeave();
         volumePopup_.hide();
         hideProgressPopup();
+        cancelPendingResourceDetail();
+        contextMenuActive_ = true;
+        contextMenuSetMs_ = GetTickCount64();
+        hideUnifiedCardNow();
+        resourceHoverPanel_.onAnchorLeave();
+        resourceHoverPanel_.hide();
+        resourceDetailPopup_.notifyAnchorHover(false);
+        if (!resourceDetailPopup_.isPinned())
+            resourceDetailPopup_.closeNow();
         mediaPopup.onAnchorLeave();
         mediaPopup.hideImmediate();
         requestFrameAndFlush();
@@ -7063,8 +7608,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     void openTaskbarMenu(POINT screenPoint) {
         if (!onContextMenu)
             return;
-        // 先把菜单请求交给主线程，再整理本窗口状态并重绘；GPU 繁忙时这次同步重绘
-        // 可能耗时数十毫秒，不能挡在菜单弹出之前。
+        // 右键菜单优先级高于任何浮窗：先收起所有悬停卡片并暂停悬停弹出，
+        // 再请求主线程弹出菜单，避免卡片在菜单之后再次置顶盖住菜单。
+        contextMenuActive_ = true;
+        contextMenuSetMs_ = GetTickCount64();
+        stopUnifiedTimer();
+        hideUnifiedCardNow();
         onContextMenu({screenPoint, isVerticalTaskbar(), isVerticalSystemTaskbar()});
         prepareForExternalPopup();
     }
@@ -7072,6 +7621,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     void openImmersiveMenu(POINT screenPoint) {
         if (!onImmersiveMenu)
             return;
+        contextMenuActive_ = true;
+        contextMenuSetMs_ = GetTickCount64();
+        stopUnifiedTimer();
+        hideUnifiedCardNow();
         onImmersiveMenu(screenPoint);
         prepareForExternalPopup();
     }
@@ -9855,7 +10408,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const bool popupAvailable = mediaPopupAvailable(isSessionVisible());
         mediaPopup.beginPresentationUpdate();
         mediaPopup.setAlbumGlowStatic(isRenderMode(RenderMode::Low));
-        mediaPopup.setIdleContent(idle, popupAvailable);
+        mediaPopup.setIdleContent(mediaIdlePresentation(idle), popupAvailable);
         mediaPopup.setMedia(media, popupAvailable);
         mediaPopup.setPresentationMode(scene_, popupAvailable,
                                        popupUsesInlineStyle());
@@ -10100,7 +10653,12 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         inlineControlHover_ = -1;
         volumePopup_.onAnchorLeave();
         progressPopup_.onAnchorLeave();
-        mediaPopup.onAnchorLeave();
+        resourceDetailPopup_.notifyAnchorHover(false);
+        if (isFloatingView()) {
+            resourceHoverPanel_.onAnchorLeave();
+            mediaPopup.onAnchorLeave();
+        }
+        // 统一卡片不在这里立即关闭：由轮询控制器根据光标是否移到卡片上决定保持或收起。
         requestFrameAndFlush();
     }
 
@@ -10139,6 +10697,18 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 onRepeatHintTimer();
             else if (wp == kFloatingPollTimerId)
                 onFloatingPollTimer();
+            else if (wp == kResourceDetailTimerId) {
+                KillTimer(hwnd, kResourceDetailTimerId);
+                if (resourceDetailPending_) {
+                    resourceDetailPending_ = false;
+                    const std::wstring preferredId = std::move(pendingResourceDetailId_);
+                    pendingResourceDetailId_.clear();
+                    const POINT anchorPoint = pendingResourceDetailPoint_;
+                    openResourceDetail(pendingResourceDetail_, anchorPoint, preferredId);
+                }
+            } else if (wp == kPinnedCardTimerId) {
+                updateUnifiedCards();
+            }
             return 0;
         case WM_DISPLAYCHANGE: {
             // 显示拓扑/分辨率变化（远程接入、虚拟屏开关等）是设备丢失的前置信号，
@@ -10333,14 +10903,19 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
                 !wasOverResource && resourceHovered_ && resourcePanel_.visibility().hideLabels;
             if (triggeredResourceLabels)
                 resourcePanel_.triggerTransientLabels(monotonicNowMs());
+            resourceDetailPopup_.notifyAnchorHover(resourceHovered_);
             bool wasOver = mouseOver_;
             mouseOver_ = true;
-            if (mediaPopupEnabledForScene()) {
-                // 灵动岛完全展开后才允许展开媒体卡片。
-                if (mediaPopupBlockedAt(mouseX, mouseY))
-                    mediaPopup.onAnchorLeave();
-                else
-                    mediaPopup.onAnchorEnter();
+            if (isFloatingView()) {
+                if (mediaPopupEnabledForScene()) {
+                    if (mediaPopupBlockedAt(mouseX, mouseY))
+                        mediaPopup.onAnchorLeave();
+                    else
+                        mediaPopup.onAnchorEnter();
+                }
+            } else {
+                // 统一居中卡片浮层：悬停任务栏任意位置都由同一控制器驱动三张卡片。
+                notePointerOverHost();
             }
             if (!wasOver || wasOverVerticalResource != verticalResourceHovered_ ||
                 triggeredResourceLabels)
@@ -10464,6 +11039,14 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
         case WM_LBUTTONDOWN: {
             hoverTip_.hide();
+            cancelPendingResourceDetail();
+            {
+                const float px = static_cast<float>(GET_X_LPARAM(lp));
+                const float py = static_cast<float>(GET_Y_LPARAM(lp));
+                if (resourceDetailPopup_.isVisible() && !resourceDetailPopup_.isPinned() &&
+                    !resourceMetricAt(px, py).has_value())
+                    resourceDetailPopup_.close();
+            }
             if (isFloatingView()) {
                 const int tool = hitFloatingTool(static_cast<float>(GET_X_LPARAM(lp)),
                                                  static_cast<float>(GET_Y_LPARAM(lp)));
@@ -10541,15 +11124,40 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             const auto pressedSource = std::exchange(pressedCoverSource_, std::wstring{});
             // 双击资源监视区启动指定应用。必须放在视图分支之前：内嵌模式的按下总会
             // 进入拖动手势（hadPress 恒为真），而 Dock/AppBar 在展开分支会提前返回。
-            if (!drag_.dragging() &&
-                tryLaunchResourceAppOnDoubleClick(static_cast<float>(GET_X_LPARAM(lp)),
-                                                  static_cast<float>(GET_Y_LPARAM(lp)))) {
-                if (drag_.pressed())
-                    finishLyricDrag(false);
-                if (GetCapture() == hwnd)
-                    ReleaseCapture();
-                requestFrameAndFlush();
-                return 0;
+            const float releaseX = static_cast<float>(GET_X_LPARAM(lp));
+            const float releaseY = static_cast<float>(GET_Y_LPARAM(lp));
+            if (!drag_.dragging()) {
+                const auto metric = resourceMetricAt(releaseX, releaseY);
+                if (tryLaunchResourceAppOnDoubleClick(releaseX, releaseY)) {
+                    cancelPendingResourceDetail();
+                    if (drag_.pressed())
+                        finishLyricDrag(false);
+                    if (GetCapture() == hwnd)
+                        ReleaseCapture();
+                    requestFrameAndFlush();
+                    return 0;
+                }
+                if (metric) {
+                    POINT clickPoint{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+                    ClientToScreen(hwnd, &clickPoint);
+                    if (resourceLaunchEnabled_ && !resourceLaunchApp_.empty()) {
+                        // 双击启动开启时延迟一个系统双击间隔判定：未形成双击才打开详情。
+                        cancelPendingResourceDetail();
+                        pendingResourceDetail_ = metric->metric;
+                        pendingResourceDetailId_ = metric->detailId;
+                        pendingResourceDetailPoint_ = clickPoint;
+                        resourceDetailPending_ = true;
+                        SetTimer(hwnd, kResourceDetailTimerId, GetDoubleClickTime(), nullptr);
+                    } else {
+                        openResourceDetail(metric->metric, clickPoint, metric->detailId);
+                    }
+                    if (drag_.pressed())
+                        finishLyricDrag(false);
+                    if (GetCapture() == hwnd)
+                        ReleaseCapture();
+                    requestFrameAndFlush();
+                    return 0;
+                }
             }
             if (isExpandedView()) {
                 const int pressed = immersiveControlPressed_;
@@ -10741,6 +11349,9 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             stopResourceMonitoring();
             dragAnchors_.clear();
             drag_.end();
+            cancelPendingResourceDetail();
+            resourceDetailPopup_.destroy();
+            resourceHoverPanel_.destroy();
             volumePopup_.destroy();
             progressPopup_.destroy();
             mediaPopup.destroy();
@@ -10999,6 +11610,7 @@ void TaskbarHost::setSourceOpenCallback(std::function<void(const std::wstring&)>
 void TaskbarHost::setIdleAppOpenCallback(std::function<void(const std::wstring&)> cb) {
     cb = callbacks_->callback(std::move(cb));
     thread_->invoke([=, this]() mutable {
+        impl_->onIdleAppOpen = cb;
         impl_->mediaPopup.setIdleAppOpenCallback(std::move(cb));
     });
 }
@@ -11042,6 +11654,14 @@ void TaskbarHost::setDockQuickAppsCallback(std::function<void(POINT)> cb) {
     cb = callbacks_->callback(std::move(cb));
     thread_->invoke([=, this]() mutable {
         impl_->onDockQuickApps = std::move(cb);
+    });
+}
+
+void TaskbarHost::setResourceHardwareCatalogCallback(
+    std::function<void(const ResourceHardwareCatalog&)> cb) {
+    cb = callbacks_->callback(std::move(cb));
+    thread_->invoke([=, this]() mutable {
+        impl_->onResourceHardwareCatalog = std::move(cb);
     });
 }
 

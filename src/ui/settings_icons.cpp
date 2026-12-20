@@ -1093,6 +1093,21 @@ void draw(ID2D1RenderTarget* target, Kind kind, const D2D1_RECT_F& bounds, ID2D1
         c.arc(10.0f, 11.0f, 6.5f, 300.0f, 600.0f);
         c.line(10.0f, 2.5f, 10.0f, 9.5f);
         break;
+    case Kind::Drive:
+        // 硬盘：圆角盘体 + 指示灯 + 盘片弧线。
+        c.rounded(2.5f, 5.0f, 17.5f, 15.0f, 1.8f);
+        c.line(2.5f, 11.0f, 17.5f, 11.0f);
+        c.dot(13.6f, 13.0f, 0.9f);
+        c.arc(9.0f, 8.0f, 2.6f, 200.0f, 340.0f, 0.9f);
+        c.line(4.5f, 8.0f, 7.5f, 8.0f, 0.9f);
+        break;
+    case Kind::Battery:
+        // 电池：圆角外壳 + 正极凸起 + 电量填充。
+        c.rounded(2.5f, 5.5f, 15.5f, 14.5f, 1.6f);
+        c.rounded(16.2f, 8.2f, 17.8f, 11.8f, 0.8f);
+        c.fillRounded(4.3f, 7.3f, 9.2f, 12.7f, 0.7f);
+        c.fillRounded(9.8f, 7.3f, 13.6f, 12.7f, 0.7f);
+        break;
     case Kind::None:
         break;
     }

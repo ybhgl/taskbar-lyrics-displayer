@@ -4,7 +4,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <utility>
+#include <vector>
 
 // 设置与显示共同使用的值类型，不依赖窗口或渲染器。
 inline constexpr wchar_t kDefaultUiFontFamily[] = L"Noto Sans SC";
@@ -186,11 +188,109 @@ enum class DockResourceMetric : int {
     Download = 3,
     Gpu = 4,
     CpuFrequency = 5,
+    Disk = 6,
+    Battery = 7,
 };
-inline constexpr size_t kDockResourceMetricCount = 6;
+inline constexpr size_t kDockResourceMetricCount = 8;
+// 旧版本配置只有前 6 项监控指标，读取后按枚举顺序补齐新增项到末尾。
+inline constexpr size_t kLegacyDockResourceMetricCount = 6;
 using DockResourceOrder = std::array<int, kDockResourceMetricCount>;
 
-inline DockResourceOrder defaultDockResourceOrder() { return {0, 1, 2, 3, 4, 5}; }
+inline DockResourceOrder defaultDockResourceOrder() { return {0, 1, 2, 3, 4, 5, 6, 7}; }
+
+// 电池选项里“电脑本体电池”的固定标识；与具体 ACPI 实例 ID 解耦，跨设备/重启保持勾选。
+inline constexpr wchar_t kSystemBatteryOptionId[] = L"__system_battery__";
+
+inline std::vector<std::wstring> defaultResourceBatteries() {
+    return {kSystemBatteryOptionId};
+}
+
+// 资源监视硬件选择（全局偏好）：GPU/网卡/磁盘空字符串表示自动，非空为稳定硬件 ID。
+// 电池改为多选并支持排序：batteries 为已勾选的选项 ID（按显示顺序），
+// batteryOrder 为电池菜单中全部已知选项的排列顺序（含未勾选的“电脑电池”）。
+struct ResourceHardwareSelection {
+    std::wstring gpu;
+    std::wstring network;
+    std::wstring disk;
+    std::vector<std::wstring> batteries = defaultResourceBatteries();
+    std::vector<std::wstring> batteryOrder = defaultResourceBatteries();
+    bool operator==(const ResourceHardwareSelection&) const = default;
+};
+
+enum class ResourceHardwareKind {
+    Gpu,
+    Network,
+    Disk,
+    Battery,
+};
+
+struct ResourceHardwareOption {
+    std::wstring id;
+    std::wstring name;
+    bool operator==(const ResourceHardwareOption&) const = default;
+};
+
+// 可供设置页选择的硬件目录，由采样器枚举后经宿主线程推送到主线程。
+struct ResourceHardwareCatalog {
+    std::vector<ResourceHardwareOption> gpus;
+    std::vector<ResourceHardwareOption> networks;
+    std::vector<ResourceHardwareOption> disks;
+    std::vector<ResourceHardwareOption> batteries; // 首项固定为“电脑电池”，其后为当前连接的外设电池
+    bool operator==(const ResourceHardwareCatalog&) const = default;
+};
+
+inline bool resourceSelectionContains(const std::vector<std::wstring>& ids,
+                                      const std::wstring& id) {
+    return std::find(ids.begin(), ids.end(), id) != ids.end();
+}
+
+// 电池选择菜单/显示共用的选项顺序：先沿用已保存顺序，再补齐已勾选但目录暂缺的项，
+// 最后追加新检测到的设备。目录始终包含“电脑电池”选项。
+inline std::vector<ResourceHardwareOption> orderedBatteryOptions(
+    const ResourceHardwareCatalog& catalog, const ResourceHardwareSelection& selection) {
+    std::vector<ResourceHardwareOption> available;
+    available.push_back({kSystemBatteryOptionId, L"电脑电池"});
+    for (const auto& option : catalog.batteries) {
+        if (option.id == kSystemBatteryOptionId)
+            continue;
+        available.push_back(option);
+    }
+    std::vector<ResourceHardwareOption> ordered;
+    const auto appendById = [&](const std::wstring& id, bool allowMissing) {
+        for (const auto& existing : ordered)
+            if (existing.id == id)
+                return;
+        for (const auto& option : available) {
+            if (option.id == id) {
+                ordered.push_back(option);
+                return;
+            }
+        }
+        if (allowMissing && !id.empty())
+            ordered.push_back({id, L"设备（未检测到）"});
+    };
+    for (const auto& id : selection.batteryOrder)
+        appendById(id, false);
+    for (const auto& id : selection.batteries)
+        appendById(id, true);
+    for (const auto& option : available)
+        appendById(option.id, false);
+    return ordered;
+}
+
+inline const wchar_t* resourceHardwareKindLabel(ResourceHardwareKind kind) {
+    switch (kind) {
+    case ResourceHardwareKind::Gpu:
+        return L"GPU";
+    case ResourceHardwareKind::Network:
+        return L"网卡";
+    case ResourceHardwareKind::Disk:
+        return L"磁盘";
+    case ResourceHardwareKind::Battery:
+        return L"电池";
+    }
+    return L"";
+}
 
 inline bool isValidDockResourceOrder(const DockResourceOrder& order) {
     std::array<bool, kDockResourceMetricCount> seen{};
@@ -234,12 +334,15 @@ struct DockResourceVisibility {
     bool upload = true;
     bool gpuUsage = false;
     bool cpuFrequency = false;
+    bool diskUsage = false;    // 磁盘利用率，默认关闭
+    bool batteryUsage = false; // 电池电量，默认关闭
     bool smallFont = false; // 性能监测用小一号字，块与块之间更紧凑
     bool hideLabels = false; // 隐藏指标标签，常态仅显示数值，翻页或悬停时短暂提示
     ResourcePlacement placement = ResourcePlacement::End; // 仅内嵌模式生效，Dock 固定在右侧
     DockResourceOrder order = defaultDockResourceOrder(); // 指标标识的显示顺序
     constexpr bool hasAnyMetric() const noexcept {
-        return cpuUsage || memoryUsage || download || upload || gpuUsage || cpuFrequency;
+        return cpuUsage || memoryUsage || download || upload || gpuUsage || cpuFrequency ||
+               diskUsage || batteryUsage;
     }
     bool operator==(const DockResourceVisibility&) const = default;
 };
@@ -370,9 +473,11 @@ enum class RenderMode {
     Minimal = 3,
 };
 enum class MediaPopupBackground {
-    Solid,
-    Frosted,
-    AlbumGlow,
+    Solid = 0,
+    Mica = 1,
+    MicaAlt = 2,
+    Acrylic = 3,
+    AlbumGlow = 4,
 };
 
 // 动态凝光背景使用的专辑调色板，按封面面积从大到小排列。

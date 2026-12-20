@@ -323,6 +323,9 @@ void applyRoundCorners(HWND hwnd, bool smallCorners) {
 void clearBackdrop(HWND hwnd) {
     int type = kDwmsbtNone;
     DwmSetWindowAttribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, &type, sizeof(type));
+    // 同时收回扩展的客户区边框，否则窗口级底板仍可能以灰色占位形式留在自绘卡片后面。
+    const MARGINS margins{};
+    DwmExtendFrameIntoClientArea(hwnd, &margins);
 }
 
 void applyDarkCaption(HWND hwnd, bool dark) {

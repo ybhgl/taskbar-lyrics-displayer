@@ -281,7 +281,26 @@ void SettingsSections::createTaskbarModeRows() {
     Row& resourceMetrics = addButton(
         kTaskbarModePage, kIdDockResourceMetrics, L"显示监控项", L"", L"选择监控项…", kRowTallH);
     resourceMetrics.options = {L"CPU 使用率", L"内存使用率", L"上行速度",
-                               L"下行速度",   L"GPU 使用率", L"CPU 频率"};
+                               L"下行速度",   L"GPU 使用率", L"CPU 频率",
+                               L"磁盘使用率", L"电池电量"};
+    addButton(kTaskbarModePage, kIdResourceHardwareGpu, L"监视的 GPU",
+              L"自动优先当前占用最高的 GPU；手动选择后固定监视，缺失时自动回退。", L"自动",
+              kRowTallH);
+    addButton(kTaskbarModePage, kIdResourceHardwareNetwork, L"监视的网卡",
+              L"自动优先默认出口物理网卡，否则取累计流量最大的物理网卡；缺失时自动回退。",
+              L"自动", kRowTallH);
+    addButton(kTaskbarModePage, kIdResourceHardwareDisk, L"监视的磁盘",
+              L"自动取全部物理磁盘的平均利用率与读写速度；缺失时自动回退。", L"自动",
+              kRowTallH);
+    addButton(kTaskbarModePage, kIdResourceHardwareBattery, L"监视的电池",
+              L"可同时勾选电脑电池与已连接的电池外设并调整显示顺序。", L"选择电池…",
+              kRowTallH);
+    Row& publicNetworkProbe = addRow(
+        kTaskbarModePage, kIdResourcePublicNetworkProbe, ControlKind::Toggle,
+        L"公网 IP 与延迟探测",
+        L"开启后访问公共 IP 查询服务并探测公网延迟；默认关闭，关闭时不产生任何对外请求。",
+        40.0f, kRowTallH);
+    publicNetworkProbe.checked = state.resourcePublicNetworkProbe;
     Row& dockResourceSmallFont =
         addRow(kTaskbarModePage, kIdDockResourceSmallFont, ControlKind::Toggle, L"紧凑显示",
                L"缩小资源监视字号，收紧双行布局的行距。", 40.0f, kRowTallH);
@@ -497,24 +516,25 @@ void SettingsSections::createFloatingCardRows() {
         {L"悬浮展开", L"点击展开"}, state.floatingCardTrigger, !minimal, kRowTallH);
     addHeader(kFloatingCardPage, L"背景");
     addRadio(kFloatingCardPage, kIdFloatingCardBackground, L"悬浮卡片背景",
-             L"媒体卡片、每日一言和快捷启动卡片共用；动态凝光由专辑色渐变流动。",
-             {L"纯色", L"磨砂玻璃", L"动态凝光"}, state.floatingCardBackground, !minimal,
-             kRowTallH);
+             L"媒体卡片、每日一言、快捷启动卡片与资源浮窗共用；动态凝光由专辑色渐变流动。",
+             {L"纯色", L"Mica", L"Mica Alt", L"亚克力", L"动态凝光"},
+             state.floatingCardBackground, !minimal, kRowTallH);
     Row& floatingCardBackgroundColor =
         addButton(kFloatingCardPage, kIdFloatingCardBackgroundColor, L"悬浮卡片背景颜色",
-                  L"未使用专辑色时的磨砂底色。",
+                  L"纯色卡片使用的背景颜色。",
                   colorText(state.floatingCardBackgroundColor).c_str(), kRowTallH);
-    floatingCardBackgroundColor.enabled = !minimal && state.floatingCardBackground == 1;
+    floatingCardBackgroundColor.enabled =
+        !minimal && state.floatingCardBackground == static_cast<int>(MediaPopupBackground::Solid);
     Row& floatingCardFollowAlbum = addRow(
-        kFloatingCardPage, kIdFloatingCardFollowAlbum, ControlKind::Toggle, L"磨砂玻璃颜色跟随专辑",
-        L"播放时使用专辑色，无播放时使用上方颜色。", 40.0f,
+        kFloatingCardPage, kIdFloatingCardFollowAlbum, ControlKind::Toggle,
+        L"纯色背景颜色跟随专辑", L"播放时使用专辑主色，无播放时使用上方颜色。", 40.0f,
         kRowTallH);
     floatingCardFollowAlbum.checked = state.floatingCardFollowAlbum;
     addHeader(kFloatingCardPage, L"文字");
     Row& floatingCardAutoTextContrast = addRow(
         kFloatingCardPage, kIdFloatingCardAutoTextContrast, ControlKind::Toggle,
-        L"磨砂卡片字体颜色动态变化",
-        L"根据卡片背后内容的明暗自动切换黑白文字。",
+        L"卡片字体颜色动态变化",
+        L"根据卡片背景明暗自动切换黑白文字，作用于所有卡片背景。",
         40.0f, kRowTallH);
     floatingCardAutoTextContrast.checked = state.floatingCardAutoTextContrast;
     updateFloatingCardRowsEnabled();

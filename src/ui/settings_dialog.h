@@ -99,7 +99,12 @@ struct SettingsState {
     bool dockResourceDownload = true;
     bool dockResourceUpload = true;
     bool dockResourceCpuFrequency = false;
+    bool dockResourceDiskUsage = false;
+    bool dockResourceBatteryUsage = false;
+    bool resourcePublicNetworkProbe = false; // 公网 IP 与公网延迟探测，默认关闭
     DockResourceOrder dockResourceOrder = defaultDockResourceOrder();
+    ResourceHardwareSelection resourceHardwareSelection;
+    ResourceHardwareCatalog resourceHardwareCatalog;
     bool spectrumOn = false;
     int spectrumStyle = 0; // 默认、柱状图、梦幻波浪、分段电平、底缘频谱带
     COLORREF spectrumColor = RGB(49, 194, 124);
@@ -127,10 +132,10 @@ struct SettingsState {
     int inlineControlDisplayMode = 0; // 0 悬浮显示 1 常驻显示
     bool showOtherAppVolumes = false; // 音量控制同时列出其他正在播放的应用
     int floatingCardTrigger = 0; // 0 悬浮展开 1 点击展开
-    int floatingCardBackground = 0; // 0 纯色 1 磨砂玻璃 2 动态凝光
+    int floatingCardBackground = 0; // 0 纯色 1 Mica 2 Mica Alt 3 亚克力 4 动态凝光
     COLORREF floatingCardBackgroundColor = RGB(255, 255, 255);
-    bool floatingCardFollowAlbum = false; // 播放时磨砂背景颜色跟随当前专辑
-    bool floatingCardAutoTextContrast = true; // 磨砂卡片自动适配文字颜色
+    bool floatingCardFollowAlbum = false; // 播放时纯色背景颜色跟随当前专辑
+    bool floatingCardAutoTextContrast = true; // 所有卡片背景自动适配文字颜色
     bool floatingCardLyricPanel = false; // 媒体卡片控制行显示歌词面板按钮
     bool songToastEnabled = false;    // 切歌时在屏幕中下方弹出歌曲信息
     int songToastDurationSec = 4;     // 切歌弹窗停留秒数（1~10）
@@ -264,6 +269,13 @@ struct SettingsActions {
     std::function<void(bool)> onDockResourceDownload;
     std::function<void(bool)> onDockResourceUpload;
     std::function<void(bool)> onDockResourceCpuFrequency;
+    std::function<void(bool)> onDockResourceDiskUsage;
+    std::function<void(bool)> onDockResourceBatteryUsage;
+    std::function<void(ResourceHardwareKind, const std::wstring&)> onResourceHardwareChanged;
+    // 电池多选 + 排序：(已勾选的选项 ID 顺序, 全部选项菜单顺序)
+    std::function<void(const std::vector<std::wstring>&, const std::vector<std::wstring>&)>
+        onResourceBatterySelectionChanged;
+    std::function<void(bool)> onResourcePublicNetworkProbe;
     // (监控项标识, 拖拽落位后的行号)
     std::function<void(int, int)> onDockResourceReorder;
     std::function<void(bool)> onSpectrum;

@@ -200,7 +200,8 @@ NoticeParts SettingsSections::disabledReason(int id, int option) const {
     };
     const bool anyMetric = state.dockResourceCpuUsage || state.dockResourceMemoryUsage ||
                            state.dockResourceDownload || state.dockResourceUpload ||
-                           state.dockResourceGpuUsage || state.dockResourceCpuFrequency;
+                           state.dockResourceGpuUsage || state.dockResourceCpuFrequency ||
+                           state.dockResourceDiskUsage || state.dockResourceBatteryUsage;
     if (rowOnPage(kTaskbarModePage, id) && !monitorActive)
         return requireOn(kIdMonitorEnabled);
 
@@ -335,6 +336,26 @@ NoticeParts SettingsSections::disabledReason(int id, int option) const {
             return requireOn(kIdEmbeddedResourceMonitor);
         return id == kIdDockResourcePlacement && !anyMetric ? chooseResourceMetric()
                                                            : NoticeParts{};
+    case kIdResourceHardwareGpu:
+    case kIdResourceHardwareNetwork:
+    case kIdResourceHardwareDisk:
+    case kIdResourceHardwareBattery: {
+        const bool resourceVisible =
+            viewMode == 2 || (hasTaskbar && viewMode == 0 && state.embeddedResourceMonitor);
+        if (!resourceVisible) {
+            if (hasTaskbar && viewMode == 0)
+                return requireOn(kIdEmbeddedResourceMonitor);
+            return say(L"仅 Dock 模式，或内嵌模式开启资源监视时可用");
+        }
+        const bool metricOn =
+            id == kIdResourceHardwareGpu
+                ? state.dockResourceGpuUsage
+                : id == kIdResourceHardwareNetwork
+                      ? (state.dockResourceDownload || state.dockResourceUpload)
+                      : id == kIdResourceHardwareDisk ? state.dockResourceDiskUsage
+                                                      : state.dockResourceBatteryUsage;
+        return metricOn ? NoticeParts{} : say(L"需要先在「显示监控项」中勾选对应监控项");
+    }
     case kIdDockResourceMetrics:
     case kIdDockResourceSmallFont:
     case kIdDockResourceHideLabels: {
@@ -347,6 +368,16 @@ NoticeParts SettingsSections::disabledReason(int id, int option) const {
         }
         return id != kIdDockResourceMetrics && !anyMetric ? chooseResourceMetric()
                                                           : NoticeParts{};
+    }
+    case kIdResourcePublicNetworkProbe: {
+        const bool resourceVisible =
+            viewMode == 2 || (hasTaskbar && viewMode == 0 && state.embeddedResourceMonitor);
+        if (!resourceVisible) {
+            if (hasTaskbar && viewMode == 0)
+                return requireOn(kIdEmbeddedResourceMonitor);
+            return say(L"仅 Dock 模式，或内嵌模式开启资源监视时可用");
+        }
+        return !anyMetric ? chooseResourceMetric() : NoticeParts{};
     }
 
     case kIdFrameRate:
@@ -443,9 +474,10 @@ NoticeParts SettingsSections::disabledReason(int id, int option) const {
                     {L"设为「媒体卡片」，或开启"}, {{}, kIdIdleTextEnabled},
                     {{}, kIdQuickStartEnabled}, {{}, kIdTickTickEnabled}, {L"之一"}};
         }
-        if (id == kIdFloatingCardTrigger || id == kIdFloatingCardBackground)
+        if (id == kIdFloatingCardTrigger || id == kIdFloatingCardBackground ||
+            id == kIdFloatingCardAutoTextContrast)
             return {};
-        return requireOption(kIdFloatingCardBackground, L"磨砂玻璃");
+        return requireOption(kIdFloatingCardBackground, L"纯色");
     }
 
     case kIdSongTransitionEnabled:

@@ -457,7 +457,7 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     EXPECT_TRUE(app2.dockResourceVisibility.cpuFrequency);
     EXPECT_TRUE(app2.dockResourceVisibility.hasAnyMetric());
 
-    // 全部 6 项监控指标关闭时，hasAnyMetric 返回 false
+    // 全部 8 项监控指标关闭时，hasAnyMetric 返回 false
     DockResourceVisibility emptyMetrics{};
     emptyMetrics.embeddedEnabled = true;
     emptyMetrics.cpuUsage = false;
@@ -466,7 +466,11 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     emptyMetrics.upload = false;
     emptyMetrics.gpuUsage = false;
     emptyMetrics.cpuFrequency = false;
+    emptyMetrics.diskUsage = false;
+    emptyMetrics.batteryUsage = false;
     EXPECT_FALSE(emptyMetrics.hasAnyMetric());
+    emptyMetrics.batteryUsage = true;
+    EXPECT_TRUE(emptyMetrics.hasAnyMetric());
 }
 
 TEST_CASE("dock_resource_order.reorder_persist_and_invalid_fallback") {
@@ -476,31 +480,39 @@ TEST_CASE("dock_resource_order.reorder_persist_and_invalid_fallback") {
     const int download = static_cast<int>(DockResourceMetric::Download);
     const int frequency = static_cast<int>(DockResourceMetric::CpuFrequency);
     const int gpu = static_cast<int>(DockResourceMetric::Gpu);
+    const int disk = static_cast<int>(DockResourceMetric::Disk);
+    const int battery = static_cast<int>(DockResourceMetric::Battery);
 
     DockResourceOrder order = defaultDockResourceOrder();
     EXPECT_TRUE(isValidDockResourceOrder(order));
+    EXPECT_EQ(order, (DockResourceOrder{cpu, memory, upload, download, gpu, frequency, disk,
+                                        battery}));
     // 拖到首位
     order = movedDockResourceOrder(order, download, 0);
-    EXPECT_EQ(order, (DockResourceOrder{download, cpu, memory, upload, gpu, frequency}));
+    EXPECT_EQ(order, (DockResourceOrder{download, cpu, memory, upload, gpu, frequency, disk,
+                                        battery}));
     // 拖到末位
     order = movedDockResourceOrder(order, cpu, 5);
-    EXPECT_EQ(order, (DockResourceOrder{download, memory, upload, gpu, frequency, cpu}));
+    EXPECT_EQ(order, (DockResourceOrder{download, memory, upload, gpu, frequency, cpu, disk,
+                                        battery}));
     // 向后拖（当前位置小于目标位）
     order = movedDockResourceOrder(order, memory, 4);
-    EXPECT_EQ(order, (DockResourceOrder{download, upload, gpu, frequency, memory, cpu}));
+    EXPECT_EQ(order, (DockResourceOrder{download, upload, gpu, frequency, memory, cpu, disk,
+                                        battery}));
     // 向前拖（当前位置大于目标位）
     order = movedDockResourceOrder(order, frequency, 0);
-    EXPECT_EQ(order, (DockResourceOrder{frequency, download, upload, gpu, memory, cpu}));
+    EXPECT_EQ(order, (DockResourceOrder{frequency, download, upload, gpu, memory, cpu, disk,
+                                        battery}));
     EXPECT_TRUE(isValidDockResourceOrder(order));
     // 落在原位不动
     EXPECT_EQ(movedDockResourceOrder(order, frequency, 0), order);
     // 越界目标位收敛到末位
     EXPECT_EQ(movedDockResourceOrder(defaultDockResourceOrder(), cpu, 99),
-              (DockResourceOrder{memory, upload, download, gpu, frequency, cpu}));
+              (DockResourceOrder{memory, upload, download, gpu, frequency, disk, battery, cpu}));
     EXPECT_EQ(movedDockResourceOrder(defaultDockResourceOrder(), cpu, -3),
               defaultDockResourceOrder());
 
-    DockResourceOrder invalid{0, 0, 1, 2, 3, 4};
+    DockResourceOrder invalid{0, 0, 1, 2, 3, 4, 5, 6};
     EXPECT_FALSE(isValidDockResourceOrder(invalid));
     EXPECT_EQ(movedDockResourceOrder(invalid, cpu, 2), defaultDockResourceOrder());
 
@@ -635,4 +647,47 @@ TEST_CASE("holiday_festival.continuous_holiday_resolution") {
     EXPECT_EQ(holiday_festival::festivalOn(days, "2026-02-17"), LyricEggFestival::SpringFestival);
     EXPECT_EQ(holiday_festival::festivalOn(days, "2026-09-25"), LyricEggFestival::MidAutumn);
     EXPECT_EQ(holiday_festival::festivalOn(days, "2026-10-01"), LyricEggFestival::None);
+}
+
+TEST_CASE("app_settings.floating_card_background_modes_and_legacy_migration") {
+    AppSettings settings;
+    settings.floatingCardBackground_ = MediaPopupBackground::MicaAlt;
+    const nlohmann::json dumped = settings.toJson();
+    EXPECT_TRUE(dumped["floatingCardBackground"].is_string());
+    EXPECT_EQ(dumped["floatingCardBackground"].get<std::string>(), std::string("micaAlt"));
+
+    bool migrateLog = false;
+    AppSettings loaded;
+    loaded.readJson(dumped, false, migrateLog);
+    EXPECT_EQ(loaded.floatingCardBackground_, MediaPopupBackground::MicaAlt);
+
+    for (const auto& [value, mode] : {
+             std::pair{"solid", MediaPopupBackground::Solid},
+             std::pair{"mica", MediaPopupBackground::Mica},
+             std::pair{"micaAlt", MediaPopupBackground::MicaAlt},
+             std::pair{"acrylic", MediaPopupBackground::Acrylic},
+             std::pair{"albumGlow", MediaPopupBackground::AlbumGlow},
+         }) {
+        nlohmann::json json = dumped;
+        json["floatingCardBackground"] = value;
+        AppSettings parsed;
+        parsed.readJson(json, false, migrateLog);
+        EXPECT_EQ(parsed.floatingCardBackground_, mode);
+        EXPECT_EQ(parsed.toJson()["floatingCardBackground"].get<std::string>(),
+                  std::string(value));
+    }
+
+    // 旧版磨砂玻璃配置迁移为亚克力（含旧键 mediaPopupBackground / idleCardBackground）。
+    nlohmann::json legacy = {{"floatingCardBackground", "frosted"}};
+    AppSettings legacyLoaded;
+    legacyLoaded.readJson(legacy, false, migrateLog);
+    EXPECT_EQ(legacyLoaded.floatingCardBackground_, MediaPopupBackground::Acrylic);
+    nlohmann::json legacyKey = {{"mediaPopupBackground", "frosted"}};
+    AppSettings legacyKeyLoaded;
+    legacyKeyLoaded.readJson(legacyKey, false, migrateLog);
+    EXPECT_EQ(legacyKeyLoaded.floatingCardBackground_, MediaPopupBackground::Acrylic);
+    nlohmann::json legacyIdleKey = {{"idleCardBackground", "frosted"}};
+    AppSettings legacyIdleLoaded;
+    legacyIdleLoaded.readJson(legacyIdleKey, false, migrateLog);
+    EXPECT_EQ(legacyIdleLoaded.floatingCardBackground_, MediaPopupBackground::Acrylic);
 }

@@ -29,6 +29,10 @@ public:
     void setIdleTaskCompleteCallback(std::function<void(const IdleTaskInfo&)> cb);
     // 面板完成一次隐藏到可见的打开时触发；悬浮和点击打开共用此回调。
     void setPanelOpenedCallback(std::function<void()> cb);
+    // 手动切换卡片时立即展开/立即收起（忽略触发方式与悬停延迟）。
+    // anchorScreenPoint 为任务栏统一卡片触发瞬间的光标坐标，卡片以它为中心弹出。
+    void showNow(POINT anchorScreenPoint);
+    void hideAnimatedNow();
     // 应用音量：图标+数值常驻显示；点击图标展开/收起卡内滑块，拖动经回调上报
     void setAppVolume(const AppVolumeState& state);
     void setAppVolumeCallback(std::function<void(AppVolumeRequest)> cb);
@@ -38,7 +42,7 @@ public:
     void setEnabled(bool enabled);
     // 触发方式：true 悬浮停留片刻后展开（默认），false 由点击展开（onAnchorClick）
     void setTriggerOnHover(bool on);
-    // 媒体卡片与无播放组合面板共用的背景模式和磨砂颜色。
+    // 媒体卡片与无播放组合面板共用的背景模式和纯色背景颜色。
     void setBackgroundMode(MediaPopupBackground mode);
     void setBackgroundColor(COLORREF color, bool customized);
     // 媒体卡片与无播放组合面板共用的专辑色和文字对比度设置。

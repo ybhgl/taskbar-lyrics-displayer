@@ -13,7 +13,7 @@ namespace media_popup_detail {
 namespace {
 
 constexpr float kBackdropBlurDip = 16.0f;
-constexpr float kBackdropCapturePaddingDip = kBackdropBlurDip * 3.0f;
+constexpr float kMinBackdropCapturePaddingDip = 48.0f;
 
 // d2d1effects.h 只声明这个 GUID；当前工程的链接配置不提供其外部定义，
 // 这里保留 Direct2D 标准 Gaussian Blur CLSID 的内部定义。
@@ -82,7 +82,8 @@ bool MediaPopupBackdrop::ensureDynamicTintBrush(ID2D1DeviceContext* rt, D2D1_COL
 
 bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, UINT dpi,
                                    ID2D1DeviceContext* rt, bool categoryTransitionActive,
-                                   bool frostedActive, bool force) {
+                                   bool frostedActive, bool force, bool skipSelfHide,
+                                   float blurSigmaDip) {
     if (!dirty_)
         return true;
     // 页面互切不改变窗口后方的场景；已有快照时直接复用，即使其他设置
@@ -108,7 +109,11 @@ bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, U
     const float dipScale = static_cast<float>(dpi) / 96.0f;
     auto toDip = [dipScale](int px) { return static_cast<float>(px) / dipScale; };
 
-    const int padding = static_cast<int>(std::ceil(kBackdropCapturePaddingDip * dipScale));
+    if (!(blurSigmaDip > 0.0f))
+        blurSigmaDip = kBackdropBlurDip;
+    // 采集范围按实际模糊半径外扩，Mica 的大半径模糊不会在卡片边缘出现硬边。
+    const float paddingDip = std::max(kMinBackdropCapturePaddingDip, blurSigmaDip * 2.5f);
+    const int padding = static_cast<int>(std::ceil(paddingDip * dipScale));
     const LONG desktopLeft = GetSystemMetrics(SM_XVIRTUALSCREEN);
     const LONG desktopTop = GetSystemMetrics(SM_YVIRTUALSCREEN);
     const LONG desktopRight = desktopLeft + GetSystemMetrics(SM_CXVIRTUALSCREEN);
@@ -152,7 +157,8 @@ bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, U
 
     // 首次显示时窗口本来是隐藏的；切换设置或主题时可能已经可见，
     // 临时隐藏它再抓取，避免把自己的卡片拍进背景图形成递归灰层。
-    const bool restoreVisible = IsWindowVisible(hwnd) != FALSE;
+    // 已设置 WDA_EXCLUDEFROMCAPTURE 的周期刷新路径无需隐藏，直接抓取背后内容。
+    const bool restoreVisible = !skipSelfHide && IsWindowVisible(hwnd) != FALSE;
     if (restoreVisible)
         ShowWindow(hwnd, SW_HIDE);
 
@@ -236,7 +242,7 @@ bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, U
     HRESULT hr = rt->CreateEffect(kGaussianBlurClsid, &blur);
     if (SUCCEEDED(hr) && blur) {
         blur->SetInput(0, bmp_.Get());
-        hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, kBackdropBlurDip);
+        hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, blurSigmaDip);
         if (SUCCEEDED(hr))
             hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
                                 D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED);

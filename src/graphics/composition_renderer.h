@@ -46,8 +46,11 @@ public:
     // updateRect 非空时只重画表面中该像素区域，其余像素保留上次内容；绘制被裁剪到该区域。
     // 表面在本次绑定中被新建（尺寸变化或设备重建）时没有可保留的内容，返回 nullptr，
     // 调用方改为整面重画。
+    // exactPixelOffset 为 true 时把 DPI 缩放放进变换矩阵、表面分配偏移按整像素平移，
+    // 避免 DWM 图集分配偏移在帧间变化时 D2D 文字基线吸附产生 1px 抖动。
     ID2D1DeviceContext* beginSurfaceDraw(HWND hwnd, int width, int height,
-                                         const RECT* updateRect = nullptr);
+                                         const RECT* updateRect = nullptr,
+                                         bool exactPixelOffset = false);
     bool endSurfaceDraw(ID2D1DeviceContext* dc);
 
     // 每次成功创建窗口级设备链后递增；调用方据此重建设备相关的画刷、位图与图层。
@@ -132,6 +135,9 @@ public:
     // 转场层仍受原圆角裁剪。
     bool setRootShadow(int padding, float top, float bottom, float cornerRadius, float opacity,
                        int contentOffsetX, int contentOffsetY);
+    // 清空根内容与阴影层的合成表面并提交：卡片整页退出后、窗口改尺寸前调用，
+    // 避免放大后的窗口在新内容挂载前露出上一页残留画面。下次绘制会重新挂载。
+    bool clearRootContent();
 
     // 旧画面覆盖层：在绘制新一帧之前调用 captureOutgoingFrame() 保存当前上屏画面，
     // 新帧绘制完成后 animateOutgoingFrame() 把它作为最上层合成层盖在新内容上，

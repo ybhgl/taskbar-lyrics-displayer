@@ -32,6 +32,8 @@ struct MonitorTaskbarSettings {
     bool dockResourceDownload = true;
     bool dockResourceUpload = true;
     bool dockResourceCpuFrequency = false;
+    bool dockResourceDiskUsage = false;
+    bool dockResourceBatteryUsage = false;
     bool dockResourceSmallFont = false;
     bool dockResourceHideLabels = false;
     ResourcePlacement dockResourcePlacement = ResourcePlacement::End;
@@ -39,7 +41,8 @@ struct MonitorTaskbarSettings {
 
     constexpr bool hasAnyResourceMetric() const noexcept {
         return dockResourceCpuUsage || dockResourceMemoryUsage || dockResourceDownload ||
-               dockResourceUpload || dockResourceGpuUsage || dockResourceCpuFrequency;
+               dockResourceUpload || dockResourceGpuUsage || dockResourceCpuFrequency ||
+               dockResourceDiskUsage || dockResourceBatteryUsage;
     }
     TaskbarAnchorSpec anchor() const;
     void setAnchor(const TaskbarAnchorSpec& value);
@@ -108,10 +111,15 @@ struct AppSettings {
     bool dockResourceDownload_ = true;
     bool dockResourceUpload_ = true;
     bool dockResourceCpuFrequency_ = false;
+    bool dockResourceDiskUsage_ = false;    // 磁盘利用率，默认关闭
+    bool dockResourceBatteryUsage_ = false; // 电池电量，默认关闭
     bool dockResourceSmallFont_ = false; // 性能监测小字模式
     bool dockResourceHideLabels_ = false; // 性能监测隐藏标签，仅翻页或悬停时短暂提示
     ResourcePlacement dockResourcePlacement_ = ResourcePlacement::End; // 仅内嵌模式生效
     DockResourceOrder dockResourceOrder_ = defaultDockResourceOrder(); // 指标显示顺序
+    // 资源监视硬件选择：空串自动，否则为稳定硬件 ID；全局保存。
+    ResourceHardwareSelection resourceHardwareSelection_;
+    bool resourcePublicNetworkProbe_ = false; // 公网 IP 与公网延迟探测，默认关闭（会产生对外请求）
     bool taskbarContextMenuEnabled_ = true;
     bool petVisible_ = false; // 伴听宠物：沉浸、Dock 任务栏与媒体卡片，默认关闭（本分支偏好）
     bool hoverPlaybackControls_ = true;

@@ -1,5 +1,6 @@
 #include "media_popup.h"
 #include "ui/font_sizes.h"
+#include "ui/popup_placement.h"
 #include "ui/media_popup/backdrop_controller.h"
 #include "ui/media_popup/visibility.h"
 #include "ui/media_popup/transitions.h"
@@ -8,6 +9,7 @@
 #include "ui/media_popup/volume_panel.h"
 #include "ui/media_popup/lyric_panel.h"
 #include "ui/taskbar/frame_scheduler.h"
+#include "ui/card_material.h"
 
 #include "graphics/pixel_luminance.h"
 #include "graphics/album_glow.h"
@@ -64,6 +66,8 @@ constexpr UINT_PTR kSongOverlayTimer = 12;
 constexpr UINT_PTR kVolumePanelTimer = 13;
 constexpr UINT_PTR kLyricPanelTimer = 14;
 constexpr UINT_PTR kLyricFollowTimer = 16;
+constexpr UINT_PTR kBackdropTimer = 15;
+constexpr UINT kBackdropRefreshMs = 200;
 // 歌词面板与音量面板滚动的帧消息：由高精度定时器按显示器刷新率投递，只在滚动动画期间运行。
 constexpr UINT kPanelScrollFrameMessage = WM_APP + 1;
 constexpr UINT kShowDelayMs = 100;
@@ -133,8 +137,13 @@ struct MediaPopup::Impl {
     // 横向任务栏按上下弹出；侧边任务栏按宿主左右弹出。
     bool sideAnchored = false;
     bool popupOnRightOfAnchor = false;
+    // 统一卡片从宿主以光标锚点打开时启用：以光标为中心定位（卡片显示期间固定不变）。
+    bool hasUnifiedAnchorPoint = false;
+    POINT unifiedAnchorPoint{};
     bool themeDirty = true;
     MediaPopupBackground backgroundMode = MediaPopupBackground::Solid;
+    bool captureExcluded = false; // 材质背景模式下窗口已排除出抓屏
+    bool backdropTimerRunning = false;
     COLORREF floatingCardBackgroundColor = RGB(255, 255, 255);
     bool floatingCardBackgroundColorCustomized = false;
     bool followAlbumBackground = false;
@@ -198,6 +207,8 @@ struct MediaPopup::Impl {
     std::function<void(const IdleTaskInfo&)> onIdleTaskOpen;
     std::function<void(const IdleTaskInfo&)> onIdleTaskComplete;
     std::function<void()> onPanelOpened;
+    // 宿主主动切换卡片时置位：退场期间即使光标仍在旧卡片上也不反向恢复，直接完成隐藏。
+    bool suppressCloseReopen = false;
 
     // 应用音量控件：图标+数值固定在右上角；点击图标从图标处向左过渡展开卡内滑块
     AppVolumeState volume;
@@ -355,8 +366,8 @@ struct MediaPopup::Impl {
         return {renderer.dwrite(),
                 {hasBackdropTextContrastForPage(PopupPage::Media),
                  hasBackdropTextContrastForPage(PopupPage::Idle)},
-                {frostedBackgroundActiveForPage(PopupPage::Media),
-                 frostedBackgroundActiveForPage(PopupPage::Idle)},
+                {materialBackgroundActiveForPage(PopupPage::Media),
+                 materialBackgroundActiveForPage(PopupPage::Idle)},
                 {cardFillForPage(PopupPage::Media), cardFillForPage(PopupPage::Idle)},
                 {idleIconBitmaps,
                  pet,
@@ -515,8 +526,8 @@ struct MediaPopup::Impl {
         return backgroundMode;
     }
 
-    bool frostedBackgroundActiveForPage(PopupPage page) const {
-        return backgroundModeForPage(page) == MediaPopupBackground::Frosted;
+    bool materialBackgroundActiveForPage(PopupPage page) const {
+        return card_style::isMaterialBackground(backgroundModeForPage(page));
     }
 
     bool albumGlowActiveForPage(PopupPage page) const {
@@ -555,53 +566,55 @@ struct MediaPopup::Impl {
                         .strokeDip = 1.0f});
     }
 
-    bool dynamicBackgroundEnabledForPage(PopupPage page) const {
+    // 纯色卡片的“颜色跟随专辑”：仅在播放场景且存在有效专辑主色时生效。
+    bool albumColorFollowActiveForPage(PopupPage page) const {
         (void)page;
-        // 专辑色只在播放场景且存在有效专辑色时生效；无播放的组合面板
-        // 继续使用用户设置的磨砂颜色。
-        return followAlbumBackground && playbackScene && media.hasDominantColor &&
-               backgroundMode == MediaPopupBackground::Frosted;
+        return followAlbumBackground && playbackScene && media.hasDominantColor;
     }
 
     MediaPopupBackground activeBackgroundMode() const {
         return backgroundModeForPage(currentPage());
     }
 
-    bool frostedBackgroundActive() const {
-        return frostedBackgroundActiveForPage(currentPage());
-    }
-
-    bool dynamicBackgroundEnabled() const {
-        return dynamicBackgroundEnabledForPage(currentPage());
+    bool materialBackgroundActive() const {
+        return materialBackgroundActiveForPage(currentPage());
     }
 
     bool backdropTextContrastEnabledForPage(PopupPage page) const {
-        // 媒体卡片与每日一言/快捷启动卡片共用同一个动态文字颜色开关。
-        return frostedBackgroundActiveForPage(page) && autoTextContrast;
+        // 媒体卡片、每日一言/快捷启动卡片与三种材质/纯色/凝光共用同一个动态文字颜色开关。
+        (void)page;
+        return autoTextContrast;
     }
 
     bool hasBackdropTextContrastForPage(PopupPage page) const {
-        return backdropTextContrastEnabledForPage(page) && backdrop.hasContrastReady();
+        if (!backdropTextContrastEnabledForPage(page))
+            return false;
+        return !materialBackgroundActiveForPage(page) || backdrop.hasContrastReady();
+    }
+
+    D2D1_COLOR_F solidCardFillForPage(PopupPage page) const {
+        const auto& p = fluent::palette(fluent::ThemeTarget::Window);
+        if (albumColorFollowActiveForPage(page))
+            return colorFromRef(media.dominantColor, 1.0f);
+        if (floatingCardBackgroundColorCustomized)
+            return fluent::toD2D(floatingCardBackgroundColor);
+        return p.windowBg;
     }
 
     D2D1_COLOR_F cardFillForPage(PopupPage page) const {
         const auto& p = fluent::palette(fluent::ThemeTarget::Window);
-        // 纯色卡片使用窗口底色，媒体页与快捷启动页保持一致。
-        if (!frostedBackgroundActiveForPage(page))
+        const MediaPopupBackground mode = backgroundModeForPage(page);
+        if (mode == MediaPopupBackground::Solid)
+            return solidCardFillForPage(page);
+        if (mode == MediaPopupBackground::AlbumGlow)
             return p.windowBg;
-        const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
-        // 两个页面使用一致的有色底层，压低背景局部亮斑，保留磨砂和专辑配色。
-        const float tintAlpha = dark ? 0.24f : 0.32f;
-        D2D1_COLOR_F cardFill = !dynamicBackgroundEnabledForPage(page) &&
-                                      floatingCardBackgroundColorCustomized
-                                  ? fluent::toD2D(floatingCardBackgroundColor)
-                                  : p.cardFillSolid;
-        cardFill.a = tintAlpha;
-        return cardFill;
+        return card_style::materialTint(mode, fluent::isDarkMode(fluent::ThemeTarget::Window));
     }
 
-    void releaseDynamicBackgroundResources() {
-        backdrop.releaseDynamicBackground();
+    D2D1_COLOR_F cardStrokeForPage(PopupPage page) const {
+        const auto& p = fluent::palette(fluent::ThemeTarget::Window);
+        return backgroundModeForPage(page) == MediaPopupBackground::Solid ? p.controlStroke
+                                                                          : p.cardStroke;
     }
 
     void resetBackdropTextColors() {
@@ -614,31 +627,8 @@ struct MediaPopup::Impl {
             brushDisabled->SetColor(p.disabled);
     }
 
-    void applyBackdropTextContrastForPage(float luminance, PopupPage page) {
-        if (!backdropTextContrastEnabledForPage(page)) {
-            resetBackdropTextColors();
-            return;
-        }
-        // 自动对比度同时考虑磨砂上的底色，避免加深背景后仍按原截图选黑字。
-        auto applyTint = [&luminance](D2D1_COLOR_F tint) {
-            const float alpha = std::clamp(tint.a, 0.0f, 1.0f);
-            if (alpha <= 0.0f)
-                return;
-            const uint8_t tintPixel[] = {
-                static_cast<uint8_t>(std::lround(std::clamp(tint.b, 0.0f, 1.0f) * 255.0f)),
-                static_cast<uint8_t>(std::lround(std::clamp(tint.g, 0.0f, 1.0f) * 255.0f)),
-                static_cast<uint8_t>(std::lround(std::clamp(tint.r, 0.0f, 1.0f) * 255.0f)), 255};
-            const float baseRoot = std::sqrt(std::clamp(luminance, 0.0f, 1.0f));
-            const float tintRoot =
-                std::sqrt(std::clamp(backdropLuminance(tintPixel, 1, 1), 0.0f, 1.0f));
-            const float blendedRoot = baseRoot * (1.0f - alpha) + tintRoot * alpha;
-            luminance = blendedRoot * blendedRoot;
-        };
-        applyTint(cardFillForPage(page));
-        if (dynamicBackgroundEnabledForPage(page))
-            applyTint(colorFromRef(media.dominantColor, kAlbumTintAlpha));
-        constexpr float kBlackTextLuminanceThreshold = 0.32f;
-        const bool useBlack = luminance >= kBlackTextLuminanceThreshold;
+    void applyTextContrastLuminance(float luminance) {
+        const bool useBlack = card_style::usesBlackText(luminance);
         const D2D1_COLOR_F text = useBlack ? D2D1::ColorF(D2D1::ColorF::Black)
                                             : D2D1::ColorF(D2D1::ColorF::White);
         const D2D1_COLOR_F secondary =
@@ -655,8 +645,74 @@ struct MediaPopup::Impl {
             brushDisabled->SetColor(disabled);
     }
 
-    void applyBackdropTextContrast(float luminance) {
-        applyBackdropTextContrastForPage(luminance, currentPage());
+    // 所有卡片背景都支持自动黑白字：纯色按实际填充色、凝光按底色+专辑光斑、
+    // 三种材质按抓屏亮度叠加背景着色与 Mica Alt 强调色。
+    void applyTextContrastForPage(PopupPage page) {
+        if (!backdropTextContrastEnabledForPage(page)) {
+            resetBackdropTextColors();
+            return;
+        }
+        const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
+        const MediaPopupBackground mode = backgroundModeForPage(page);
+        float luminance = 0.0f;
+        if (card_style::isMaterialBackground(mode)) {
+            if (!backdrop.hasContrastReady()) {
+                resetBackdropTextColors();
+                return;
+            }
+            luminance = card_style::materialLuminance(backdrop.lastLuminance(), mode, dark);
+        } else if (mode == MediaPopupBackground::Solid) {
+            luminance = card_style::colorLuminance(solidCardFillForPage(page));
+        } else {
+            const AlbumPalette palette =
+                media.hasDominantColor ? media.albumPalette
+                                       : deriveAlbumPalette(fluent::accentColor());
+            luminance = card_style::albumGlowLuminance(palette, !dark);
+        }
+        applyTextContrastLuminance(luminance);
+    }
+
+    void applyTextContrast() { applyTextContrastForPage(currentPage()); }
+
+    void syncCaptureExclusion() {
+        if (!hwnd)
+            return;
+        const bool want = card_style::isMaterialBackground(backgroundMode);
+        if (want == captureExcluded)
+            return;
+        if (want) {
+            captureExcluded =
+                SetWindowDisplayAffinity(hwnd, 0x00000011 /* WDA_EXCLUDEFROMCAPTURE */) != FALSE;
+            // 可见状态下切入材质模式：等一帧让 DWM 应用排除，避免本次抓屏把卡片自身拍进去。
+            if (captureExcluded && IsWindowVisible(hwnd))
+                DwmFlush();
+        } else {
+            if (captureExcluded)
+                SetWindowDisplayAffinity(hwnd, 0);
+            captureExcluded = false;
+        }
+    }
+
+    void clearCaptureExclusionForHide() {
+        if (captureExcluded && hwnd) {
+            // 先清抓屏排除再隐藏窗口，否则 WDA 生效时隐藏会让 DWM 在原位置残留灰色占位块。
+            SetWindowDisplayAffinity(hwnd, 0);
+            captureExcluded = false;
+        }
+    }
+
+    void updateBackdropTimer() {
+        if (!hwnd)
+            return;
+        const bool run = visibility.visible() && !visibility.animating() && enabled &&
+                         materialBackgroundActive() && captureExcluded;
+        if (run == backdropTimerRunning)
+            return;
+        backdropTimerRunning = run;
+        if (run)
+            SetTimer(hwnd, kBackdropTimer, kBackdropRefreshMs, nullptr);
+        else
+            KillTimer(hwnd, kBackdropTimer);
     }
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
@@ -725,6 +781,8 @@ struct MediaPopup::Impl {
         KillTimer(hwnd, kCategoryTimer);
         KillTimer(hwnd, kCopyFeedbackTimer);
         KillTimer(hwnd, kAlbumGlowTimer);
+        KillTimer(hwnd, kBackdropTimer);
+        backdropTimerRunning = false;
         KillTimer(hwnd, kSongOverlayTimer);
         stopPanelScrollFrames();
         KillTimer(hwnd, kLyricFollowTimer);
@@ -922,7 +980,7 @@ struct MediaPopup::Impl {
         if (brushBackground) {
             const auto& p = fluent::palette(fluent::ThemeTarget::Window);
             brushBackground->SetColor(cardFillForPage(currentPage()));
-            brushStroke->SetColor(frostedBackgroundActive() ? p.cardStroke : p.controlStroke);
+            brushStroke->SetColor(cardStrokeForPage(currentPage()));
             resetBackdropTextColors();
             brushProgressTrack->SetColor(p.separator);
             brushControl->SetColor(p.controlFill);
@@ -933,8 +991,7 @@ struct MediaPopup::Impl {
             brushAccent->SetColor(p.accent);
             brushAccentHover->SetColor(p.accentHover);
             brushTextOnAccent->SetColor(p.textOnAccent);
-            if (backdrop.hasContrastReady())
-                applyBackdropTextContrast(backdrop.lastLuminance());
+            applyTextContrastForPage(currentPage());
             themeDirty = false;
             return true;
         }
@@ -946,9 +1003,7 @@ struct MediaPopup::Impl {
         const auto& p = fluent::palette(fluent::ThemeTarget::Window);
         const D2D1_COLOR_F cardFill = cardFillForPage(currentPage());
         if (FAILED(rt->CreateSolidColorBrush(cardFill, &brushBackground)) ||
-            FAILED(rt->CreateSolidColorBrush(frostedBackgroundActive() ? p.cardStroke
-                                                                      : p.controlStroke,
-                                             &brushStroke)) ||
+            FAILED(rt->CreateSolidColorBrush(cardStrokeForPage(currentPage()), &brushStroke)) ||
             FAILED(rt->CreateSolidColorBrush(p.text, &brushText)) ||
             FAILED(rt->CreateSolidColorBrush(p.textSecondary, &brushSecondary)) ||
             FAILED(rt->CreateSolidColorBrush(p.disabled, &brushDisabled)) ||
@@ -986,8 +1041,7 @@ struct MediaPopup::Impl {
             return false;
         }
 
-        if (backdrop.hasContrastReady())
-            applyBackdropTextContrast(backdrop.lastLuminance());
+        applyTextContrastForPage(currentPage());
         themeDirty = false;
         return true;
     }
@@ -1085,7 +1139,7 @@ struct MediaPopup::Impl {
         }
 
         // 歌曲标题、艺术家和每日一言滚动时，左右各 8 DIP 逐渐淡出；
-        // 使用图层透明度遮罩，不会用固定颜色覆盖磨砂背景。两类文本的区域宽度不同，
+        // 使用图层透明度遮罩，不会用固定颜色覆盖卡片材质背景。两类文本的区域宽度不同，
         // 因此分别创建渐变画刷，避免每日一言使用歌曲信息的渐变比例。
         auto createTextEdgeFade = [&](float left, float right,
                                       Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush>& out) {
@@ -1126,30 +1180,18 @@ struct MediaPopup::Impl {
         return true;
     }
 
-    bool createDynamicBackgroundResources(bool enabled) {
-        if (!enabled)
-            return false;
-        auto* rt = renderer.renderTarget();
-        if (!rt)
-            return false;
-
-        const COLORREF color = media.hasDominantColor ? media.dominantColor
-                                                       : fluent::accentColor();
-        return backdrop.ensureDynamicTintBrush(rt, colorFromRef(color, kAlbumTintAlpha));
-    }
-
-    bool createDynamicBackgroundResources() {
-        return createDynamicBackgroundResources(dynamicBackgroundEnabled());
-    }
-
     bool captureBackdrop(bool force = false) {
+        const MediaPopupBackground mode = activeBackgroundMode();
+        if (!card_style::isMaterialBackground(mode))
+            return true;
         if (backdrop.needsRecapture(categoryTransition.active()))
             resetBackdropTextColors();
         const bool ok = backdrop.capture(
             hwnd, anchor, popupCardScreenRect(), dpi, renderer.renderTarget(),
-            categoryTransition.active(), frostedBackgroundActive(), force);
-        if (ok && frostedBackgroundActive() && backdrop.hasContrastReady())
-            applyBackdropTextContrast(backdrop.lastLuminance());
+            categoryTransition.active(), true, force, captureExcluded,
+            card_style::blurSigmaDip(mode));
+        if (ok && backdrop.hasContrastReady())
+            applyTextContrastForPage(currentPage());
         return ok;
     }
 
@@ -2424,29 +2466,33 @@ struct MediaPopup::Impl {
         D2D1_COLOR_F previousFill{};
         if (brushBackground)
             previousFill = brushBackground->GetColor();
-        if (brushBackground)
-            brushBackground->SetColor(cardFillForPage(page));
-        backdrop.drawBackdrop(rt, w, h, frostedBackgroundActiveForPage(page), useCachedLayer);
+        const MediaPopupBackground mode = backgroundModeForPage(page);
+        const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
+        const bool materialMode = card_style::isMaterialBackground(mode);
+        const bool materialReady = materialMode && backdrop.hasBackdrop();
+        if (brushBackground) {
+            brushBackground->SetColor(
+                materialMode && !materialReady
+                    ? fluent::palette(fluent::ThemeTarget::Window).cardFillSolid
+                    : cardFillForPage(page));
+        }
+        backdrop.drawBackdrop(rt, w, h, materialReady, useCachedLayer);
 
         const auto card = D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h),
                                              kPopupCornerDip, kPopupCornerDip);
         rt->FillRoundedRectangle(card, brushBackground.Get());
-        backdrop.drawDynamicTint(rt, w, h, kPopupCornerDip, dynamicBackgroundEnabledForPage(page));
+        if (materialReady && card_style::materialAccentAlpha(mode, dark) > 0.0f &&
+            brushBackground) {
+            brushBackground->SetColor(card_style::materialAccentTint(mode, dark));
+            rt->FillRoundedRectangle(card, brushBackground.Get());
+        }
         if (albumGlowActiveForPage(page))
             drawAlbumGlow(rt, card);
-        // 描边放在表面以内，避免外半像素被裁切。
-        const float inset = 0.5f / scale();
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(inset, inset, w - inset, h - inset),
-            kPopupCornerDip, kPopupCornerDip), brushStroke.Get(), 1.0f / scale());
+        // 卡片外缘不画描边：与资源浮窗统一为“无外描边 + 根阴影”。
 
         // 页面切换不再重建画笔；目标页的文字对比色要在主表面接管前
         // 由当前页面显式恢复，避免复用上一页画笔颜色。
-        if (hasBackdropTextContrastForPage(page)) {
-            applyBackdropTextContrastForPage(backdrop.lastLuminance(), page);
-        } else {
-            resetBackdropTextColors();
-        }
+        applyTextContrastForPage(page);
 
         if (brushBackground)
             brushBackground->SetColor(previousFill);
@@ -2467,11 +2513,7 @@ struct MediaPopup::Impl {
         if (brushDisabled)
             previousDisabled = brushDisabled->GetColor();
 
-        if (hasBackdropTextContrastForPage(page)) {
-            applyBackdropTextContrastForPage(backdrop.lastLuminance(), page);
-        } else {
-            resetBackdropTextColors();
-        }
+        applyTextContrastForPage(page);
 
         // 内容层随卡片横向移动。内容不经过外层几何裁剪：各元素均够不到圆角
         // 区，新页卡片背景自身已是圆角绘制（模糊图有内层裁剪），与主表面稳态
@@ -2945,22 +2987,15 @@ struct MediaPopup::Impl {
         if (!createPageResources(needsMedia, needsIdle))
             return false;
         const auto resourcesReady = runtime_log::uiTimeMs();
-        const bool categoryTransitionNeedsDynamicBackground =
-            categoryTransition.active() &&
-            (dynamicBackgroundEnabledForPage(categorySnapshot.from) ||
-             dynamicBackgroundEnabledForPage(currentPage()));
-        if (categoryTransitionNeedsDynamicBackground)
-            createDynamicBackgroundResources(true);
-        else if (dynamicBackgroundEnabled())
-            createDynamicBackgroundResources();
         const bool categoryTransitionNeedsBackdrop =
-            categoryTransition.active() && (frostedBackgroundActiveForPage(categorySnapshot.from) ||
-                                            frostedBackgroundActiveForPage(currentPage()));
+            categoryTransition.active() &&
+            (materialBackgroundActiveForPage(categorySnapshot.from) ||
+             materialBackgroundActiveForPage(currentPage()));
         const bool prewarmBackdrop =
-            !visibility.visible() && (frostedBackgroundActiveForPage(PopupPage::Media) ||
-                                      frostedBackgroundActiveForPage(PopupPage::Idle));
-        if (frostedBackgroundActive() || categoryTransitionNeedsBackdrop || prewarmBackdrop)
-            captureBackdrop(!frostedBackgroundActive() &&
+            !visibility.visible() && (materialBackgroundActiveForPage(PopupPage::Media) ||
+                                      materialBackgroundActiveForPage(PopupPage::Idle));
+        if (materialBackgroundActive() || categoryTransitionNeedsBackdrop || prewarmBackdrop)
+            captureBackdrop(!materialBackgroundActive() &&
                             (categoryTransitionNeedsBackdrop || prewarmBackdrop));
         const auto backdropReady = runtime_log::uiTimeMs();
         if (needsMedia) {
@@ -3194,8 +3229,13 @@ struct MediaPopup::Impl {
         const int popupH = static_cast<int>(std::lround(popupHeightDip() * s));
         const int padding = shadowPaddingPx();
         const int gap = static_cast<int>(std::lround(kPopupGapDip * s));
+        // 卡片与工作区四边保留安全边距，避免贴屏幕边缘或任务栏。
+        const int edge = static_cast<int>(std::lround(12.0f * s));
 
-        HMONITOR monitor = MonitorFromRect(&anchorRect, MONITOR_DEFAULTTONEAREST);
+        const bool unifiedAnchored = hasUnifiedAnchorPoint;
+        HMONITOR monitor = unifiedAnchored
+                               ? MonitorFromPoint(unifiedAnchorPoint, MONITOR_DEFAULTTONEAREST)
+                               : MonitorFromRect(&anchorRect, MONITOR_DEFAULTTONEAREST);
         MONITORINFO info{};
         info.cbSize = sizeof(info);
         if (!GetMonitorInfoW(monitor, &info))
@@ -3225,20 +3265,31 @@ struct MediaPopup::Impl {
             const int monitorCenterX = (info.rcMonitor.left + info.rcMonitor.right) / 2;
             popupOnRightOfAnchor = (anchorRect.left + anchorRect.right) / 2 < monitorCenterX;
 
-            x = popupOnRightOfAnchor ? anchorRect.right + gap
-                                     : anchorRect.left - gap - popupW;
-            const int anchorCenterY = (anchorRect.top + anchorRect.bottom) / 2;
-            y = anchorCenterY - popupH / 2;
-            y = std::clamp(y, workTop, std::max(workTop, workBottom - popupH));
+            if (unifiedAnchored) {
+                const POINT centered = popup_placement::centerOnPoint(
+                    unifiedAnchorPoint, work, SIZE{popupW, popupH}, edge);
+                x = centered.x;
+                y = centered.y;
+            } else {
+                x = popupOnRightOfAnchor ? anchorRect.right + gap
+                                         : anchorRect.left - gap - popupW;
+                const int anchorCenterY = (anchorRect.top + anchorRect.bottom) / 2;
+                y = anchorCenterY - popupH / 2;
+                const int minY = workTop + edge;
+                const int maxY = std::max(minY, workBottom - edge - popupH);
+                y = std::clamp(y, minY, maxY);
 
-            if (popupOnRightOfAnchor && x + popupW > workRight) {
-                popupOnRightOfAnchor = false;
-                x = anchorRect.left - gap - popupW;
-            } else if (!popupOnRightOfAnchor && x < workLeft) {
-                popupOnRightOfAnchor = true;
-                x = anchorRect.right + gap;
+                if (popupOnRightOfAnchor && x + popupW > workRight - edge) {
+                    popupOnRightOfAnchor = false;
+                    x = anchorRect.left - gap - popupW;
+                } else if (!popupOnRightOfAnchor && x < workLeft + edge) {
+                    popupOnRightOfAnchor = true;
+                    x = anchorRect.right + gap;
+                }
+                const int minX = workLeft + edge;
+                const int maxX = std::max(minX, workRight - edge - popupW);
+                x = std::clamp(x, minX, maxX);
             }
-            x = std::clamp(x, workLeft, std::max(workLeft, workRight - popupW));
 
             // 靠任务栏一侧停在任务栏外沿（自动隐藏时退回歌词宿主边缘），避免阴影
             // 余量把承载窗口伸入任务栏内部，导致滑出动画压在任务栏歌词上方。
@@ -3260,23 +3311,34 @@ struct MediaPopup::Impl {
                 travel = clipRight - x;
             }
         } else {
-            const int anchorCenterX = (anchorRect.left + anchorRect.right) / 2;
-            x = anchorCenterX - popupW / 2;
-            x = std::clamp(x, workLeft, std::max(workLeft, workRight - popupW));
-
             const int monitorCenterY = (info.rcMonitor.top + info.rcMonitor.bottom) / 2;
             placedAbove = anchorRect.top >= workBottom ||
                           (anchorRect.bottom > workTop && anchorRect.top < workBottom &&
                            (anchorRect.top + anchorRect.bottom) / 2 >= monitorCenterY);
-            y = placedAbove ? anchorRect.top - gap - popupH : anchorRect.bottom + gap;
-            if (placedAbove && y < workTop) {
-                placedAbove = false;
-                y = anchorRect.bottom + gap;
-            } else if (!placedAbove && y + popupH > workBottom) {
-                placedAbove = true;
-                y = anchorRect.top - gap - popupH;
+            if (unifiedAnchored) {
+                const POINT centered = popup_placement::centerOnPoint(
+                    unifiedAnchorPoint, work, SIZE{popupW, popupH}, edge);
+                x = centered.x;
+                y = centered.y;
+            } else {
+                const int minX = workLeft + edge;
+                const int maxX = std::max(minX, workRight - edge - popupW);
+                const int minY = workTop + edge;
+                const int maxY = std::max(minY, workBottom - edge - popupH);
+                const int anchorCenterX = (anchorRect.left + anchorRect.right) / 2;
+                x = anchorCenterX - popupW / 2;
+                x = std::clamp(x, minX, maxX);
+
+                y = placedAbove ? anchorRect.top - gap - popupH : anchorRect.bottom + gap;
+                if (placedAbove && y < minY) {
+                    placedAbove = false;
+                    y = anchorRect.bottom + gap;
+                } else if (!placedAbove && y + popupH > workBottom - edge) {
+                    placedAbove = true;
+                    y = anchorRect.top - gap - popupH;
+                }
+                y = std::clamp(y, minY, maxY);
             }
-            y = std::clamp(y, workTop, std::max(workTop, workBottom - popupH));
 
             // 承载窗口在靠任务栏一侧严格停在任务栏外沿（自动隐藏时停在歌词宿主边缘），
             // 不再把阴影余量外扩进任务栏内部；其余三侧仍保留完整阴影余量。
@@ -3318,7 +3380,7 @@ struct MediaPopup::Impl {
         if (!windowRectUnchanged) {
             SetWindowPos(hwnd, HWND_TOPMOST, winLeft, winTop, winW, winH,
                          SWP_NOACTIVATE | SWP_NOOWNERZORDER);
-            // 卡片位置或尺寸变化后，磨砂背景与文字对比度需要按新位置重新抓取。
+            // 卡片位置或尺寸变化后，材质背景与文字对比度需要按新位置重新抓取。
             backdrop.markDirty();
         }
     }
@@ -3805,6 +3867,7 @@ struct MediaPopup::Impl {
     void showPopup() {
         if (!hwnd || !enabled || !available)
             return;
+        suppressCloseReopen = false;
         const auto showStarted = runtime_log::uiTimeMs();
         const bool wasVisible = visibility.visible();
         if (visibility.closing()) {
@@ -3841,16 +3904,19 @@ struct MediaPopup::Impl {
         KillTimer(hwnd, kVolumePanelTimer);
         KillTimer(hwnd, kIdleQuickExpandTimer);
         KillTimer(hwnd, kAlbumGlowTimer);
+        KillTimer(hwnd, kBackdropTimer);
         albumGlowTimerRunning = false;
+        backdropTimerRunning = false;
         scrollTimerRunning = false;
         deferredRender = false;
         visibility.beginOpen();
         reposition();
+        syncCaptureExclusion();
         const auto positioned = runtime_log::uiTimeMs();
-        const bool canUseFrostedBackdropOnEitherPage =
-            frostedBackgroundActiveForPage(PopupPage::Media) ||
-            frostedBackgroundActiveForPage(PopupPage::Idle);
-        if (canUseFrostedBackdropOnEitherPage)
+        const bool canUseMaterialBackdropOnEitherPage =
+            materialBackgroundActiveForPage(PopupPage::Media) ||
+            materialBackgroundActiveForPage(PopupPage::Idle);
+        if (canUseMaterialBackdropOnEitherPage)
             backdrop.markDirty();
         if (!render()) {
             hideImmediate();
@@ -3876,6 +3942,7 @@ struct MediaPopup::Impl {
         renderer.commit();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         visibility.markVisible();
+        updateBackdropTimer();
         runtime_log::writef(L"[action][media-popup] shown trigger=%s",
                             opensOnHover() ? L"hover" : L"click");
         if (!wasVisible && onPanelOpened)
@@ -3906,7 +3973,9 @@ struct MediaPopup::Impl {
         KillTimer(hwnd, kVolumePanelTimer);
         KillTimer(hwnd, kIdleQuickExpandTimer);
         KillTimer(hwnd, kAlbumGlowTimer);
+        KillTimer(hwnd, kBackdropTimer);
         albumGlowTimerRunning = false;
+        backdropTimerRunning = false;
         scrollTimerRunning = false;
         deferredRender = false;
         visibility.beginClose();
@@ -3943,7 +4012,7 @@ struct MediaPopup::Impl {
         }
         KillTimer(hwnd, kHideTimer);
         trackMouseLeave();
-        if (visibility.closing())
+        if (visibility.closing() && !suppressCloseReopen)
             showPopup();
     }
 
@@ -3957,7 +4026,7 @@ struct MediaPopup::Impl {
         if (!hwnd)
             return;
         KillTimer(hwnd, kHideTimer);
-        if (visibility.closing() && opensOnHover()) {
+        if (visibility.closing() && opensOnHover() && !suppressCloseReopen) {
             showPopup();
             return;
         }
@@ -3984,6 +4053,7 @@ struct MediaPopup::Impl {
     }
 
     void hideImmediate() {
+        hasUnifiedAnchorPoint = false;
         idleScrollOffset = idleScrollView.offset();
         idleScrollView.stop();
         idleScrollView.setVisible(false);
@@ -3991,6 +4061,7 @@ struct MediaPopup::Impl {
             idleMode = false;
         idlePanelManual = false;
         visibility.hide();
+        suppressCloseReopen = false;
         stopCategoryTransition();
         stopQuickExpandTransition();
         stopVolumePanelTransition();
@@ -4024,6 +4095,7 @@ struct MediaPopup::Impl {
         if (!hwnd)
             return;
         killTimers();
+        clearCaptureExclusionForHide();
         ShowWindow(hwnd, SW_HIDE);
         resetRootVisual();
         renderer.commit();
@@ -4592,7 +4664,9 @@ struct MediaPopup::Impl {
                 }
             } else if (wp == kCloseTimer) {
                 KillTimer(hwnd, kCloseTimer);
-                if (visibility.closing() && !popupHover && (!anchorHover || !opensOnHover()))
+                if (visibility.closing() &&
+                    (suppressCloseReopen ||
+                     (!popupHover && (!anchorHover || !opensOnHover()))))
                     hideImmediate();
                 else if (visibility.closing())
                     showPopup();
@@ -4606,6 +4680,7 @@ struct MediaPopup::Impl {
                     }
                     updateScrollTimer(textAreaWidth(kPopupWidthDip));
                     updateAlbumGlowTimer();
+                    updateBackdropTimer();
                 }
             } else if (wp == kScrollTimer) {
                 if (visibility.animating() || !visibility.visible())
@@ -4638,6 +4713,15 @@ struct MediaPopup::Impl {
                 finishSongOverlay();
             } else if (wp == kLyricFollowTimer) {
                 resumeLyricFollow();
+            } else if (wp == kBackdropTimer) {
+                if (visibility.animating() || !visibility.visible() ||
+                    !materialBackgroundActive()) {
+                    KillTimer(hwnd, kBackdropTimer);
+                    backdropTimerRunning = false;
+                    return 0;
+                }
+                backdrop.markDirty();
+                renderOrDefer();
             } else if (wp == kAlbumGlowTimer) {
                 if (visibility.animating() || !visibility.visible()) {
                     KillTimer(hwnd, kAlbumGlowTimer);
@@ -4790,6 +4874,30 @@ void MediaPopup::destroy() {
     });
 }
 
+void MediaPopup::showNow(POINT anchorScreenPoint) {
+    enqueue([this, anchorScreenPoint]() {
+        if (!impl_ || !impl_->hwnd || !impl_->enabled || !impl_->available)
+            return;
+        impl_->hasUnifiedAnchorPoint = true;
+        impl_->unifiedAnchorPoint = anchorScreenPoint;
+        impl_->anchorHover = true;
+        impl_->popupHover = false;
+        impl_->showPopup();
+    });
+}
+
+void MediaPopup::hideAnimatedNow() {
+    enqueue([this]() {
+        if (!impl_ || !impl_->hwnd)
+            return;
+        impl_->anchorHover = false;
+        impl_->popupHover = false;
+        impl_->suppressCloseReopen = true;
+        if (impl_->visibility.visible() && !impl_->visibility.closing())
+            impl_->hideAnimated();
+    });
+}
+
 void MediaPopup::setControlCallback(std::function<void(MediaControl, uint64_t, int64_t)> cb) {
     enqueue([=, this]() mutable {
         impl_->onControl = std::move(cb);
@@ -4928,13 +5036,15 @@ void MediaPopup::setBackgroundMode(MediaPopupBackground mode) {
         if (impl_->backgroundMode == mode)
             return;
         impl_->backgroundMode = mode;
-        if (mode != MediaPopupBackground::Frosted)
-            impl_->releaseDynamicBackgroundResources();
-        // 卡片底色、描边与文字对比度由 createResources 原地更新画刷，不重建设备链；
-        // 切到磨砂时需要抓取背景。
-        impl_->themeDirty = true;
-        if (mode == MediaPopupBackground::Frosted)
+        impl_->syncCaptureExclusion();
+        if (card_style::isMaterialBackground(mode)) {
             impl_->backdrop.markDirty();
+        } else {
+            impl_->backdrop.releaseCaptureResources();
+        }
+        // 卡片底色、描边与文字对比度由 createResources 原地更新画刷，不重建设备链。
+        impl_->themeDirty = true;
+        impl_->updateBackdropTimer();
         if (!impl_->hwnd || !impl_->visibility.visible())
             return;
         impl_->renderOrDefer();
@@ -4948,7 +5058,7 @@ void MediaPopup::setBackgroundColor(COLORREF color, bool customized) {
             return;
         impl_->floatingCardBackgroundColor = color;
         impl_->floatingCardBackgroundColorCustomized = customized;
-        // 只影响磨砂卡片的底色画刷，原地更新即可。
+        // 纯色卡片底色与文字对比度需要原地更新。
         impl_->themeDirty = true;
         if (!impl_->hwnd || !impl_->visibility.visible())
             return;
@@ -4961,10 +5071,8 @@ void MediaPopup::setFollowAlbumBackground(bool on) {
         if (impl_->followAlbumBackground == on)
             return;
         impl_->followAlbumBackground = on;
-        if (!impl_->dynamicBackgroundEnabled())
-            impl_->releaseDynamicBackgroundResources();
-        else
-            impl_->backdrop.markDynamicBackgroundDirty();
+        // 纯色卡片使用专辑主色时需刷新填充色与文字对比度。
+        impl_->themeDirty = true;
         if (!impl_->hwnd || !impl_->visibility.visible())
             return;
         if (impl_->visibility.animating())
@@ -4979,9 +5087,7 @@ void MediaPopup::setAutoTextContrast(bool on) {
         if (impl_->autoTextContrast == on)
             return;
         impl_->autoTextContrast = on;
-        if (on)
-            impl_->backdrop.markDirty();
-        else
+        if (!on)
             impl_->resetBackdropTextColors();
         if (!impl_->hwnd || !impl_->visibility.visible())
             return;
@@ -5090,7 +5196,7 @@ void MediaPopup::setMedia(const OverlayMediaInfo& info, bool available,
         if (sourceChanged)
             impl_->sourceIconDirty = true;
         if (dominantColorChanged)
-            impl_->backdrop.markDynamicBackgroundDirty();
+            impl_->themeDirty = true;
         if (textChanged) {
             impl_->textDirty = true;
             impl_->titleScrollOffset = 0.0f;

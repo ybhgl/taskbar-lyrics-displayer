@@ -140,6 +140,9 @@ enum class Kind {
     CheckSquare,
     Unplug,
     Power,
+    // 资源监视设置项：磁盘驱动器、电池电量。
+    Drive,
+    Battery,
 };
 
 // 以 brush 的当前颜色绘制一个小型矢量图标；bounds 建议使用 16~20 DIP。

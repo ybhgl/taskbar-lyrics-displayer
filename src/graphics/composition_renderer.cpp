@@ -506,7 +506,8 @@ bool CompositionRenderer::bindSurface(HWND hwnd, int width, int height, BindTimi
 }
 
 ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, int height,
-                                                          const RECT* updateRect) {
+                                                          const RECT* updateRect,
+                                                          bool exactPixelOffset) {
     const IDCompositionSurface* previous = surface_;
     if (!bindSurface(hwnd, width, height))
         return nullptr;
@@ -536,8 +537,19 @@ ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, 
     const float scale = static_cast<float>(dpi_) / 96.0f;
     prepareSurfaceContext(dc);
     // 偏移对应更新区域左上角；平移后调用方仍按整面表面坐标绘制。
-    dc->SetTransform(D2D1::Matrix3x2F::Translation((offset.x - update.left) / scale,
-                                                   (offset.y - update.top) / scale));
+    if (exactPixelOffset) {
+        // DWM 图集分配偏移会在相邻帧间变化（实测 1px 与 521px 交替）；按 DIP 平移再让
+        // D2D 乘 DPI 时，两套绝对坐标下文字基线吸附可能差 1px 导致文字上下弹动。
+        // 把 DPI 缩放放进矩阵，让整像素偏移直接进入平移项。
+        dc->SetDpi(96.0f, 96.0f);
+        dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale) *
+                         D2D1::Matrix3x2F::Translation(
+                             static_cast<float>(offset.x - update.left),
+                             static_cast<float>(offset.y - update.top)));
+    } else {
+        dc->SetTransform(D2D1::Matrix3x2F::Translation((offset.x - update.left) / scale,
+                                                       (offset.y - update.top) / scale));
+    }
     surfaceClipPushed_ = false;
     if (updateRect) {
         dc->PushAxisAlignedClip(D2D1::RectF(update.left / scale, update.top / scale,
@@ -1176,6 +1188,15 @@ bool CompositionRenderer::animateRoot(float fromX, float toX, float fromY, float
     if (opacityAnim)
         opacityAnim->Release();
     return SUCCEEDED(hr);
+}
+
+bool CompositionRenderer::clearRootContent() {
+    if (!dcomp_ || !visual_)
+        return false;
+    visual_->SetContent(nullptr);
+    if (rootShadow_.visual)
+        rootShadow_.visual->SetContent(nullptr);
+    return SUCCEEDED(dcomp_->Commit());
 }
 
 void CompositionRenderer::resetRoot() {

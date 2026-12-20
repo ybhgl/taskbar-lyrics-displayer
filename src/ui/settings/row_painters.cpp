@@ -413,7 +413,7 @@ void drawButton(fluent::FluentDialogSurface::Painter& painter, const RowPaintCon
         painter.strokeRoundRect(row.enabled ? p.cardStroke : p.disabled, previewRect, 1.0f,
                                 4.0f);
         if (format) {
-            painter.drawText(
+            painter.drawTrimmedText(
                 row.controlText, format,
                 D2D1::RectF(groupLeft + kPreviewSize + kPreviewGap, row.controlRect.top,
                             row.controlRect.right - 4.0f, row.controlRect.bottom),
@@ -421,10 +421,17 @@ void drawButton(fluent::FluentDialogSurface::Painter& painter, const RowPaintCon
         }
         return;
     }
-    painter.drawText(row.controlText, painter.textFormat(fluent::font_sizes::button, 400, true, true),
-                     D2D1::RectF(row.controlRect.left + 4.0f, row.controlRect.top,
-                                 row.controlRect.right - 4.0f, row.controlRect.bottom),
-                     textColor);
+    if (auto* format =
+            painter.textFormat(fluent::font_sizes::button, 400, true, true)) {
+        const D2D1_RECT_F textRect =
+            D2D1::RectF(row.controlRect.left + 4.0f, row.controlRect.top,
+                        row.controlRect.right - 4.0f, row.controlRect.bottom);
+        if (row.controlText.empty()) {
+            painter.drawText(row.controlText, format, textRect, textColor);
+        } else {
+            painter.drawTrimmedText(row.controlText, format, textRect, textColor);
+        }
+    }
 }
 
 void drawToggle(fluent::FluentDialogSurface::Painter& painter, const Row& row,

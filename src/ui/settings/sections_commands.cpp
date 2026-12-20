@@ -291,6 +291,48 @@ void SettingsSections::reorderDockResourceMetric(int metric, int targetIndex) {
         actions.onDockResourceReorder(metric, targetIndex);
 }
 
+void SettingsSections::setResourceBatterySelection(std::vector<std::wstring> batteries,
+                                                   std::vector<std::wstring> order) {
+    // 去重并保持菜单顺序完整：所有已勾选项必须出现在排序列表里。
+    const auto dedupe = [](std::vector<std::wstring>& ids) {
+        std::vector<std::wstring> unique;
+        for (auto& id : ids) {
+            if (!id.empty() && std::find(unique.begin(), unique.end(), id) == unique.end())
+                unique.push_back(std::move(id));
+        }
+        ids = std::move(unique);
+    };
+    dedupe(batteries);
+    dedupe(order);
+    if (order.empty())
+        order = batteries;
+    for (const auto& id : batteries) {
+        if (std::find(order.begin(), order.end(), id) == order.end())
+            order.push_back(id);
+    }
+    // 已勾选集合按菜单顺序重排，保证任务栏/悬停/详情显示顺序与排序结果一致。
+    std::vector<std::wstring> orderedSelected;
+    orderedSelected.reserve(batteries.size());
+    for (const auto& id : order) {
+        if (std::find(batteries.begin(), batteries.end(), id) != batteries.end())
+            orderedSelected.push_back(id);
+    }
+    for (const auto& id : batteries) {
+        if (std::find(orderedSelected.begin(), orderedSelected.end(), id) ==
+            orderedSelected.end())
+            orderedSelected.push_back(id);
+    }
+    batteries = std::move(orderedSelected);
+    auto& selection = state.resourceHardwareSelection;
+    if (selection.batteries == batteries && selection.batteryOrder == order)
+        return;
+    selection.batteries = std::move(batteries);
+    selection.batteryOrder = std::move(order);
+    updateImmersiveRowsEnabled();
+    if (actions.onResourceBatterySelectionChanged)
+        actions.onResourceBatterySelectionChanged(selection.batteries, selection.batteryOrder);
+}
+
 // 操作前后比较全部开关，连带改变既包括本地互斥规则，也包括应用层同步回来的约束结果。
 void SettingsSections::onCommand(int id, int option) {
     const Row* source = findRow(id);
@@ -696,8 +738,80 @@ void SettingsSections::handleCommand(int id, int option) {
             updateImmersiveRowsEnabled();
             if (actions.onDockResourceCpuFrequency)
                 actions.onDockResourceCpuFrequency(state.dockResourceCpuFrequency);
+        } else if (option == kDockResourceMetricDisk) {
+            state.dockResourceDiskUsage = !state.dockResourceDiskUsage;
+            updateImmersiveRowsEnabled();
+            if (actions.onDockResourceDiskUsage)
+                actions.onDockResourceDiskUsage(state.dockResourceDiskUsage);
+        } else if (option == kDockResourceMetricBattery) {
+            state.dockResourceBatteryUsage = !state.dockResourceBatteryUsage;
+            updateImmersiveRowsEnabled();
+            if (actions.onDockResourceBatteryUsage)
+                actions.onDockResourceBatteryUsage(state.dockResourceBatteryUsage);
         }
         break;
+    case kIdResourceHardwareGpu:
+    case kIdResourceHardwareNetwork:
+    case kIdResourceHardwareDisk:
+    case kIdResourceHardwareBattery: {
+        if (option < 0)
+            break;
+        ResourceHardwareKind kind = ResourceHardwareKind::Gpu;
+        const std::vector<ResourceHardwareOption>* options = nullptr;
+        switch (id) {
+        case kIdResourceHardwareGpu:
+            kind = ResourceHardwareKind::Gpu;
+            options = &state.resourceHardwareCatalog.gpus;
+            break;
+        case kIdResourceHardwareNetwork:
+            kind = ResourceHardwareKind::Network;
+            options = &state.resourceHardwareCatalog.networks;
+            break;
+        case kIdResourceHardwareDisk:
+            kind = ResourceHardwareKind::Disk;
+            options = &state.resourceHardwareCatalog.disks;
+            break;
+        case kIdResourceHardwareBattery:
+            kind = ResourceHardwareKind::Battery;
+            options = &state.resourceHardwareCatalog.batteries;
+            break;
+        default:
+            break;
+        }
+        std::wstring hardwareId;
+        if (option > 0) {
+            if (!options || static_cast<size_t>(option - 1) >= options->size())
+                break;
+            hardwareId = (*options)[static_cast<size_t>(option - 1)].id;
+        }
+        if (kind == ResourceHardwareKind::Battery) {
+            std::vector<std::wstring> batteries;
+            std::vector<std::wstring> order = state.resourceHardwareSelection.batteryOrder;
+            if (!hardwareId.empty())
+                batteries.push_back(hardwareId);
+            if (order.empty())
+                order = batteries;
+            setResourceBatterySelection(std::move(batteries), std::move(order));
+            break;
+        }
+        switch (kind) {
+        case ResourceHardwareKind::Gpu:
+            state.resourceHardwareSelection.gpu = hardwareId;
+            break;
+        case ResourceHardwareKind::Network:
+            state.resourceHardwareSelection.network = hardwareId;
+            break;
+        case ResourceHardwareKind::Disk:
+            state.resourceHardwareSelection.disk = hardwareId;
+            break;
+        case ResourceHardwareKind::Battery:
+            break;
+        }
+        updateImmersiveRowsEnabled();
+        if (actions.onResourceHardwareChanged)
+            actions.onResourceHardwareChanged(kind, hardwareId);
+        break;
+    }
     case kIdDockResourcePlacement:
         state.dockResourcePlacement = std::clamp(row->selected, 0, 1);
         if (actions.onDockResourcePlacement)
@@ -714,6 +828,12 @@ void SettingsSections::handleCommand(int id, int option) {
         state.dockResourceHideLabels = row->checked;
         if (actions.onDockResourceHideLabels)
             actions.onDockResourceHideLabels(row->checked);
+        break;
+    case kIdResourcePublicNetworkProbe:
+        row->checked = !row->checked;
+        state.resourcePublicNetworkProbe = row->checked;
+        if (actions.onResourcePublicNetworkProbe)
+            actions.onResourcePublicNetworkProbe(row->checked);
         break;
     case kIdTaskbarBackground:
         state.taskbarBackground = row->selected;
