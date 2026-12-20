@@ -3359,8 +3359,8 @@ SettingsActions App::buildSettingsActions() {
     act.onOpenDocs = [this] { openDocsPage(); };
     act.onOpenOnboarding = [this] { showOnboarding(); };
     act.onOpenFeedback = [] {
-        ShellExecuteW(nullptr, L"open", L"https://www.taskbar-lyrics.top/feedback.html", nullptr,
-                      nullptr, SW_SHOWNORMAL);
+        ShellExecuteW(nullptr, L"open", app_info::kFeedbackPageUrl, nullptr, nullptr,
+                      SW_SHOWNORMAL);
     };
     act.onOpenAbout = [this] { showAbout(); };
     act.onIdleTextEnabled = [this](bool on) { idle_.applyIdleTextEnabled(on); };

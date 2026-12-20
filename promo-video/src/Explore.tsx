@@ -54,6 +54,6 @@ export const Explore = () => {
     <div style={{position: 'absolute', top: 885, width: '100%', textAlign: 'center', color: '#7290a1', fontSize: 26,
       opacity: interpolate(frame, [0, fps], [0, 1], {...clamp, easing: Easing.out(Easing.cubic)}),
     }}>打开设置，发现属于自己的使用方式。</div>
-    <Footer text="更多功能与使用说明 · www.taskbar-lyrics.top" />
+    <Footer text="更多功能与使用说明 · ybhgl.github.io/taskbar-lyrics-displayer" />
   </Scene>;
 };

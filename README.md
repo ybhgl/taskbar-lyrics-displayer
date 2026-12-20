@@ -16,19 +16,19 @@
       <img src="https://img.shields.io/badge/Dependencies-vcpkg-85EA2D" alt="vcpkg">
    </p>
    <p>
-      <a href="https://www.taskbar-lyrics.top">官方网站</a> ·
-      <a href="https://www.taskbar-lyrics.top/docs.html">文档中心</a> ·
+      <a href="https://ybhgl.github.io/taskbar-lyrics-displayer">官方网站</a> ·
+      <a href="https://ybhgl.github.io/taskbar-lyrics-displayer/docs.html">文档中心</a> ·
       <a href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest">GitHub 下载</a> ·
       <a href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases">更新日志</a> ·
-      <a href="https://www.taskbar-lyrics.top/feedback.html">问题反馈</a>
+      <a href="https://ybhgl.github.io/taskbar-lyrics-displayer/feedback.html">问题反馈</a>
    </p>
    <p align="center">
-      <a href="https://www.taskbar-lyrics.top/#product-video"><img src="asset/social-preview.png" width="100%" alt="点击观看任务栏歌词产品介绍视频"></a>
+      <a href="https://ybhgl.github.io/taskbar-lyrics-displayer/#product-video"><img src="asset/social-preview.png" width="100%" alt="点击观看任务栏歌词产品介绍视频"></a>
    </p>
    <p>
-      <a href="https://www.taskbar-lyrics.top/#product-video">▶ 观看产品介绍视频</a> ·
+      <a href="https://ybhgl.github.io/taskbar-lyrics-displayer/#product-video">▶ 观看产品介绍视频</a> ·
       <a href="asset/taskbar-lyrics-promo.mp4">视频文件</a> ·
-      <a href="https://www.taskbar-lyrics.top/showcase.html">截图与功能示例</a>
+      <a href="https://ybhgl.github.io/taskbar-lyrics-displayer/showcase.html">截图与功能示例</a>
    </p>
 </div>
 
@@ -83,7 +83,7 @@
 - **SMTC 适配结构**：QQ 音乐和网易云音乐分别处理专属时间线；汽水音乐、Spotify 与椒盐音乐复用离散采样适配器，各实例独立维护进度状态；酷狗音乐在离散采样适配器之上处理插件进度在切歌与拖动后的过渡。公共层负责会话监听、来源选择和控制转发
 - **SMTC 独立子进程**：全部 Windows.Media.Control 调用（会话选择、事件监听、播放信息与封面读取、控制命令）运行在同一可执行文件以 `--smtc-host` 参数启动的子进程中，主进程只通过管道消息接收快照并转发控制命令，系统媒体组件异常不会让主程序崩溃。子进程意外退出后按 1 秒起、最长 30 秒的退避间隔自动重启，期间保留最后一份播放快照；子进程放在作业对象中，随主程序退出一起结束，因此任务管理器中会看到两个 `WindowsTaskbarLyrics.exe` 进程
 - **任务栏承载结构**：内嵌模式和沉浸模式使用任务栏宿主窗口；沉浸模式覆盖当前任务栏客户区，Dock 模式则切换为 Shell 管理的独立 AppBar，通过 Windows AppBar 协议协商顶部或底部工作区
-- **资源监控**：Dock 模式及开启资源监视的内嵌模式通过独立采样线程获取系统 CPU、内存、已连接网络接口的上行/下行速率、GPU 使用率和 CPU 当前频率；6 项指标均可独立开关，全部关闭时停止后台采样并折叠占位，超出一页时在资源区滚轮翻页查看；UI 只读取最近一次快照，不在绘制线程执行系统查询
+- **资源监控**：Dock 模式及开启资源监视的内嵌模式通过独立采样线程获取系统 CPU、内存、已连接网络接口的上行/下行速率、GPU 使用率、CPU 当前频率、磁盘使用率与电池电量；8 项指标均可独立开关，全部关闭时停止后台采样并折叠占位，超出一页时在资源区滚轮翻页查看；UI 只读取最近一次快照，不在绘制线程执行系统查询
 
 ### 歌词与来源读取顺序
 
@@ -155,7 +155,7 @@ git push origin v2.7.0
 
 ## 使用
 
-完整的使用说明、各项设置及其限制见网站的[文档中心](https://www.taskbar-lyrics.top/docs.html)。软件运行后，也可以右键托盘图标进入「设置…」，点击设置窗口左下角的「文档中心」直接打开。
+完整的使用说明、各项设置及其限制见网站的[文档中心](https://ybhgl.github.io/taskbar-lyrics-displayer/docs.html)。软件运行后，也可以右键托盘图标进入「设置…」，点击设置窗口左下角的「文档中心」直接打开。
 
 ## 网易云音乐适配
 

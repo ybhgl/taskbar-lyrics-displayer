@@ -462,7 +462,7 @@ TEST_CASE("resource_monitor.zero_metrics_layout_and_settings_guard") {
     EXPECT_NEAR(dockEmpty.resourceWidth, 0.0, 1e-4);
     EXPECT_NEAR(dockEmpty.spectrumRight, 1920.0 - 8.0, 1e-4);
 
-    // 开启资源监视但通过多选浮窗取消全部 6 项指标：入口按钮仍可点击（不锁死），纯样式项置灰且给出明确提示
+    // 开启资源监视但通过多选浮窗取消全部指标：入口按钮仍可点击（不锁死），纯样式项置灰且给出明确提示
     SettingsSections sections;
     sections.state.taskbarViewMode = 0;
     sections.state.embeddedResourceMonitor = true;

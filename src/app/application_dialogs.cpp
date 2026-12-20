@@ -1680,8 +1680,7 @@ void App::onDialogClosed(DialogKind kind) {
 }
 
 void App::openDocsPage() const {
-    ShellExecuteW(nullptr, L"open", L"https://www.taskbar-lyrics.top/docs.html", nullptr, nullptr,
-                  SW_SHOWNORMAL);
+    ShellExecuteW(nullptr, L"open", app_info::kDocsPageUrl, nullptr, nullptr, SW_SHOWNORMAL);
 }
 
 OnboardingState App::onboardingState() const {

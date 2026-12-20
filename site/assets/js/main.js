@@ -161,7 +161,7 @@ function ghCacheSet(key, data) {
 
 // 动态获取最新 Release 版本号（失败则保持隐藏，不影响页面）
 {
-  const cacheKey = 'gh-latest-release';
+  const cacheKey = 'gh-latest-release-ybhgl';
   const showVersion = data => {
     const span = document.getElementById('latestVersion');
     const wrap = document.getElementById('heroVersion');
@@ -175,7 +175,7 @@ function ghCacheSet(key, data) {
   if (cached) {
     showVersion(cached);
   } else {
-    fetch('https://api.github.com/repos/H0308/taskbar-lyrics-displayer/releases/latest')
+    fetch('https://api.github.com/repos/ybhgl/taskbar-lyrics-displayer/releases/latest')
       .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
       .then(data => { ghCacheSet(cacheKey, data); showVersion(data); })
       .catch(() => {});

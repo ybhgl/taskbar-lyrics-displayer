@@ -14,6 +14,10 @@ inline constexpr wchar_t kLatestReleasePage[] =
     L"https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest";
 inline constexpr char kLatestReleaseApi[] =
     "https://api.github.com/repos/ybhgl/taskbar-lyrics-displayer/releases/latest";
+inline constexpr wchar_t kDocsPageUrl[] =
+    L"https://ybhgl.github.io/taskbar-lyrics-displayer/docs.html";
+inline constexpr wchar_t kFeedbackPageUrl[] =
+    L"https://ybhgl.github.io/taskbar-lyrics-displayer/feedback.html";
 
 // 仅供上游更新服务接口兼容使用；本分支不提供 Gitee 更新源入口。
 inline constexpr wchar_t kGiteeLatestReleasePage[] =

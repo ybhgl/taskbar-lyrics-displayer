@@ -263,7 +263,7 @@ export const Closing = () => {
       <Interactive.Div name="项目介绍">{productIntroduction}</Interactive.Div>
     </div>
     <div style={{position: 'absolute', top: 870, width: '100%', textAlign: 'center'}}>
-      <Interactive.Div name="下载地址" style={{fontSize: 39, color: '#287fa9', fontWeight: 600}}>www.taskbar-lyrics.top</Interactive.Div>
+      <Interactive.Div name="下载地址" style={{fontSize: 39, color: '#287fa9', fontWeight: 600}}>ybhgl.github.io/taskbar-lyrics-displayer</Interactive.Div>
       <div style={{fontSize: 24, marginTop: 20, color: '#788e9d'}}>了解更多 · 获取下载</div>
     </div>
     <Footer text="音乐 / digital-lemonade" />

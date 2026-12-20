@@ -72,7 +72,7 @@ export const About = () => <Scene duration={6}>
         在「设置 → 识别播放器」开启。
       </Interactive.Div>
     </div>
-    <div style={{fontSize: 23, color: '#647e8f', marginTop: 28}}>在关于窗口查看版本与更新日志，选择 GitHub 或 Gitee 更新源。</div>
+    <div style={{fontSize: 23, color: '#647e8f', marginTop: 28}}>在关于窗口查看版本与更新日志，选择 GitHub 更新源。</div>
   </Surface>
-  <Footer text="最新支持列表与使用说明 · www.taskbar-lyrics.top" />
+  <Footer text="最新支持列表与使用说明 · ybhgl.github.io/taskbar-lyrics-displayer" />
 </Scene>;
