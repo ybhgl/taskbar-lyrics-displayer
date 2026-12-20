@@ -144,6 +144,7 @@ struct AppSettings {
     // 低电量提醒：独立于切歌弹窗的显示偏好，按设备保存阈值与是否启用。
     bool batteryAlertEnabled_ = false;
     int batteryAlertDurationSec_ = 4;
+    bool batteryAlertSkipFullscreen_ = true; // 前台有全屏应用时不弹出
     bool batteryAlertTop_ = false; // true 中上，false 中下（默认）
     bool batteryAlertFollowMouseMonitor_ = false;
     std::vector<battery_alert::DeviceRule> batteryAlertDevices_;

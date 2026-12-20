@@ -151,6 +151,7 @@ struct SettingsState {
     bool songToastPreviewAvailable = false;
     bool batteryAlertEnabled = false;    // 低电量提醒总开关
     int batteryAlertDurationSec = 4;     // 提醒弹窗停留秒数（1~10）
+    bool batteryAlertSkipFullscreen = true; // 前台有全屏应用时不弹出
     int batteryAlertPosition = 1;        // 0 中上 1 中下
     bool batteryAlertFollowMouseMonitor = false;
     std::wstring batteryAlertSummary;    // 「提醒设备与阈值」按钮摘要
@@ -329,9 +330,11 @@ struct SettingsActions {
     std::function<void()> onPreviewSongToast;
     std::function<void(bool)> onBatteryAlertEnabled;
     std::function<void(int)> onBatteryAlertDuration;
+    std::function<void(bool)> onBatteryAlertSkipFullscreen;
     std::function<void(int)> onBatteryAlertPosition;
     std::function<void(bool)> onBatteryAlertFollowMouseMonitor;
     std::function<void()> onEditBatteryAlertDevices;
+    std::function<void()> onPreviewBatteryAlert;
     std::function<void(fluent::ThemeMode)> onTaskbarTheme;
     std::function<void(fluent::ThemeMode)> onWindowTheme;
     std::function<void()> onPickFont;

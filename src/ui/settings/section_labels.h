@@ -183,10 +183,14 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Checklist;
     case kIdBatteryAlertDuration:
         return Kind::Duration;
+    case kIdBatteryAlertSkipFullscreen:
+        return Kind::Fullscreen;
     case kIdBatteryAlertMonitor:
         return Kind::Display;
     case kIdBatteryAlertPosition:
         return Kind::Position;
+    case kIdBatteryAlertPreview:
+        return Kind::PlayWindow;
     case kIdDockResourceSmallFont:
         return Kind::Compact;
     case kIdDockResourceHideLabels:

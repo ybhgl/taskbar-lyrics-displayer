@@ -443,6 +443,7 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     AppSettings defaults;
     EXPECT_FALSE(defaults.batteryAlertEnabled_);
     EXPECT_EQ(defaults.batteryAlertDurationSec_, 4);
+    EXPECT_TRUE(defaults.batteryAlertSkipFullscreen_);
     EXPECT_FALSE(defaults.batteryAlertTop_);
     EXPECT_FALSE(defaults.batteryAlertFollowMouseMonitor_);
     EXPECT_TRUE(defaults.batteryAlertDevices_.empty());
@@ -451,6 +452,7 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     nlohmann::json legacy = defaults.toJson();
     legacy.erase("batteryAlert");
     legacy.erase("batteryAlertDuration");
+    legacy.erase("batteryAlertSkipFullscreen");
     legacy.erase("batteryAlertPosition");
     legacy.erase("batteryAlertFollowMouseMonitor");
     legacy.erase("batteryAlertDevices");
@@ -459,14 +461,17 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     loaded.readJson(legacy, false, migrate);
     EXPECT_FALSE(loaded.batteryAlertEnabled_);
     EXPECT_EQ(loaded.batteryAlertDurationSec_, 4);
+    EXPECT_TRUE(loaded.batteryAlertSkipFullscreen_);
     EXPECT_FALSE(loaded.batteryAlertTop_);
     EXPECT_TRUE(loaded.batteryAlertDevices_.empty());
 
     AppSettings custom;
     custom.batteryAlertEnabled_ = true;
     custom.batteryAlertDurationSec_ = 7;
+    custom.batteryAlertSkipFullscreen_ = false;
     custom.batteryAlertTop_ = true;
     custom.batteryAlertFollowMouseMonitor_ = true;
+    custom.songToastSkipFullscreen_ = true;
     custom.batteryAlertDevices_ = {
         {kSystemBatteryOptionId, true, 25},
         {L"bt-mouse", false, 60},
@@ -476,6 +481,8 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     restored.readJson(dumped, false, migrate);
     EXPECT_TRUE(restored.batteryAlertEnabled_);
     EXPECT_EQ(restored.batteryAlertDurationSec_, 7);
+    EXPECT_FALSE(restored.batteryAlertSkipFullscreen_);
+    EXPECT_TRUE(restored.songToastSkipFullscreen_);
     EXPECT_TRUE(restored.batteryAlertTop_);
     EXPECT_TRUE(restored.batteryAlertFollowMouseMonitor_);
     EXPECT_EQ(restored.batteryAlertDevices_.size(), 2u);

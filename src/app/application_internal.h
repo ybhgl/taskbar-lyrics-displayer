@@ -786,8 +786,10 @@ private:
 
     void applyBatteryAlertEnabled(bool on);
     void applyBatteryAlertDuration(int seconds);
+    void applyBatteryAlertSkipFullscreen(bool on);
     void applyBatteryAlertPosition(int position);
     void applyBatteryAlertFollowMouseMonitor(bool follow);
+    void previewBatteryAlert();
     // 配置窗口修改某设备勾选或阈值：即时保存并清除该设备本次运行的提醒记录。
     void applyBatteryAlertRule(const std::wstring& deviceId, bool enabled, int thresholdPercent);
     void showBatteryAlertDialog();

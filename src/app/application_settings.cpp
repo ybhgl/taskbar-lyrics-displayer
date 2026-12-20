@@ -1531,6 +1531,53 @@ void App::applyBatteryAlertDuration(int seconds) {
     scheduleSliderSettingsSave(batteryAlertDurationLogPending_);
 }
 
+void App::applyBatteryAlertSkipFullscreen(bool on) {
+    settings_.batteryAlertSkipFullscreen_ = on;
+    logSettingBool(L"battery-alert-skip-fullscreen", on);
+    saveSettings();
+    if (!on)
+        checkBatteryAlerts();
+}
+
+void App::previewBatteryAlert() {
+    if (!settings_.batteryAlertEnabled_ || isMinimalRenderMode() || shutdownRequested_)
+        return;
+    BatteryAlertToastInfo info;
+    info.subtitle = L"示例设备";
+    info.deviceType = L"mouse";
+    info.system = false;
+    info.percent = 20;
+    for (const auto& sample : batteryStatusSamples_) {
+        const std::wstring id = battery_alert::optionIdForBattery(sample);
+        if (id.empty() || sample.percent < 0)
+            continue;
+        const auto* rule = battery_alert::findRule(settings_.batteryAlertDevices_, id);
+        if (rule && !rule->enabled)
+            continue;
+        const std::wstring label = resource_ui::batteryOptionLabel(sample);
+        if (label.empty())
+            continue;
+        info.subtitle = label;
+        info.deviceType = sample.deviceType;
+        info.system = sample.kind == system_monitor::BatteryDeviceKind::System;
+        info.percent = std::clamp(sample.percent, 0, 100);
+        break;
+    }
+    if (!batteryAlertToast_) {
+        auto toast = std::make_unique<BatteryAlertToast>();
+        if (!toast->create(GetModuleHandleW(nullptr)))
+            return;
+        toast->setEnabled(true);
+        toast->setDurationSec(settings_.batteryAlertDurationSec_);
+        toast->setPlacementTop(settings_.batteryAlertTop_);
+        toast->setFollowMouseMonitor(settings_.batteryAlertFollowMouseMonitor_);
+        batteryAlertToast_ = std::move(toast);
+    }
+    batteryAlertToast_->showAlert(info);
+    runtime_log::writef(L"[action][battery-alert] preview device=%s percent=%d", info.subtitle.c_str(),
+                        info.percent);
+}
+
 void App::applyBatteryAlertPosition(int position) {
     settings_.batteryAlertTop_ = position == 0;
     if (batteryAlertToast_)
@@ -1707,6 +1754,9 @@ void App::onBatteryStatusUpdated(std::vector<system_monitor::BatteryDeviceSample
 
 void App::checkBatteryAlerts() {
     if (!settings_.batteryAlertEnabled_ || isMinimalRenderMode() || shutdownRequested_)
+        return;
+    // 全屏期间跳过判定、不消耗每设备一次提醒机会；退出全屏后仍低于阈值时补提醒。
+    if (settings_.batteryAlertSkipFullscreen_ && foregroundFullscreen())
         return;
     std::vector<battery_alert::DeviceStatus> devices;
     devices.reserve(batteryStatusSamples_.size());
@@ -3181,6 +3231,7 @@ SettingsState App::currentSettingsState() const {
         st.mediaSessionAlive && !presentation_.frame().media.title.empty();
     st.batteryAlertEnabled = settings_.batteryAlertEnabled_;
     st.batteryAlertDurationSec = settings_.batteryAlertDurationSec_;
+    st.batteryAlertSkipFullscreen = settings_.batteryAlertSkipFullscreen_;
     st.batteryAlertPosition = settings_.batteryAlertTop_ ? 0 : 1;
     st.batteryAlertFollowMouseMonitor = settings_.batteryAlertFollowMouseMonitor_;
     st.batteryAlertSummary = batteryAlertSummary();
@@ -3455,11 +3506,13 @@ SettingsActions App::buildSettingsActions() {
     act.onPreviewSongToast = [this] { notifySongToast(); };
     act.onBatteryAlertEnabled = [this](bool on) { applyBatteryAlertEnabled(on); };
     act.onBatteryAlertDuration = [this](int seconds) { applyBatteryAlertDuration(seconds); };
+    act.onBatteryAlertSkipFullscreen = [this](bool on) { applyBatteryAlertSkipFullscreen(on); };
     act.onBatteryAlertPosition = [this](int position) { applyBatteryAlertPosition(position); };
     act.onBatteryAlertFollowMouseMonitor = [this](bool follow) {
         applyBatteryAlertFollowMouseMonitor(follow);
     };
     act.onEditBatteryAlertDevices = [this] { showBatteryAlertDialog(); };
+    act.onPreviewBatteryAlert = [this] { previewBatteryAlert(); };
     act.onTaskbarTheme = [this](fluent::ThemeMode mode) { applyTaskbarTheme(mode); };
     act.onWindowTheme = [this](fluent::ThemeMode mode) { applyWindowTheme(mode); };
     act.onPickFont = [this] { pickFont(); };

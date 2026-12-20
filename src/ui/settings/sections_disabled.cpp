@@ -205,13 +205,16 @@ NoticeParts SettingsSections::disabledReason(int id, int option) const {
     // 低电量提醒是全局功能，不受当前编辑显示器是否启用限制，只受极简模式与总开关约束。
     const bool batteryAlertRow = id == kIdBatteryAlert || id == kIdBatteryAlertDevices ||
                                  id == kIdBatteryAlertDuration ||
-                                 id == kIdBatteryAlertPosition || id == kIdBatteryAlertMonitor;
+                                 id == kIdBatteryAlertSkipFullscreen ||
+                                 id == kIdBatteryAlertPosition || id == kIdBatteryAlertMonitor ||
+                                 id == kIdBatteryAlertPreview;
     if (batteryAlertRow) {
         if (minimal)
             return minimalMode();
         return id == kIdBatteryAlert ? NoticeParts{} : requireOn(kIdBatteryAlert);
     }
-    if (rowOnPage(kTaskbarModePage, id) && !monitorActive)
+    if ((rowOnPage(kTaskbarModePage, id) || rowOnPage(kResourceMonitorPage, id)) &&
+        !monitorActive)
         return requireOn(kIdMonitorEnabled);
 
     switch (id) {

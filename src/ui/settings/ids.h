@@ -2,7 +2,7 @@
 #include <cstddef>
 
 namespace settings_ui {
-inline constexpr int kSettingsPageCount = 12;
+inline constexpr int kSettingsPageCount = 13;
 inline constexpr int kTaskbarModePage = 1;
 inline constexpr int kFloatingCardPage = 2;
 inline constexpr int kMediaPopupPage = 3;
@@ -13,6 +13,7 @@ inline constexpr int kAiPage = 7;
 inline constexpr int kSongToastPage = 8;
 inline constexpr int kPerformancePage = 9;
 inline constexpr int kCoverBackgroundPage = 10;
+inline constexpr int kResourceMonitorPage = 11;
 inline constexpr int kIdlePage = kSettingsPageCount - 1;
 inline constexpr int kIdNav = 400;
 inline constexpr int kIdSettingsSearch = 4900;
@@ -194,6 +195,8 @@ inline constexpr int kIdBatteryAlertDevices = 586;
 inline constexpr int kIdBatteryAlertDuration = 587;
 inline constexpr int kIdBatteryAlertPosition = 588;
 inline constexpr int kIdBatteryAlertMonitor = 589;
+inline constexpr int kIdBatteryAlertSkipFullscreen = 590;
+inline constexpr int kIdBatteryAlertPreview = 591;
 inline constexpr int kIdContentScrollBar = 401;
 inline constexpr int kIdNavScrollBar = 402;
 inline constexpr int kIdIdleAppNames = 460;

@@ -91,6 +91,7 @@ private:
     void createDisplayRows();
     void createMonitorScopeRows();
     void createTaskbarModeRows();
+    void createResourceMonitorRows();
     void createIdleRows();
     void createCoverBackgroundRows();
     void createMediaControlRows();

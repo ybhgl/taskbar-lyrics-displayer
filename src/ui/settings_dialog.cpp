@@ -145,11 +145,11 @@ constexpr DWORD kDialogExStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE;
 
 // 导航按分组排列，顺序与页面序号无关；kNavGroupStart 为各组在 kNavOrder 中的起点。
 constexpr int kNavOrder[kSettingsPageCount] = {
-    0,           kTaskbarModePage, kCoverBackgroundPage, kFloatingCardPage, kMediaPopupPage,
-    kSpectrumPage, kLyricsPage,    kAiPage,              kSongToastPage,    kIdlePage,
-    kPlayerPage,   kPerformancePage};
+    0,             kTaskbarModePage, kCoverBackgroundPage, kFloatingCardPage, kMediaPopupPage,
+    kSpectrumPage, kLyricsPage,      kResourceMonitorPage, kAiPage,           kSongToastPage,
+    kIdlePage,     kPlayerPage,      kPerformancePage};
 constexpr int kNavGroupCount = 3;
-constexpr int kNavGroupStart[kNavGroupCount] = {0, 6, 10};
+constexpr int kNavGroupStart[kNavGroupCount] = {0, 6, 11};
 constexpr const wchar_t* kNavGroupLabels[kNavGroupCount] = {L"外观", L"内容", L"系统"};
 
 int navSlotOf(int page) {
@@ -229,6 +229,8 @@ settings_icon::Kind iconForPage(int page) {
         return settings_icon::Kind::Spectrum;
     case kLyricsPage:
         return settings_icon::Kind::Lyrics;
+    case kResourceMonitorPage:
+        return settings_icon::Kind::Chip;
     case kAiPage:
         return settings_icon::Kind::Ai;
     case kSongToastPage:
@@ -580,10 +582,12 @@ struct SettingsDialog::Impl {
     std::unique_ptr<ColorPickerDialog> colorPicker;
     std::array<std::wstring, kSettingsPageCount> navItems{
         L"显示", L"展示模式", L"悬浮卡片", L"媒体控件", L"识别播放器", L"频谱", L"歌词",
-        L"AI 辅助服务", L"切歌行为", L"性能与存储", L"封面与背景", L"每日一言与更多"};
+        L"AI 辅助服务", L"切歌行为", L"性能与存储", L"封面与背景", L"资源监视",
+        L"每日一言与更多"};
     std::array<std::wstring, kSettingsPageCount> pageTitles{
         L"显示", L"展示模式", L"悬浮卡片", L"媒体控件", L"识别播放器", L"频谱", L"歌词",
-        L"AI 辅助服务", L"切歌行为", L"性能与存储", L"封面与背景", L"每日一言与更多"};
+        L"AI 辅助服务", L"切歌行为", L"性能与存储", L"封面与背景", L"资源监视",
+        L"每日一言与更多"};
     D2D1_RECT_F navRect{};
     D2D1_RECT_F navViewport{};
     float navMaxScroll = 0.0f;
@@ -1472,7 +1476,8 @@ struct SettingsDialog::Impl {
     static bool isSegmentedChoice(const Row& row) {
         return row.kind == ControlKind::Radio && row.id != kIdCoverEffect &&
                row.id != kIdSpectrumStyle && row.id != kIdHoverControlStyle &&
-               row.id != kIdSongToastPosition && row.id != kIdIdleQuoteBackground;
+               row.id != kIdSongToastPosition && row.id != kIdBatteryAlertPosition &&
+               row.id != kIdIdleQuoteBackground;
     }
 
     void updateHintHeights(fluent::FluentDialogSurface::Painter& painter) {
@@ -2179,7 +2184,7 @@ struct SettingsDialog::Impl {
                 y += rowH + row.gapAfter;
                 continue;
             }
-            if (row.id == kIdSongToastPosition) {
+            if (row.id == kIdSongToastPosition || row.id == kIdBatteryAlertPosition) {
                 const float titleTop = y + kTitleTopPadding;
                 placeIcon(titleTop);
                 row.labelRect = D2D1::RectF(labelX, titleTop, innerRight,

@@ -104,7 +104,6 @@ void SettingsSections::createMonitorScopeRows() {
 
 void SettingsSections::createTaskbarModeRows() {
     const bool vertical = state.editingMonitorVertical;
-    const bool minimal = minimalModeActive();
     const bool monitorActive = !state.multiMonitorConnected || state.monitorEnabled;
     addHeader(kTaskbarModePage, L"展示模式");
     addRadio(kTaskbarModePage, kIdTaskbarViewMode, L"任务栏歌词展示模式", nullptr,
@@ -267,77 +266,98 @@ void SettingsSections::createTaskbarModeRows() {
         monitorActive && state.taskbarViewMode == 2 && state.backgroundBlurSupported,
         backgroundAdjustmentHint(state.backgroundBlurSupported),
         kRowTallH);
-    addHeader(kTaskbarModePage, L"资源监视");
+}
+
+void SettingsSections::createResourceMonitorRows() {
+    const bool vertical = state.editingMonitorVertical;
+    const bool minimal = minimalModeActive();
+    const bool monitorActive = !state.multiMonitorConnected || state.monitorEnabled;
+    addHeader(kResourceMonitorPage, L"资源监视");
     Row& embeddedResources = addRow(
-        kTaskbarModePage, kIdEmbeddedResourceMonitor, ControlKind::Toggle, L"内嵌模式显示资源监视",
+        kResourceMonitorPage, kIdEmbeddedResourceMonitor, ControlKind::Toggle,
+        L"内嵌模式显示资源监视",
         L"仅内嵌模式生效。显示顺序可在“显示监控项”菜单中调整，多页可用滚轮切换。",
         40.0f, kRowTallH);
     embeddedResources.checked = state.embeddedResourceMonitor;
     embeddedResources.enabled = monitorActive && state.taskbarViewMode == 0;
-    addRadio(kTaskbarModePage, kIdDockResourcePlacement, L"资源监视位置", nullptr,
+    addRadio(kResourceMonitorPage, kIdDockResourcePlacement, L"资源监视位置", nullptr,
              vertical ? std::vector<std::wstring>{L"顶部", L"底部"}
                       : std::vector<std::wstring>{L"左侧", L"右侧"},
              std::clamp(state.dockResourcePlacement, 0, 1),
              monitorActive && state.taskbarViewMode == 0 && state.embeddedResourceMonitor, kRowH);
     Row& resourceMetrics = addButton(
-        kTaskbarModePage, kIdDockResourceMetrics, L"显示监控项", L"", L"选择监控项…", kRowTallH);
+        kResourceMonitorPage, kIdDockResourceMetrics, L"显示监控项", L"", L"选择监控项…",
+        kRowTallH);
     resourceMetrics.options = {L"CPU 使用率", L"内存使用率", L"上行速度",
                                L"下行速度",   L"GPU 使用率", L"CPU 频率",
                                L"磁盘使用率", L"电池电量"};
-    addButton(kTaskbarModePage, kIdResourceHardwareGpu, L"监视的 GPU",
+    addButton(kResourceMonitorPage, kIdResourceHardwareGpu, L"监视的 GPU",
               L"自动优先当前占用最高的 GPU；手动选择后固定监视，缺失时自动回退。", L"自动",
               kRowTallH);
-    addButton(kTaskbarModePage, kIdResourceHardwareNetwork, L"监视的网卡",
+    addButton(kResourceMonitorPage, kIdResourceHardwareNetwork, L"监视的网卡",
               L"自动优先默认出口物理网卡，否则取累计流量最大的物理网卡；缺失时自动回退。",
               L"自动", kRowTallH);
-    addButton(kTaskbarModePage, kIdResourceHardwareDisk, L"监视的磁盘",
+    addButton(kResourceMonitorPage, kIdResourceHardwareDisk, L"监视的磁盘",
               L"自动取全部物理磁盘的平均利用率与读写速度；缺失时自动回退。", L"自动",
               kRowTallH);
-    addButton(kTaskbarModePage, kIdResourceHardwareBattery, L"监视的电池",
+    addButton(kResourceMonitorPage, kIdResourceHardwareBattery, L"监视的电池",
               L"可同时勾选电脑电池与已连接的电池外设并调整显示顺序。", L"选择电池…",
               kRowTallH);
     Row& publicNetworkProbe = addRow(
-        kTaskbarModePage, kIdResourcePublicNetworkProbe, ControlKind::Toggle,
+        kResourceMonitorPage, kIdResourcePublicNetworkProbe, ControlKind::Toggle,
         L"公网 IP 与延迟探测",
         L"开启后访问公共 IP 查询服务并探测公网延迟；默认关闭，关闭时不产生任何对外请求。",
         40.0f, kRowTallH);
     publicNetworkProbe.checked = state.resourcePublicNetworkProbe;
     Row& dockResourceSmallFont =
-        addRow(kTaskbarModePage, kIdDockResourceSmallFont, ControlKind::Toggle, L"紧凑显示",
+        addRow(kResourceMonitorPage, kIdDockResourceSmallFont, ControlKind::Toggle, L"紧凑显示",
                L"缩小资源监视字号，收紧双行布局的行距。", 40.0f, kRowTallH);
     dockResourceSmallFont.checked = state.dockResourceSmallFont;
     Row& dockResourceHideLabels =
-        addRow(kTaskbarModePage, kIdDockResourceHideLabels, ControlKind::Toggle, L"隐藏监控标签",
+        addRow(kResourceMonitorPage, kIdDockResourceHideLabels, ControlKind::Toggle,
+               L"隐藏监控标签",
                L"只显示数值，翻页或悬停时短暂显示指标名称。",
                40.0f, kRowTallH);
     dockResourceHideLabels.checked = state.dockResourceHideLabels;
-    addHeader(kTaskbarModePage, L"低电量提醒");
+
+    addHeader(kResourceMonitorPage, L"低电量提醒");
     Row& batteryAlert = addRow(
-        kTaskbarModePage, kIdBatteryAlert, ControlKind::Toggle, L"低电量提醒",
-        L"电池电量低于阈值时在屏幕上弹出提醒；充电中的设备不提醒，每个设备每次运行只提醒一次。",
+        kResourceMonitorPage, kIdBatteryAlert, ControlKind::Toggle, L"低电量提醒",
+        L"在所选显示器短暂显示设备名称和电量，不响应鼠标；充电中的设备不提醒，每个设备每次运行只提醒一次。",
         40.0f, kRowTallH);
     batteryAlert.checked = minimal ? false : state.batteryAlertEnabled;
     batteryAlert.enabled = !minimal;
     Row& batteryAlertDevices = addButton(
-        kTaskbarModePage, kIdBatteryAlertDevices, L"提醒设备与阈值",
+        kResourceMonitorPage, kIdBatteryAlertDevices, L"提醒设备与阈值",
         L"为电脑电池与已连接的电池外设分别设置是否提醒及触发阈值；断开的设备会保留设置，重新连接后沿用。",
         L"设置…", kRowTallH);
     batteryAlertDevices.controlText =
         state.batteryAlertSummary.empty() ? L"设置…" : state.batteryAlertSummary;
     batteryAlertDevices.enabled = !minimal && state.batteryAlertEnabled;
-    Row& batteryAlertDuration = addSlider(kTaskbarModePage, kIdBatteryAlertDuration,
+    Row& batteryAlertDuration = addSlider(kResourceMonitorPage, kIdBatteryAlertDuration,
                                           L"低电量提醒显示时长", state.batteryAlertDurationSec,
                                           !minimal && state.batteryAlertEnabled);
     batteryAlertDuration.minValue = 1;
     batteryAlertDuration.maxValue = 10;
     batteryAlertDuration.valueSuffix = L" 秒";
-    addRadio(kTaskbarModePage, kIdBatteryAlertMonitor, L"显示器选择",
-             L"提醒出现时确定，之后不随鼠标移动。", {L"主显示器", L"当前鼠标所在显示器"},
+    Row& batteryAlertSkipFullscreen =
+        addToggle(kResourceMonitorPage, kIdBatteryAlertSkipFullscreen,
+                  L"全屏应用时关闭弹窗", state.batteryAlertSkipFullscreen);
+    batteryAlertSkipFullscreen.enabled = !minimal && state.batteryAlertEnabled;
+    addHeader(kResourceMonitorPage, L"弹出位置");
+    addRadio(kResourceMonitorPage, kIdBatteryAlertMonitor, L"显示器选择",
+             L"弹窗出现时确定，之后不随鼠标移动。", {L"主显示器", L"当前鼠标所在显示器"},
              state.batteryAlertFollowMouseMonitor ? 1 : 0, !minimal && state.batteryAlertEnabled,
              kRowTallH);
-    addRadio(kTaskbarModePage, kIdBatteryAlertPosition, L"低电量提醒位置", nullptr,
+    addRadio(kResourceMonitorPage, kIdBatteryAlertPosition, L"低电量提醒位置", nullptr,
              {L"中上", L"中下"}, std::clamp(state.batteryAlertPosition, 0, 1),
-             !minimal && state.batteryAlertEnabled, kRowH);
+             !minimal && state.batteryAlertEnabled, kSongToastPositionRowH);
+    addHeader(kResourceMonitorPage, L"效果预览");
+    Row& batteryAlertPreview = addButton(
+        kResourceMonitorPage, kIdBatteryAlertPreview, L"预览低电量提醒",
+        L"按现有设置预览提醒弹窗，使用当前电池或示例设备。", L"预览弹窗", kRowTallH);
+    batteryAlertPreview.enabled = !minimal && state.batteryAlertEnabled;
+
     const bool resourceExtrasEnabled =
         state.taskbarViewMode == 2 ||
         (state.taskbarViewMode == 0 && state.embeddedResourceMonitor);
@@ -663,6 +683,7 @@ void SettingsSections::create() {
     createDisplayRows();
     createMonitorScopeRows();
     createTaskbarModeRows();
+    createResourceMonitorRows();
     createIdleRows();
     createCoverBackgroundRows();
     createMediaControlRows();
@@ -682,7 +703,8 @@ void SettingsSections::create() {
                          kIdFloatingPanelControls,
                          kIdFloatingPanelArrangement, kIdFloatingPanelFanCurvature,
                          kIdFloatingPanelTiltPreset, kIdFloatingPanelYaw, kIdFloatingPanelPitch,
-                         kIdDockResourcePlacement, kIdIdleQuote, kIdIdleCustomWelcome,
+                         kIdDockResourcePlacement, kIdBatteryAlertDevices, kIdBatteryAlertDuration,
+                         kIdBatteryAlertSkipFullscreen, kIdIdleQuote, kIdIdleCustomWelcome,
                          kIdIdleQuoteSource, kIdIdleQuoteRefreshInterval, kIdIdleQuoteAlignment,
                          kIdHoverControlStyle, kIdInlineControlDisplayMode,
                          kIdFloatingCardLyricPanel,

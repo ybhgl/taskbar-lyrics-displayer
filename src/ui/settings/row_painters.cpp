@@ -529,7 +529,7 @@ void drawRadio(fluent::FluentDialogSurface::Painter& painter, const RowPaintCont
         drawHoverControlStyleRadio(painter, ctx, row);
         return;
     }
-    if (row.id == kIdSongToastPosition) {
+    if (row.id == kIdSongToastPosition || row.id == kIdBatteryAlertPosition) {
         drawSongToastPositionRadio(painter, ctx, row);
         return;
     }

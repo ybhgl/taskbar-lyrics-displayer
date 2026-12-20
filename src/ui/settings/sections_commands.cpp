@@ -872,6 +872,12 @@ void SettingsSections::handleCommand(int id, int option) {
         if (actions.onBatteryAlertDuration)
             actions.onBatteryAlertDuration(row->value);
         break;
+    case kIdBatteryAlertSkipFullscreen:
+        row->checked = !row->checked;
+        state.batteryAlertSkipFullscreen = row->checked;
+        if (actions.onBatteryAlertSkipFullscreen)
+            actions.onBatteryAlertSkipFullscreen(row->checked);
+        break;
     case kIdBatteryAlertPosition:
         state.batteryAlertPosition = std::clamp(row->selected, 0, 1);
         if (actions.onBatteryAlertPosition)
@@ -881,6 +887,10 @@ void SettingsSections::handleCommand(int id, int option) {
         state.batteryAlertFollowMouseMonitor = row->selected == 1;
         if (actions.onBatteryAlertFollowMouseMonitor)
             actions.onBatteryAlertFollowMouseMonitor(state.batteryAlertFollowMouseMonitor);
+        break;
+    case kIdBatteryAlertPreview:
+        if (actions.onPreviewBatteryAlert)
+            actions.onPreviewBatteryAlert();
         break;
     case kIdTaskbarBackground:
         state.taskbarBackground = row->selected;

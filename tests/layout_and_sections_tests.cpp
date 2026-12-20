@@ -3,6 +3,7 @@
 #include "ui/media_popup/page_layout.h"
 #include "ui/lyric_effects.h"
 #include "ui/settings/search_model.h"
+#include "ui/settings/section_metrics.h"
 #include "ui/settings/sections.h"
 #include "ui/taskbar/layout.h"
 #include "ui/taskbar/placement.h"
@@ -689,6 +690,7 @@ TEST_CASE("settings_sections.monitor_scope_and_ai_easter_eggs_sync") {
     EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kTaskbarModePage));
     EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kSpectrumPage));
     EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kLyricsPage));
+    EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kResourceMonitorPage));
     EXPECT_TRUE(sections.monitorScopeVisible(settings_ui::kAiPage));
     EXPECT_FALSE(sections.monitorScopeVisible(settings_ui::kPerformancePage));
     EXPECT_TRUE(sections.scopeRowOnPage(settings_ui::kTaskbarModePage, settings_ui::kIdMonitorEnabled));
@@ -696,6 +698,9 @@ TEST_CASE("settings_sections.monitor_scope_and_ai_easter_eggs_sync") {
         sections.scopeRowOnPage(settings_ui::kTaskbarModePage, settings_ui::kIdApplyMonitorToAll));
     EXPECT_TRUE(sections.scopeRowOnPage(settings_ui::kAiPage, settings_ui::kIdTaskbarMonitor));
     EXPECT_FALSE(sections.scopeRowOnPage(settings_ui::kAiPage, settings_ui::kIdMonitorEnabled));
+    EXPECT_TRUE(sections.scopeRowOnPage(settings_ui::kResourceMonitorPage, settings_ui::kIdTaskbarMonitor));
+    EXPECT_FALSE(
+        sections.scopeRowOnPage(settings_ui::kResourceMonitorPage, settings_ui::kIdMonitorEnabled));
 
     // 通过命令直接切到悬浮胶囊：AI 歌词彩蛋与星尘跟唱应立即置灰并保留勾选偏好
     const auto* easterEggs = sections.findRow(settings_ui::kIdAiEasterEggsEnabled);
@@ -790,6 +795,62 @@ TEST_CASE("resource_battery.multiselect_reorder_and_summary") {
     EXPECT_TRUE(sections.state.resourceHardwareSelection.batteries.empty());
     EXPECT_EQ(row->controlText, L"选择电池…");
     EXPECT_TRUE(row->hint.find(L"未选择任何电池") != std::wstring::npos);
+}
+
+TEST_CASE("settings_sections.battery_alert_popup_rows_and_commands") {
+    SettingsSections sections;
+    sections.state.renderMode = 0;
+    sections.state.batteryAlertEnabled = true;
+    sections.state.batteryAlertSkipFullscreen = true;
+    sections.create();
+
+    auto* toggle = sections.findRow(settings_ui::kIdBatteryAlert);
+    auto* devices = sections.findRow(settings_ui::kIdBatteryAlertDevices);
+    auto* duration = sections.findRow(settings_ui::kIdBatteryAlertDuration);
+    auto* skip = sections.findRow(settings_ui::kIdBatteryAlertSkipFullscreen);
+    auto* monitor = sections.findRow(settings_ui::kIdBatteryAlertMonitor);
+    auto* position = sections.findRow(settings_ui::kIdBatteryAlertPosition);
+    auto* preview = sections.findRow(settings_ui::kIdBatteryAlertPreview);
+    EXPECT_TRUE(toggle != nullptr && devices != nullptr && duration != nullptr &&
+                skip != nullptr && monitor != nullptr && position != nullptr &&
+                preview != nullptr);
+    if (!toggle || !devices || !duration || !skip || !monitor || !position || !preview)
+        return;
+    EXPECT_TRUE(toggle->enabled && devices->enabled && duration->enabled && skip->enabled &&
+                monitor->enabled && position->enabled && preview->enabled);
+    // 低电量提醒沿用切歌弹窗的说明行样式与位置卡片高度。
+    EXPECT_EQ(skip->text, L"全屏应用时关闭弹窗");
+    EXPECT_EQ(monitor->hint, L"弹窗出现时确定，之后不随鼠标移动。");
+    EXPECT_EQ(position->height, settings_ui::kSongToastPositionRowH);
+    EXPECT_EQ(preview->controlText, L"预览弹窗");
+    EXPECT_TRUE(devices->nested && duration->nested && skip->nested);
+
+    bool skipChanged = false;
+    bool previewed = false;
+    sections.actions.onBatteryAlertSkipFullscreen = [&](bool on) { skipChanged = !on; };
+    sections.actions.onPreviewBatteryAlert = [&] { previewed = true; };
+    sections.onCommand(settings_ui::kIdBatteryAlertSkipFullscreen);
+    EXPECT_FALSE(sections.state.batteryAlertSkipFullscreen);
+    EXPECT_TRUE(skipChanged);
+    sections.onCommand(settings_ui::kIdBatteryAlertPreview);
+    EXPECT_TRUE(previewed);
+
+    auto updated = sections.state;
+    updated.batteryAlertSkipFullscreen = true;
+    sections.update(updated);
+    EXPECT_TRUE(skip->checked);
+
+    sections.onCommand(settings_ui::kIdBatteryAlert);
+    EXPECT_FALSE(sections.state.batteryAlertEnabled);
+    EXPECT_FALSE(devices->enabled);
+    EXPECT_FALSE(duration->enabled);
+    EXPECT_FALSE(skip->enabled);
+    EXPECT_FALSE(monitor->enabled);
+    EXPECT_FALSE(position->enabled);
+    EXPECT_FALSE(preview->enabled);
+    const auto reason = sections.disabledReason(settings_ui::kIdBatteryAlertPreview);
+    EXPECT_EQ(reason.size(), 2u);
+    EXPECT_EQ(reason[1].rowId, settings_ui::kIdBatteryAlert);
 }
 
 TEST_CASE("settings_sections.card_background_modes_and_text_contrast_availability") {

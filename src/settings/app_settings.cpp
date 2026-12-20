@@ -742,6 +742,7 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     songToastFollowMouseMonitor_ = j.value("songToastFollowMouseMonitor", false);
     batteryAlertEnabled_ = j.value("batteryAlert", false);
     batteryAlertDurationSec_ = std::clamp(j.value("batteryAlertDuration", 4), 1, 10);
+    batteryAlertSkipFullscreen_ = j.value("batteryAlertSkipFullscreen", true);
     batteryAlertTop_ = j.value("batteryAlertPosition", std::string("bottom")) == "top";
     batteryAlertFollowMouseMonitor_ = j.value("batteryAlertFollowMouseMonitor", false);
     batteryAlertDevices_.clear();
@@ -1237,6 +1238,7 @@ nlohmann::json AppSettings::toJson() const {
     j["songToastFollowMouseMonitor"] = songToastFollowMouseMonitor_;
     j["batteryAlert"] = batteryAlertEnabled_;
     j["batteryAlertDuration"] = batteryAlertDurationSec_;
+    j["batteryAlertSkipFullscreen"] = batteryAlertSkipFullscreen_;
     j["batteryAlertPosition"] = batteryAlertTop_ ? "top" : "bottom";
     j["batteryAlertFollowMouseMonitor"] = batteryAlertFollowMouseMonitor_;
     nlohmann::json batteryAlertDevices = nlohmann::json::array();

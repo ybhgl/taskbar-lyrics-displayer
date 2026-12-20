@@ -33,7 +33,8 @@ bool SettingsSections::monitorScopeVisible(int page) const {
     return state.multiMonitorConnected &&
            (page == kTaskbarModePage || page == kSpectrumPage || page == kLyricsPage ||
             page == kAiPage || page == kMediaPopupPage || page == kFloatingCardPage ||
-            page == kCoverBackgroundPage || page == kIdlePage || page == kSongToastPage);
+            page == kCoverBackgroundPage || page == kIdlePage || page == kSongToastPage ||
+            page == kResourceMonitorPage);
 }
 
 // 「在此显示器显示」和同步只属于展示模式；其余页面仅切换要按哪台显示器的模式配置。
@@ -807,7 +808,8 @@ void SettingsSections::updateBatteryAlertRowsEnabled() {
         row->enabled = !minimal;
     const bool enabled = !minimal && state.batteryAlertEnabled;
     const int dependent[] = {kIdBatteryAlertDevices, kIdBatteryAlertDuration,
-                             kIdBatteryAlertPosition, kIdBatteryAlertMonitor};
+                             kIdBatteryAlertSkipFullscreen, kIdBatteryAlertPosition,
+                             kIdBatteryAlertMonitor, kIdBatteryAlertPreview};
     for (int id : dependent) {
         if (auto* row = findRow(id))
             row->enabled = enabled;
@@ -824,6 +826,8 @@ void SettingsSections::syncBatteryAlertRows(const SettingsState& s) {
         row->checked = minimal ? false : s.batteryAlertEnabled;
     if (auto* row = findRow(kIdBatteryAlertDuration))
         row->value = std::clamp(s.batteryAlertDurationSec, 1, 10);
+    if (auto* row = findRow(kIdBatteryAlertSkipFullscreen))
+        row->checked = s.batteryAlertSkipFullscreen;
     if (auto* row = findRow(kIdBatteryAlertPosition))
         row->selected = std::clamp(s.batteryAlertPosition, 0, 1);
     if (auto* row = findRow(kIdBatteryAlertMonitor))
