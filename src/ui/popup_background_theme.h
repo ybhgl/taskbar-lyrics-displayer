@@ -18,5 +18,9 @@ struct PopupCardTheme {
     bool albumPaletteAvailable = false;
     bool autoTextContrast = true;
     bool flowEnabled = true; // 动态凝光是否流动（低渲染模式关闭）
+    // 渲染/省电档位（RenderMode 整数值），决定材质抓屏与实时映射的最高刷新率。
+    int renderMode = 0;
+    // 仅固定显示的卡片区分激活/失焦；其余卡片始终按激活样式绘制。
+    bool focused = true;
     bool operator==(const PopupCardTheme&) const = default;
 };

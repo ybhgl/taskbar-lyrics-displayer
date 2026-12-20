@@ -284,8 +284,6 @@ COLORREF accentColor() {
 
 void releaseThreadThemeResources() { gThreadUiSettings = nullptr; }
 
-namespace {
-
 bool transparencyEffectsEnabled() {
     try {
         if (!gThreadUiSettings)
@@ -295,8 +293,6 @@ bool transparencyEffectsEnabled() {
         return true;
     }
 }
-
-} // namespace
 
 D2D1_COLOR_F toD2D(COLORREF c, float alpha) {
     return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, alpha);

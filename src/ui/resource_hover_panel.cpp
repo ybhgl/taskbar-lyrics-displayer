@@ -948,10 +948,10 @@ struct ResourceHoverPanel::Impl {
             hideImmediate();
             return;
         }
-        // 与媒体卡片一致的整卡滑出动画：行程为卡片尺寸 + 与锚点间距，横向向下滑出、竖向沿侧滑出。
+        // 与媒体卡片一致的整卡滑出动画：始终朝触发任务栏一侧收回。
         const float travel = cardTravelPx();
         closeOffsetX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
-        closeOffsetY = anchorVertical ? 0.0f : travel;
+        closeOffsetY = verticalRevealOffset(travel);
         if (!surface.animateCardTo(closeOffsetX, closeOffsetY,
                                    anchored_popup::Surface::kCloseAnimationMs)) {
             hideImmediate();
@@ -968,7 +968,7 @@ struct ResourceHoverPanel::Impl {
             return;
         const float travel = cardTravelPx();
         closeOffsetX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
-        closeOffsetY = anchorVertical ? 0.0f : travel;
+        closeOffsetY = verticalRevealOffset(travel);
         if (!surface.cardShadowEnabled() ||
             !surface.animateCardTo(closeOffsetX, closeOffsetY,
                                    anchored_popup::Surface::kCloseAnimationMs)) {
@@ -992,6 +992,13 @@ struct ResourceHoverPanel::Impl {
         updateGlowTimer();
     }
 
+    float verticalRevealOffset(float travel) const {
+        if (anchorVertical)
+            return 0.0f;
+        // 顶部任务栏时卡片在锚点下方、标题栏在卡片顶部，从上方任务栏一侧滑入/收回。
+        return headerSide == HeaderSide::Top ? -travel : travel;
+    }
+
     float cardTravelPx() const {
         const float s = surface.scale();
         const float gap = 6.0f * s;
@@ -1005,9 +1012,6 @@ struct ResourceHoverPanel::Impl {
     void showInternal() {
         if (!hwnd || !anchorSet || !anchorHover)
             return;
-        const float travel = cardTravelPx();
-        const float fromX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
-        const float fromY = anchorVertical ? 0.0f : travel;
         surface.syncBackdrop(hwnd);
         if (closing) {
             // 退场途中重新进入：从当前进度处反向恢复，避免闪断。
@@ -1029,8 +1033,11 @@ struct ResourceHoverPanel::Impl {
             updateGlowTimer();
             return;
         }
-        surface.setNextRevealAnimation(fromX, fromY, anchored_popup::Surface::kOpenAnimationMs);
         placeAndSize();
+        const float travel = cardTravelPx();
+        const float fromX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
+        const float fromY = verticalRevealOffset(travel);
+        surface.setNextRevealAnimation(fromX, fromY, anchored_popup::Surface::kOpenAnimationMs);
         if (!render())
             return;
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -1199,7 +1206,7 @@ struct ResourceHoverPanel::Impl {
                         const float travel = cardTravelPx();
                         const float fromX =
                             anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
-                        const float fromY = anchorVertical ? 0.0f : travel;
+                        const float fromY = verticalRevealOffset(travel);
                         surface.setNextRevealAnimation(
                             fromX, fromY, anchored_popup::Surface::kOpenAnimationMs);
                         if (!render()) {

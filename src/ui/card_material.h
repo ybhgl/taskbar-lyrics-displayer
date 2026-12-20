@@ -7,12 +7,15 @@
 #include <d2d1.h>
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdint>
+#include <memory>
 
-// 悬浮卡片背景（纯色 / Mica / Mica Alt / 亚克力 / 动态凝光）的统一观感参数与文字对比度计算。
-// 三种材质在媒体卡片与资源浮窗上都通过抓屏背景 + 不同模糊半径和着色透明度实现，
-// 这样两套窗口的圆角、位移/转场动画与材质始终一致，也不依赖会留下窗口级底板的 DWM 材质。
+// 悬浮卡片背景（纯色 / Mica / Mica Alt / 亚克力 / 动态凝光）的统一观感参数与配色配方。
+// Mica / Mica Alt 采用 Windows 11 官方配方思路：模糊后的桌面壁纸 + Luminosity/Color 混合
+// （Tint / Luminosity 颜色与不透明度），失焦或系统不支持时回退官方中性纯色；
+// 亚克力继续实时抓屏后方画面并模糊着色；所有卡片共用同一套圆角、位移/转场与材质参数。
 namespace card_style {
 
 inline bool isMaterialBackground(MediaPopupBackground mode) {
@@ -20,48 +23,29 @@ inline bool isMaterialBackground(MediaPopupBackground mode) {
            mode == MediaPopupBackground::Acrylic;
 }
 
+// Mica / Mica Alt：模糊桌面壁纸 + 主题色调混合；亚克力：实时抓屏模糊。
+inline bool usesWallpaperMaterial(MediaPopupBackground mode) {
+    return mode == MediaPopupBackground::Mica || mode == MediaPopupBackground::MicaAlt;
+}
+
+inline bool isLiveBackdropMaterial(MediaPopupBackground mode) {
+    return mode == MediaPopupBackground::Acrylic;
+}
+
 inline float blurSigmaDip(MediaPopupBackground mode) {
-    switch (mode) {
-    case MediaPopupBackground::Mica:
-        return 64.0f;
-    case MediaPopupBackground::MicaAlt:
-        return 64.0f;
-    case MediaPopupBackground::Acrylic:
-        return 26.0f;
-    default:
-        return 16.0f;
-    }
+    return mode == MediaPopupBackground::Acrylic ? 26.0f : 16.0f;
 }
 
-inline float materialTintAlpha(MediaPopupBackground mode, bool dark) {
-    switch (mode) {
-    case MediaPopupBackground::Mica:
-        return dark ? 0.80f : 0.84f;
-    case MediaPopupBackground::MicaAlt:
-        return dark ? 0.72f : 0.78f;
-    case MediaPopupBackground::Acrylic:
-        return dark ? 0.34f : 0.44f;
-    default:
+inline float acrylicTintAlpha(MediaPopupBackground mode, bool dark) {
+    if (mode != MediaPopupBackground::Acrylic)
         return 0.0f;
-    }
+    return dark ? 0.34f : 0.44f;
 }
 
-inline float materialAccentAlpha(MediaPopupBackground mode, bool dark) {
-    if (mode == MediaPopupBackground::MicaAlt)
-        return dark ? 0.10f : 0.075f;
-    return 0.0f;
-}
-
-inline D2D1_COLOR_F materialTint(MediaPopupBackground mode, bool dark) {
+inline D2D1_COLOR_F acrylicTint(MediaPopupBackground mode, bool dark) {
     D2D1_COLOR_F color = fluent::palette(fluent::ThemeTarget::Window).cardFillSolid;
-    color.a = materialTintAlpha(mode, dark);
+    color.a = acrylicTintAlpha(mode, dark);
     return color;
-}
-
-inline D2D1_COLOR_F materialAccentTint(MediaPopupBackground mode, bool dark) {
-    const COLORREF accent = fluent::accentColor();
-    return D2D1::ColorF(GetRValue(accent) / 255.0f, GetGValue(accent) / 255.0f,
-                        GetBValue(accent) / 255.0f, materialAccentAlpha(mode, dark));
 }
 
 inline float colorLuminance(const D2D1_COLOR_F& color) {
@@ -84,13 +68,9 @@ inline float blendLuminance(float baseLuminance, const D2D1_COLOR_F& tint) {
     return blendedRoot * blendedRoot;
 }
 
-// 材质卡片最终背景亮度：抓屏亮度叠加主题着色与 Mica Alt 强调色。
+// 亚克力卡片最终背景亮度：抓屏亮度叠加亚克力主题着色。
 inline float materialLuminance(float backdropLuminance, MediaPopupBackground mode, bool dark) {
-    float luminance = backdropLuminance;
-    luminance = blendLuminance(luminance, materialTint(mode, dark));
-    if (materialAccentAlpha(mode, dark) > 0.0f)
-        luminance = blendLuminance(luminance, materialAccentTint(mode, dark));
-    return luminance;
+    return blendLuminance(backdropLuminance, acrylicTint(mode, dark));
 }
 
 // 动态凝光亮度估算：AlbumGlowPainter 先铺压向主题明暗的专辑主色底，再叠四团光斑与主题遮罩。
@@ -114,7 +94,6 @@ inline float albumGlowLuminance(const AlbumPalette& palette, bool lightTheme) {
                                 colorLuminance(toColor(palette[2])) * 0.22f +
                                 colorLuminance(toColor(palette[3])) * 0.18f;
     float luminance = baseLuminance * 0.55f + blobLuminance * 0.45f;
-    // 主题遮罩：浅色叠白、深色压黑，按光斑未完全覆盖的等效透明度估算。
     if (lightTheme)
         luminance = luminance * 0.80f + 0.20f;
     else
@@ -126,5 +105,142 @@ inline constexpr float kBlackTextLuminanceThreshold = 0.32f;
 inline bool usesBlackText(float luminance) {
     return luminance >= kBlackTextLuminanceThreshold;
 }
+
+// 官方文档定义的失焦 / 透明关闭 / 节电 / 高对比度 / 系统不支持时的中性纯色回退：
+// Mica = SolidBackgroundFillColorBase，Mica Alt = SolidBackgroundFillColorBaseAlt。
+inline D2D1_COLOR_F micaFallbackFill(MediaPopupBackground mode, bool dark) {
+    if (mode == MediaPopupBackground::MicaAlt) {
+        return dark ? D2D1::ColorF(10 / 255.0f, 10 / 255.0f, 10 / 255.0f, 1.0f)
+                    : D2D1::ColorF(218 / 255.0f, 218 / 255.0f, 218 / 255.0f, 1.0f);
+    }
+    return dark ? D2D1::ColorF(32 / 255.0f, 32 / 255.0f, 32 / 255.0f, 1.0f)
+                : D2D1::ColorF(243 / 255.0f, 243 / 255.0f, 243 / 255.0f, 1.0f);
+}
+
+// 当前环境是否允许显示云母材质（关闭透明效果、节电模式、高对比度、旧系统返回 false）。
+bool micaMaterialAvailable();
+
+inline D2D1_COLOR_F mixRgb(const D2D1_COLOR_F& from, const D2D1_COLOR_F& to, float amount) {
+    const float t = std::clamp(amount, 0.0f, 1.0f);
+    return D2D1::ColorF(std::clamp(from.r + (to.r - from.r) * t, 0.0f, 1.0f),
+                        std::clamp(from.g + (to.g - from.g) * t, 0.0f, 1.0f),
+                        std::clamp(from.b + (to.b - from.b) * t, 0.0f, 1.0f), 1.0f);
+}
+
+// W3C/非可分离混合模式，与 D2D BlendEffect 的 Color / Luminosity 语义一致。
+inline float w3cLuminosity(const D2D1_COLOR_F& c) {
+    return 0.30f * c.r + 0.59f * c.g + 0.11f * c.b;
+}
+
+inline D2D1_COLOR_F clipColor(D2D1_COLOR_F c) {
+    const float l = w3cLuminosity(c);
+    const float n = std::min({c.r, c.g, c.b});
+    const float x = std::max({c.r, c.g, c.b});
+    if (n < 0.0f) {
+        const float d = l - n;
+        if (d > 1e-6f) {
+            c.r = l + ((c.r - l) * l) / d;
+            c.g = l + ((c.g - l) * l) / d;
+            c.b = l + ((c.b - l) * l) / d;
+        }
+    }
+    if (x > 1.0f) {
+        const float d = x - l;
+        if (d > 1e-6f) {
+            c.r = l + ((c.r - l) * (1.0f - l)) / d;
+            c.g = l + ((c.g - l) * (1.0f - l)) / d;
+            c.b = l + ((c.b - l) * (1.0f - l)) / d;
+        }
+    }
+    c.a = 1.0f;
+    return c;
+}
+
+inline D2D1_COLOR_F setLum(D2D1_COLOR_F c, float lum) {
+    const float d = lum - w3cLuminosity(c);
+    c.r += d;
+    c.g += d;
+    c.b += d;
+    return clipColor(c);
+}
+
+inline float w3cSaturation(const D2D1_COLOR_F& c) {
+    return std::max({c.r, c.g, c.b}) - std::min({c.r, c.g, c.b});
+}
+
+inline D2D1_COLOR_F setSat(D2D1_COLOR_F c, float sat) {
+    float* values[3] = {&c.r, &c.g, &c.b};
+    std::sort(values, values + 3,
+              [](const float* a, const float* b) { return *a < *b; });
+    if (*values[2] > *values[0]) {
+        *values[1] = ((*values[1] - *values[0]) * sat) / (*values[2] - *values[0]);
+        *values[2] = sat;
+    } else {
+        *values[1] = 0.0f;
+        *values[2] = 0.0f;
+    }
+    *values[0] = 0.0f;
+    return c;
+}
+
+inline D2D1_COLOR_F blendColorMode(const D2D1_COLOR_F& backdrop,
+                                    const D2D1_COLOR_F& source) {
+    return setLum(source, w3cLuminosity(backdrop));
+}
+
+inline D2D1_COLOR_F blendLuminosityMode(const D2D1_COLOR_F& backdrop,
+                                         const D2D1_COLOR_F& source) {
+    return setLum(backdrop, w3cLuminosity(source));
+}
+
+struct MicaRecipe {
+    D2D1_COLOR_F tintColor{};
+    float tintOpacity = 0.90f;
+    D2D1_COLOR_F luminosityColor{};
+    float luminosityOpacity = 0.92f;
+};
+
+// Mica 与 Mica Alt 的官方配方参数：Mica 更接近不透明纯色底，Mica Alt 更通透并保留更多壁纸色彩。
+// tintOpacity 越高，壁纸色相/饱和度越少；luminosityOpacity 越高，越贴近底色明度，壁纸亮度残留越少。
+inline MicaRecipe micaRecipe(MediaPopupBackground mode, bool dark) {
+    const D2D1_COLOR_F base = micaFallbackFill(mode, dark);
+    MicaRecipe recipe;
+    recipe.tintColor = base;
+    recipe.luminosityColor = base;
+    if (mode == MediaPopupBackground::MicaAlt) {
+        recipe.tintOpacity = 0.50f;
+        recipe.luminosityOpacity = 0.80f;
+    } else {
+        recipe.tintOpacity = 0.90f;
+        recipe.luminosityOpacity = 0.92f;
+    }
+    return recipe;
+}
+
+// 把一张模糊壁纸底色按 Mica 配方合成为最终不透明卡片材质色：
+// 先把壁纸明度与 LuminosityColor 混合（W3C Luminosity），再与 TintColor 混合（W3C Color）。
+inline D2D1_COLOR_F applyMicaRecipe(const D2D1_COLOR_F& wallpaper,
+                                    MediaPopupBackground mode, bool dark) {
+    const MicaRecipe recipe = micaRecipe(mode, dark);
+    const D2D1_COLOR_F luminosityBlend = blendLuminosityMode(wallpaper, recipe.luminosityColor);
+    const D2D1_COLOR_F withLuminosity =
+        mixRgb(wallpaper, luminosityBlend, recipe.luminosityOpacity);
+    const D2D1_COLOR_F colorBlend = blendColorMode(withLuminosity, recipe.tintColor);
+    return mixRgb(withLuminosity, colorBlend, recipe.tintOpacity);
+}
+
+// 显示器级别的模糊壁纸空间场：低分辨率网格对应整个显示器矩形，
+// 卡片移动时按屏幕位置采样，得到官方 Mica 随壁纸位置变化的空间色彩。
+struct MicaFieldSnapshot {
+    static constexpr int kWidth = 64;
+    static constexpr int kHeight = 36;
+    RECT monitorRect{};
+    std::array<D2D1_COLOR_F, kWidth * kHeight> colors{};
+    uint64_t revision = 0;
+    bool valid = false;
+};
+
+// 返回卡片所在显示器的模糊壁纸场；壁纸不可用时返回 null（由调用方回退主题色）。
+std::shared_ptr<const MicaFieldSnapshot> wallpaperFieldForRect(const RECT& cardRectPx);
 
 } // namespace card_style

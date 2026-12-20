@@ -1,6 +1,7 @@
 #pragma once
 
 #include "lyric_window.h"
+#include "ui/popup_background_theme.h"
 #include "ui/ui_dispatcher.h"
 
 #include <functional>
@@ -30,6 +31,7 @@ public:
     // true 显示在目标显示器中上方（与中下对称，出入场动画方向相反），false 中下方
     void setPlacementTop(bool top);
     void setFollowMouseMonitor(bool follow);
+    void setCardTheme(const PopupCardTheme& theme);
     // 切歌触发：更新内容并从下方滑入，停留设定时长后自动收起
     void showSong(const OverlayMediaInfo& info);
     // 可见期间异步补齐媒体字段（封面等）；空标题视为无播放，立即收起

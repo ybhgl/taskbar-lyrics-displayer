@@ -2,6 +2,7 @@
 #include "ui/font_sizes.h"
 #include "ui/popup_placement.h"
 #include "ui/media_popup/backdrop_controller.h"
+#include "ui/mica_texture.h"
 #include "ui/media_popup/visibility.h"
 #include "ui/media_popup/transitions.h"
 #include "ui/media_popup/page_layout.h"
@@ -10,6 +11,7 @@
 #include "ui/media_popup/lyric_panel.h"
 #include "ui/taskbar/frame_scheduler.h"
 #include "ui/card_material.h"
+#include "ui/card_timing.h"
 
 #include "graphics/pixel_luminance.h"
 #include "graphics/album_glow.h"
@@ -144,6 +146,8 @@ struct MediaPopup::Impl {
     MediaPopupBackground backgroundMode = MediaPopupBackground::Solid;
     bool captureExcluded = false; // 材质背景模式下窗口已排除出抓屏
     bool backdropTimerRunning = false;
+    UINT backdropTimerInterval = 0;
+    int renderMode = 0;
     COLORREF floatingCardBackgroundColor = RGB(255, 255, 255);
     bool floatingCardBackgroundColorCustomized = false;
     bool followAlbumBackground = false;
@@ -151,6 +155,7 @@ struct MediaPopup::Impl {
     bool materialNeedsApply = true;
     media_popup_detail::MediaPopupBackdrop backdrop;
     graphics::AlbumGlowPainter albumGlow;
+    card_style::MicaTexture micaTexture;
     bool albumGlowStatic = false;
     bool albumGlowTimerRunning = false;
     bool coverDirty = true;
@@ -530,6 +535,10 @@ struct MediaPopup::Impl {
         return card_style::isMaterialBackground(backgroundModeForPage(page));
     }
 
+    bool acrylicBackdropActiveForPage(PopupPage page) const {
+        return card_style::isLiveBackdropMaterial(backgroundModeForPage(page));
+    }
+
     bool albumGlowActiveForPage(PopupPage page) const {
         return backgroundModeForPage(page) == MediaPopupBackground::AlbumGlow;
     }
@@ -576,10 +585,6 @@ struct MediaPopup::Impl {
         return backgroundModeForPage(currentPage());
     }
 
-    bool materialBackgroundActive() const {
-        return materialBackgroundActiveForPage(currentPage());
-    }
-
     bool backdropTextContrastEnabledForPage(PopupPage page) const {
         // 媒体卡片、每日一言/快捷启动卡片与三种材质/纯色/凝光共用同一个动态文字颜色开关。
         (void)page;
@@ -589,7 +594,7 @@ struct MediaPopup::Impl {
     bool hasBackdropTextContrastForPage(PopupPage page) const {
         if (!backdropTextContrastEnabledForPage(page))
             return false;
-        return !materialBackgroundActiveForPage(page) || backdrop.hasContrastReady();
+        return !acrylicBackdropActiveForPage(page) || backdrop.hasContrastReady();
     }
 
     D2D1_COLOR_F solidCardFillForPage(PopupPage page) const {
@@ -604,11 +609,28 @@ struct MediaPopup::Impl {
     D2D1_COLOR_F cardFillForPage(PopupPage page) const {
         const auto& p = fluent::palette(fluent::ThemeTarget::Window);
         const MediaPopupBackground mode = backgroundModeForPage(page);
+        const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
         if (mode == MediaPopupBackground::Solid)
             return solidCardFillForPage(page);
         if (mode == MediaPopupBackground::AlbumGlow)
             return p.windowBg;
-        return card_style::materialTint(mode, fluent::isDarkMode(fluent::ThemeTarget::Window));
+        if (card_style::usesWallpaperMaterial(mode))
+            return card_style::micaFallbackFill(mode, dark);
+        return card_style::acrylicTint(mode, dark);
+    }
+
+    bool ensureMicaTexture(PopupPage page) {
+        if (!card_style::usesWallpaperMaterial(backgroundModeForPage(page)) ||
+            !card_style::micaMaterialAvailable())
+            return false;
+        auto* rt = renderer.renderTarget();
+        if (!rt || cardWidthPx <= 0 || cardHeightPx <= 0)
+            return false;
+        const RECT cardRect{cardScreenX, cardScreenY, cardScreenX + cardWidthPx,
+                            cardScreenY + cardHeightPx};
+        const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
+        return micaTexture.prepare(rt, cardRect, dpi, backgroundModeForPage(page), dark) &&
+               micaTexture.available();
     }
 
     D2D1_COLOR_F cardStrokeForPage(PopupPage page) const {
@@ -655,7 +677,13 @@ struct MediaPopup::Impl {
         const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
         const MediaPopupBackground mode = backgroundModeForPage(page);
         float luminance = 0.0f;
-        if (card_style::isMaterialBackground(mode)) {
+        if (card_style::usesWallpaperMaterial(mode)) {
+            if (ensureMicaTexture(page)) {
+                luminance = micaTexture.luminance();
+            } else {
+                luminance = card_style::colorLuminance(card_style::micaFallbackFill(mode, dark));
+            }
+        } else if (card_style::isLiveBackdropMaterial(mode)) {
             if (!backdrop.hasContrastReady()) {
                 resetBackdropTextColors();
                 return;
@@ -677,7 +705,7 @@ struct MediaPopup::Impl {
     void syncCaptureExclusion() {
         if (!hwnd)
             return;
-        const bool want = card_style::isMaterialBackground(backgroundMode);
+        const bool want = card_style::isLiveBackdropMaterial(backgroundMode);
         if (want == captureExcluded)
             return;
         if (want) {
@@ -705,12 +733,14 @@ struct MediaPopup::Impl {
         if (!hwnd)
             return;
         const bool run = visibility.visible() && !visibility.animating() && enabled &&
-                         materialBackgroundActive() && captureExcluded;
-        if (run == backdropTimerRunning)
+                         acrylicBackdropActiveForPage(currentPage()) && captureExcluded;
+        const UINT interval = static_cast<UINT>(card_timing::frameIntervalMs(hwnd, renderMode));
+        if (run == backdropTimerRunning && (!run || interval == backdropTimerInterval))
             return;
         backdropTimerRunning = run;
+        backdropTimerInterval = run ? interval : 0;
         if (run)
-            SetTimer(hwnd, kBackdropTimer, kBackdropRefreshMs, nullptr);
+            SetTimer(hwnd, kBackdropTimer, interval, nullptr);
         else
             KillTimer(hwnd, kBackdropTimer);
     }
@@ -908,6 +938,7 @@ struct MediaPopup::Impl {
         textEdgeFadeLayer.Reset();
         backdrop.releaseDynamicBackground();
         albumGlow.discardDeviceResources();
+        micaTexture.releaseDeviceResources();
         fmtSource.Reset();
         fmtTimeRight.Reset();
         fmtTitle.Reset();
@@ -1211,7 +1242,7 @@ struct MediaPopup::Impl {
 
     bool captureBackdrop(bool force = false) {
         const MediaPopupBackground mode = activeBackgroundMode();
-        if (!card_style::isMaterialBackground(mode))
+        if (!card_style::isLiveBackdropMaterial(mode))
             return true;
         if (backdrop.needsRecapture(categoryTransition.active()))
             resetBackdropTextColors();
@@ -2497,24 +2528,29 @@ struct MediaPopup::Impl {
             previousFill = brushBackground->GetColor();
         const MediaPopupBackground mode = backgroundModeForPage(page);
         const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
-        const bool materialMode = card_style::isMaterialBackground(mode);
-        const bool materialReady = materialMode && backdrop.hasBackdrop();
+        const bool micaMode = card_style::usesWallpaperMaterial(mode);
+        const bool micaReady = micaMode && ensureMicaTexture(page);
+        const bool acrylic = card_style::isLiveBackdropMaterial(mode);
+        const bool backdropReady = acrylic && backdrop.hasBackdrop();
         if (brushBackground) {
-            brushBackground->SetColor(
-                materialMode && !materialReady
-                    ? fluent::palette(fluent::ThemeTarget::Window).cardFillSolid
-                    : cardFillForPage(page));
+            if (micaMode) {
+                brushBackground->SetColor(card_style::micaFallbackFill(mode, dark));
+            } else {
+                brushBackground->SetColor(
+                    acrylic && !backdropReady
+                        ? fluent::palette(fluent::ThemeTarget::Window).cardFillSolid
+                        : cardFillForPage(page));
+            }
         }
-        backdrop.drawBackdrop(rt, w, h, materialReady, useCachedLayer);
+        if (acrylic)
+            backdrop.drawBackdrop(rt, w, h, backdropReady, useCachedLayer);
 
         const auto card = D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h),
                                              kPopupCornerDip, kPopupCornerDip);
-        rt->FillRoundedRectangle(card, brushBackground.Get());
-        if (materialReady && card_style::materialAccentAlpha(mode, dark) > 0.0f &&
-            brushBackground) {
-            brushBackground->SetColor(card_style::materialAccentTint(mode, dark));
+        if (micaReady)
+            micaTexture.draw(rt, card);
+        else
             rt->FillRoundedRectangle(card, brushBackground.Get());
-        }
         if (albumGlowActiveForPage(page))
             drawAlbumGlow(rt, card);
         // 卡片外缘不画描边：与资源浮窗统一为“无外描边 + 根阴影”。
@@ -3018,14 +3054,14 @@ struct MediaPopup::Impl {
         const auto resourcesReady = runtime_log::uiTimeMs();
         const bool categoryTransitionNeedsBackdrop =
             categoryTransition.active() &&
-            (materialBackgroundActiveForPage(categorySnapshot.from) ||
-             materialBackgroundActiveForPage(currentPage()));
+            (acrylicBackdropActiveForPage(categorySnapshot.from) ||
+             acrylicBackdropActiveForPage(currentPage()));
         const bool prewarmBackdrop =
-            !visibility.visible() && (materialBackgroundActiveForPage(PopupPage::Media) ||
-                                      materialBackgroundActiveForPage(PopupPage::Idle));
-        if (materialBackgroundActive() || categoryTransitionNeedsBackdrop || prewarmBackdrop)
-            captureBackdrop(!materialBackgroundActive() &&
-                            (categoryTransitionNeedsBackdrop || prewarmBackdrop));
+            !visibility.visible() && (acrylicBackdropActiveForPage(PopupPage::Media) ||
+                                      acrylicBackdropActiveForPage(PopupPage::Idle));
+        const bool acrylicActive = acrylicBackdropActiveForPage(currentPage());
+        if (acrylicActive || categoryTransitionNeedsBackdrop || prewarmBackdrop)
+            captureBackdrop(!acrylicActive && (categoryTransitionNeedsBackdrop || prewarmBackdrop));
         const auto backdropReady = runtime_log::uiTimeMs();
         if (needsMedia) {
             buildTextLayouts();
@@ -4744,7 +4780,7 @@ struct MediaPopup::Impl {
                 resumeLyricFollow();
             } else if (wp == kBackdropTimer) {
                 if (visibility.animating() || !visibility.visible() ||
-                    !materialBackgroundActive()) {
+                    !acrylicBackdropActiveForPage(currentPage())) {
                     KillTimer(hwnd, kBackdropTimer);
                     backdropTimerRunning = false;
                     return 0;
@@ -5066,7 +5102,7 @@ void MediaPopup::setBackgroundMode(MediaPopupBackground mode) {
             return;
         impl_->backgroundMode = mode;
         impl_->syncCaptureExclusion();
-        if (card_style::isMaterialBackground(mode)) {
+        if (card_style::isLiveBackdropMaterial(mode)) {
             impl_->backdrop.markDirty();
         } else {
             impl_->backdrop.releaseCaptureResources();
@@ -5161,6 +5197,15 @@ void MediaPopup::setPetVisible(bool on) {
         impl.scrollTickMs = 0;
         if (impl.visibility.visible() && !impl.idleMode)
             impl.renderOrDefer();
+    });
+}
+
+void MediaPopup::setRenderMode(int mode) {
+    enqueue([this, mode] {
+        if (impl_->renderMode == mode)
+            return;
+        impl_->renderMode = mode;
+        impl_->updateBackdropTimer();
     });
 }
 

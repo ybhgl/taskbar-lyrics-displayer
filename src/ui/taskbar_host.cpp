@@ -490,6 +490,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         theme.albumPaletteAvailable = media.hasDominantColor;
         theme.albumPalette = media.albumPalette;
         theme.flowEnabled = clientAnimations_ && !isRenderMode(RenderMode::Low);
+        // 使用宿主当前生效档位，多显示器下全屏降档只作用于目标宿主。
+        theme.renderMode = static_cast<int>(renderState_.mode());
         resourceHoverPanel_.setCardTheme(theme);
         resourceDetailPopup_.setCardTheme(theme);
     }
@@ -10393,6 +10395,8 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         const bool leavingStopped = isStoppedMode() && mode != RenderMode::Stopped;
         const bool wasMinimal = isMinimalMode();
         renderState_.setMode(mode);
+        if (appearance_)
+            applyResourceCardTheme(*appearance_);
         if (leavingStopped) {
             if (resourceMonitoringEnabled())
                 startResourceMonitoring();
@@ -10420,6 +10424,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
         }
         const bool popupAvailable = mediaPopupAvailable(isSessionVisible());
         mediaPopup.beginPresentationUpdate();
+        mediaPopup.setRenderMode(static_cast<int>(mode));
         mediaPopup.setAlbumGlowStatic(isRenderMode(RenderMode::Low));
         mediaPopup.setIdleContent(mediaIdlePresentation(idle), popupAvailable);
         mediaPopup.setMedia(media, popupAvailable);

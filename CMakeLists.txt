@@ -111,6 +111,9 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/settings/settings_store.cpp
     src/settings/taskbar_appearance.cpp
     src/ui/fluent_theme.cpp
+    src/ui/card_material.cpp
+    src/ui/card_timing.cpp
+    src/ui/mica_texture.cpp
     src/ui/markdown_document.cpp
     src/ui/media_popup/page_layout.cpp
     src/ui/text_edit_buffer.cpp
@@ -238,6 +241,7 @@ add_executable(WindowsTaskbarLyrics
     src/ui/settings/row_painters.cpp
     src/ui/settings/page_visuals.cpp
     src/ui/media_popup/backdrop_controller.cpp
+    src/ui/card_background.cpp
     src/ui/media_popup/page_painter_common.cpp
     src/ui/media_popup/media_page_painter.cpp
     src/ui/media_popup/idle_page_painter.cpp

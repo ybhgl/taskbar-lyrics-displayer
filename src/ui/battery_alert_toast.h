@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ui/popup_background_theme.h"
 #include "ui/ui_dispatcher.h"
 
 #include <functional>
@@ -36,6 +37,7 @@ public:
     // true 显示在目标显示器中上方，false 中下方
     void setPlacementTop(bool top);
     void setFollowMouseMonitor(bool follow);
+    void setCardTheme(const PopupCardTheme& theme);
     // 展出一条低电量提醒；已有提醒正在展示时按顺序排队。
     void showAlert(const BatteryAlertToastInfo& info);
     void hideImmediate();

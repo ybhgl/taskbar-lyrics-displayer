@@ -6,6 +6,9 @@
 #include "monitor/resource_selection.h"
 #include "monitor/resource_types.h"
 #include "ui/popup_placement.h"
+#include "ui/card_material.h"
+#include "ui/card_timing.h"
+#include "ui/popup_background_theme.h"
 #include "ui/resource_detail_tab.h"
 #include "model/battery_alert.h"
 #include "model/taskbar_appearance.h"
@@ -505,4 +508,66 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     EXPECT_EQ(clamped.batteryAlertDevices_.size(), 1u);
     EXPECT_EQ(clamped.batteryAlertDevices_[0].thresholdPercent, 1);
     EXPECT_FALSE(clamped.batteryAlertDevices_[0].enabled);
+}
+
+TEST_CASE("card_material.wallpaper_mica_and_focus_semantics") {
+    using card_style::applyMicaRecipe;
+    using card_style::colorLuminance;
+    using card_style::isLiveBackdropMaterial;
+    using card_style::micaFallbackFill;
+    using card_style::micaRecipe;
+    using card_style::usesWallpaperMaterial;
+    EXPECT_TRUE(usesWallpaperMaterial(MediaPopupBackground::Mica));
+    EXPECT_TRUE(usesWallpaperMaterial(MediaPopupBackground::MicaAlt));
+    EXPECT_FALSE(usesWallpaperMaterial(MediaPopupBackground::Acrylic));
+    EXPECT_TRUE(isLiveBackdropMaterial(MediaPopupBackground::Acrylic));
+    EXPECT_FALSE(isLiveBackdropMaterial(MediaPopupBackground::MicaAlt));
+
+    // 官方失焦/不支持回退色：Mica 用 SolidBackgroundFillColorBase，
+    // Mica Alt 用 SolidBackgroundFillColorBaseAlt。
+    const auto micaLight = micaFallbackFill(MediaPopupBackground::Mica, false);
+    const auto micaDark = micaFallbackFill(MediaPopupBackground::Mica, true);
+    const auto altLight = micaFallbackFill(MediaPopupBackground::MicaAlt, false);
+    const auto altDark = micaFallbackFill(MediaPopupBackground::MicaAlt, true);
+    EXPECT_EQ(static_cast<int>(std::lround(micaLight.r * 255.0f)), 243);
+    EXPECT_EQ(static_cast<int>(std::lround(micaDark.r * 255.0f)), 32);
+    EXPECT_EQ(static_cast<int>(std::lround(altLight.r * 255.0f)), 218);
+    EXPECT_EQ(static_cast<int>(std::lround(altDark.r * 255.0f)), 10);
+
+    // Mica 比 Mica Alt 更接近纯色：两项不透明度都更高，对壁纸亮度变化更不敏感。
+    const auto micaParams = micaRecipe(MediaPopupBackground::Mica, true);
+    const auto altParams = micaRecipe(MediaPopupBackground::MicaAlt, true);
+    EXPECT_TRUE(micaParams.tintOpacity > altParams.tintOpacity);
+    EXPECT_TRUE(micaParams.luminosityOpacity > altParams.luminosityOpacity);
+    const D2D1_COLOR_F wallpaper = D2D1::ColorF(0.58f, 0.42f, 0.24f, 1.0f);
+    const auto micaOut = applyMicaRecipe(wallpaper, MediaPopupBackground::Mica, true);
+    const auto altOut = applyMicaRecipe(wallpaper, MediaPopupBackground::MicaAlt, true);
+    EXPECT_TRUE(colorLuminance(micaOut) < colorLuminance(wallpaper));
+    EXPECT_TRUE(colorLuminance(altOut) < colorLuminance(wallpaper));
+    EXPECT_TRUE(micaOut.r != wallpaper.r || micaOut.g != wallpaper.g || micaOut.b != wallpaper.b);
+    // 深色主题遇到亮壁纸时仍保持较暗；Mica 的壁纸亮度变化幅度小于 Mica Alt。
+    const D2D1_COLOR_F brightWallpaper = D2D1::ColorF(0.90f, 0.90f, 0.90f, 1.0f);
+    const D2D1_COLOR_F darkWallpaper = D2D1::ColorF(0.10f, 0.10f, 0.10f, 1.0f);
+    const auto micaOnBright = applyMicaRecipe(brightWallpaper, MediaPopupBackground::Mica, true);
+    const auto micaOnDark = applyMicaRecipe(darkWallpaper, MediaPopupBackground::Mica, true);
+    const auto altOnBright = applyMicaRecipe(brightWallpaper, MediaPopupBackground::MicaAlt, true);
+    const auto altOnDark = applyMicaRecipe(darkWallpaper, MediaPopupBackground::MicaAlt, true);
+    EXPECT_TRUE(colorLuminance(micaOnBright) < 0.30f);
+    EXPECT_TRUE(std::fabs(colorLuminance(micaOnBright) - colorLuminance(micaOnDark)) <
+                std::fabs(colorLuminance(altOnBright) - colorLuminance(altOnDark)));
+    PopupCardTheme theme;
+    EXPECT_TRUE(theme.focused);
+}
+
+TEST_CASE("card_timing.max_frame_rate_limits_by_render_mode") {
+    using card_timing::maxFrameRateHz;
+    // 正常：跟随显示器刷新率；极简：最高 60Hz；低渲染/完全停止：最高 30Hz。
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Normal), 144), 144u);
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Normal), 60), 60u);
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Minimal), 144), 60u);
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Minimal), 30), 30u);
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Low), 144), 30u);
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Low), 24), 24u);
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Stopped), 144), 30u);
+    EXPECT_EQ(maxFrameRateHz(static_cast<int>(RenderMode::Normal), 0), 60u);
 }

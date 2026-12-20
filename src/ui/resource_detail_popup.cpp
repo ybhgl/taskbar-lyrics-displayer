@@ -2,6 +2,7 @@
 
 #include "logging/runtime_logger.h"
 #include "ui/anchored_popup.h"
+#include "ui/card_timing.h"
 #include "ui/fluent_theme.h"
 #include "ui/platform_icon.h"
 #include "ui/popup_placement.h"
@@ -34,6 +35,7 @@ constexpr UINT_PTR kCopyNoticeTimer = 2;
 constexpr UINT_PTR kGlowTimerId = 4;
 constexpr UINT_PTR kOutsidePollTimer = 5;
 constexpr UINT_PTR kAnimTimerId = 3;
+constexpr UINT_PTR kMoveFrameTimerId = 6;
 constexpr UINT kHideDelayMs = 300;
 constexpr UINT kCopyNoticeMs = 1200;
 constexpr UINT kOutsidePollMs = 20;
@@ -242,10 +244,16 @@ struct ResourceDetailPopup::Impl {
     POINT anchorPoint{};
     bool anchorVertical = false;
     bool anchorRight = false;
+    // 卡片中心位于触发光标下方时为 true（例如顶部任务栏），滑入/滑出方向随之翻转。
+    bool popupBelowAnchor = false;
     RECT prePinRect{};
     bool hasPrePinRect = false;
 
     bool dragging = false;
+    bool moveFrameRunning = false;
+    bool pendingDragMove = false;
+    POINT pendingDragPos{};
+    POINT appliedDragPos{};
     POINT dragCursor{};
     RECT dragWindowRect{};
 
@@ -257,6 +265,8 @@ struct ResourceDetailPopup::Impl {
     bool hasTabStripRect = false;
     PopupCardTheme cardTheme;
     bool hasCardTheme = false;
+    PopupCardTheme appliedCardTheme;
+    bool appliedCardThemeValid = false;
     bool glowTimerRunning = false;
     int glowTimerIntervalMs = 0;
     bool closing = false;
@@ -944,20 +954,28 @@ struct ResourceDetailPopup::Impl {
         const int heightPx = cardH + pad * 2;
         if (pinned) {
             RECT current{};
-            GetWindowRect(hwnd, &current);
-            int x = current.left;
-            int y = current.top;
+            const bool hasCurrent = GetWindowRect(hwnd, &current) != FALSE;
+            int x = hasCurrent ? current.left : 0;
+            int y = hasCurrent ? current.top : 0;
             if (!keepPinnedOrigin && hasPrePinRect) {
                 x = prePinRect.left;
                 y = prePinRect.top;
+                clampWindowToWorkArea(x, y, widthPx, heightPx);
             }
-            clampWindowToWorkArea(x, y, widthPx, heightPx);
+            // 固定后的位置由用户拖动决定：数据刷新、页签切换和尺寸变化都保持当前
+            // 左上角，即使窗口已被拖出屏幕/工作区，也不自动夹回安全范围。
+            popupBelowAnchor = y + pad + cardH / 2 > anchorPoint.y;
+            if (hasCurrent && x == current.left && y == current.top &&
+                widthPx == current.right - current.left &&
+                heightPx == current.bottom - current.top)
+                return;
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, widthPx, heightPx,
                          SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         } else if (!keepPinnedOrigin && hasPrePinRect) {
             int x = prePinRect.left;
             int y = prePinRect.top;
             clampWindowToWorkArea(x, y, widthPx, heightPx);
+            popupBelowAnchor = y + pad + cardH / 2 > anchorPoint.y;
             SetWindowPos(hwnd, HWND_TOPMOST, x, y, widthPx, heightPx,
                          SWP_NOACTIVATE | SWP_NOOWNERZORDER);
         } else {
@@ -970,6 +988,7 @@ struct ResourceDetailPopup::Impl {
                 return;
             const POINT origin = popup_placement::centerOnPoint(
                 anchorPoint, info.rcWork, card, static_cast<int>(std::lround(12.0f * s)));
+            popupBelowAnchor = origin.y + cardH / 2 > anchorPoint.y;
             // 卡片保持居中位置，窗口向外扩出阴影留白。
             SetWindowPos(hwnd, HWND_TOPMOST, origin.x - pad, origin.y - pad, widthPx, heightPx,
                          SWP_NOACTIVATE | SWP_NOOWNERZORDER);
@@ -1704,8 +1723,50 @@ struct ResourceDetailPopup::Impl {
         return surface.endDraw();
     }
 
-    void applyCardTheme() {
-        surface.setCardBackground(hasCardTheme ? cardTheme : PopupCardTheme{});
+    bool cardFocused() const { return !pinned || popupHover || dragging; }
+
+    bool applyCardTheme() {
+        PopupCardTheme effective = hasCardTheme ? cardTheme : PopupCardTheme{};
+        if (hasCardTheme)
+            effective.focused = cardFocused();
+        if (appliedCardThemeValid && appliedCardTheme == effective)
+            return false;
+        appliedCardTheme = effective;
+        appliedCardThemeValid = true;
+        surface.setCardBackground(effective);
+        return true;
+    }
+
+    void applyPendingDragFrame() {
+        if (!hwnd || !dragging || !pinned || !pendingDragMove)
+            return;
+        pendingDragMove = false;
+        if (appliedDragPos.x == pendingDragPos.x && appliedDragPos.y == pendingDragPos.y)
+            return;
+        appliedDragPos = pendingDragPos;
+        SetWindowPos(hwnd, HWND_TOPMOST, pendingDragPos.x, pendingDragPos.y, 0, 0,
+                     SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+        // 先更新窗口位置，再在同一帧按新屏幕矩形重算 Mica 壁纸映射与亚克力抓屏。
+        render();
+    }
+
+    void stopMoveFrameTimer() {
+        if (!hwnd || !moveFrameRunning)
+            return;
+        KillTimer(hwnd, kMoveFrameTimerId);
+        moveFrameRunning = false;
+        pendingDragMove = false;
+    }
+
+    void startMoveFrameTimer() {
+        if (!hwnd || moveFrameRunning)
+            return;
+        const UINT interval =
+            card_timing::frameIntervalMs(hwnd, hasCardTheme ? cardTheme.renderMode : 0);
+        if (SetTimer(hwnd, kMoveFrameTimerId, interval, nullptr)) {
+            moveFrameRunning = true;
+            appliedDragPos = {INT_MIN, INT_MIN};
+        }
     }
 
     void updateGlowTimer() {
@@ -1749,6 +1810,7 @@ struct ResourceDetailPopup::Impl {
     void hideImmediate() {
         if (!hwnd)
             return;
+        stopMoveFrameTimer();
         KillTimer(hwnd, kHideTimer);
         KillTimer(hwnd, kCopyNoticeTimer);
         KillTimer(hwnd, kOutsidePollTimer);
@@ -1767,6 +1829,7 @@ struct ResourceDetailPopup::Impl {
         hoverKind = -1;
         hoverIndex = 0;
         visible = false;
+        applyCardTheme();
         surface.hideWindow(hwnd);
         updateGlowTimer();
     }
@@ -1789,6 +1852,7 @@ struct ResourceDetailPopup::Impl {
         hasPrePinRect = false;
         hoverKind = -1;
         hoverIndex = 0;
+        applyCardTheme();
         if (!visible) {
             surface.clearCaptureExclusion(hwnd);
             updateGlowTimer();
@@ -1800,10 +1864,10 @@ struct ResourceDetailPopup::Impl {
             hideImmediate();
             return;
         }
-        // 与媒体卡片一致的整卡滑出动画：行程为卡片尺寸 + 与锚点间距，横向向下滑出、竖向沿侧滑出。
+        // 与媒体卡片一致的整卡滑出动画：始终朝触发任务栏一侧收回。
         const float travel = cardTravelPx();
         closeOffsetX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
-        closeOffsetY = anchorVertical ? 0.0f : travel;
+        closeOffsetY = verticalRevealOffset(travel);
         if (!surface.animateCardTo(closeOffsetX, closeOffsetY,
                                    anchored_popup::Surface::kCloseAnimationMs)) {
             hideImmediate();
@@ -1844,9 +1908,17 @@ struct ResourceDetailPopup::Impl {
         }
         hoverKind = -1;
         hoverIndex = 0;
+        applyCardTheme();
         updateOutsidePoll();
         updateGlowTimer();
         render();
+    }
+
+    float verticalRevealOffset(float travel) const {
+        if (anchorVertical)
+            return 0.0f;
+        // 顶部任务栏时卡片位于锚点下方，从上方（任务栏一侧）滑入/收回。
+        return popupBelowAnchor ? -travel : travel;
     }
 
     float cardTravelPx() const {
@@ -1872,6 +1944,7 @@ struct ResourceDetailPopup::Impl {
         anchorVertical = verticalTaskbar;
         anchorRight = popupOnRight;
         anchorSet = true;
+        applyCardTheme();
         // 每次打开都按当前任务栏展示的设备（点击格带入的 ID）重新定位页签，
         // 同类型切换到另一台设备时也不会残留旧页签。
         const size_t nextTab =
@@ -1884,9 +1957,6 @@ struct ResourceDetailPopup::Impl {
         refreshContent();
         anchorHover = true;
         KillTimer(hwnd, kHideTimer);
-        const float travel = cardTravelPx();
-        const float fromX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
-        const float fromY = anchorVertical ? 0.0f : travel;
         if (closing) {
             // 收起动画途中重新打开：从当前进度反向恢复。
             KillTimer(hwnd, kAnimTimerId);
@@ -1909,13 +1979,19 @@ struct ResourceDetailPopup::Impl {
             updateOutsidePoll();
             return;
         }
-        if (!visible) {
+        const bool opening = !visible;
+        if (opening) {
             pinned = false;
             surface.syncBackdrop(hwnd);
+        }
+        placeAndSize();
+        if (opening) {
+            const float travel = cardTravelPx();
+            const float fromX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
+            const float fromY = verticalRevealOffset(travel);
             surface.setNextRevealAnimation(fromX, fromY,
                                            anchored_popup::Surface::kOpenAnimationMs);
         }
-        placeAndSize();
         if (!render())
             return;
         if (!visible) {
@@ -1985,7 +2061,9 @@ struct ResourceDetailPopup::Impl {
         case WM_CREATE:
             return 0;
         case WM_MOUSEMOVE: {
+            const bool wasHover = popupHover;
             popupHover = true;
+            const bool focusChanged = !wasHover && applyCardTheme();
             trackMouseLeave();
             KillTimer(hwnd, kHideTimer);
             const float x = surface.cardDip(GET_X_LPARAM(lp));
@@ -1993,35 +2071,43 @@ struct ResourceDetailPopup::Impl {
             if (dragging && pinned) {
                 POINT cursor{};
                 GetCursorPos(&cursor);
-                const RECT target{dragWindowRect.left + (cursor.x - dragCursor.x),
-                                  dragWindowRect.top + (cursor.y - dragCursor.y),
-                                  dragWindowRect.right + (cursor.x - dragCursor.x),
-                                  dragWindowRect.bottom + (cursor.y - dragCursor.y)};
-                SetWindowPos(hwnd, HWND_TOPMOST, target.left, target.top, 0, 0,
-                             SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER);
+                const int dx = cursor.x - dragCursor.x;
+                const int dy = cursor.y - dragCursor.y;
+                pendingDragPos = {dragWindowRect.left + dx, dragWindowRect.top + dy};
+                pendingDragMove = true;
+                if (!moveFrameRunning) {
+                    // 首帧立即跟手；后续高频鼠标事件合并到下一刷新帧。
+                    startMoveFrameTimer();
+                    applyPendingDragFrame();
+                }
+                if (focusChanged && visible && !moveFrameRunning)
+                    render();
                 return 0;
             }
             DetailHit hit;
             const bool found = hitTest(x, y, hit);
             const int nextKind = found ? hit.kind : -1;
             const size_t nextIndex = found ? hit.index : 0;
-            if (nextKind != hoverKind || nextIndex != hoverIndex) {
+            if (nextKind != hoverKind || nextIndex != hoverIndex || focusChanged) {
                 hoverKind = nextKind;
                 hoverIndex = nextIndex;
-                render();
+                if (visible && !closing)
+                    render();
             }
             return 0;
         }
-        case WM_MOUSELEAVE:
+        case WM_MOUSELEAVE: {
             popupHover = false;
-            if (hoverKind != -1) {
+            const bool focusChanged = applyCardTheme();
+            if (hoverKind != -1 || focusChanged) {
                 hoverKind = -1;
                 hoverIndex = 0;
-                if (visible)
+                if (visible && !closing)
                     render();
             }
             scheduleHide();
             return 0;
+        }
         case WM_MOUSEWHEEL: {
             if (hasTabStripRect && tabScrollMax > 0.0f) {
                 POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -2078,14 +2164,18 @@ struct ResourceDetailPopup::Impl {
         }
         case WM_LBUTTONUP:
             if (dragging) {
+                applyPendingDragFrame();
                 dragging = false;
+                stopMoveFrameTimer();
                 if (GetCapture() == hwnd)
                     ReleaseCapture();
             }
             return 0;
         case WM_CAPTURECHANGED:
             if (dragging) {
+                applyPendingDragFrame();
                 dragging = false;
+                stopMoveFrameTimer();
                 render();
             }
             return 0;
@@ -2105,8 +2195,14 @@ struct ResourceDetailPopup::Impl {
                 if (visible)
                     render();
             } else if (wp == kGlowTimerId) {
-                if (visible && !closing)
+                if (visible && !closing && !moveFrameRunning)
                     render();
+            } else if (wp == kMoveFrameTimerId) {
+                if (dragging && pinned && visible && !closing) {
+                    applyPendingDragFrame();
+                } else {
+                    stopMoveFrameTimer();
+                }
             } else if (wp == kAnimTimerId) {
                 KillTimer(hwnd, kAnimTimerId);
                 if (closing)
@@ -2155,6 +2251,7 @@ struct ResourceDetailPopup::Impl {
             KillTimer(h, kGlowTimerId);
             KillTimer(h, kOutsidePollTimer);
             KillTimer(h, kAnimTimerId);
+            KillTimer(h, kMoveFrameTimerId);
             glowTimerRunning = false;
             glowTimerIntervalMs = 0;
             outsidePollRunning = false;
@@ -2219,10 +2316,8 @@ void ResourceDetailPopup::setData(const system_monitor::ResourceSnapshot& snapsh
     if (!impl_->visible || impl_->closing)
         return;
     impl_->refreshContent();
-    if (impl_->pinned)
-        impl_->placeAndSize(true);
-    else
-        impl_->placeAndSize(true);
+    // 固定窗保持被拖动的当前位置；非固定窗仍以当前光标锚点重排尺寸与位置。
+    impl_->placeAndSize(true);
     impl_->render();
 }
 
@@ -2231,6 +2326,7 @@ void ResourceDetailPopup::setCardTheme(const PopupCardTheme& theme) {
         return;
     impl_->cardTheme = theme;
     impl_->hasCardTheme = true;
+    impl_->appliedCardThemeValid = false;
     impl_->applyCardTheme();
     if (impl_->hwnd) {
         impl_->surface.syncBackdrop(impl_->hwnd);

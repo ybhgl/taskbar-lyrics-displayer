@@ -46,10 +46,26 @@ public:
                          float cornerDip, bool enabled) const;
 
 private:
+    void releaseGdiCapture();
+
     bool dirty_ = true;
     bool dynamicBackgroundDirty_ = true;
     float lastLuminance_ = -1.0f;
-    D2D1_RECT_F sourceRect_{};
+    // 最近一次抓屏位图相对卡片左上角的 DIP 偏移与尺寸，支持卡片部分越出虚拟桌面。
+    D2D1_POINT_2F captureOffsetDip_{0.0f, 0.0f};
+    D2D1_SIZE_F captureSizeDip_{0.0f, 0.0f};
+
+    // 持久化抓屏缓冲：避免高刷新率下每帧创建/销毁 DIB、内存 DC、位图与模糊效果。
+    HDC memoryDc_ = nullptr;
+    HBITMAP dib_ = nullptr;
+    HGDIOBJ oldBitmap_ = nullptr;
+    void* pixels_ = nullptr;
+    int captureWidthPx_ = 0;
+    int captureHeightPx_ = 0;
+    int bitmapWidthPx_ = 0;
+    int bitmapHeightPx_ = 0;
+    UINT bitmapDpi_ = 0;
+    float blurSigmaDip_ = 0.0f;
 
     Microsoft::WRL::ComPtr<ID2D1Bitmap1> bmp_;
     Microsoft::WRL::ComPtr<ID2D1Effect> blur_;

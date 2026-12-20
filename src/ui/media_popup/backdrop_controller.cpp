@@ -22,10 +22,33 @@ constexpr CLSID kGaussianBlurClsid = {
 
 } // namespace
 
+void MediaPopupBackdrop::releaseGdiCapture() {
+    if (memoryDc_ && oldBitmap_ && oldBitmap_ != HGDI_ERROR)
+        SelectObject(memoryDc_, oldBitmap_);
+    oldBitmap_ = nullptr;
+    if (memoryDc_) {
+        DeleteDC(memoryDc_);
+        memoryDc_ = nullptr;
+    }
+    if (dib_) {
+        DeleteObject(dib_);
+        dib_ = nullptr;
+    }
+    pixels_ = nullptr;
+    captureWidthPx_ = 0;
+    captureHeightPx_ = 0;
+}
+
 void MediaPopupBackdrop::releaseCaptureResources() {
     bmp_.Reset();
     blur_.Reset();
-    sourceRect_ = {};
+    releaseGdiCapture();
+    bitmapWidthPx_ = 0;
+    bitmapHeightPx_ = 0;
+    bitmapDpi_ = 0;
+    blurSigmaDip_ = 0.0f;
+    captureOffsetDip_ = D2D1::Point2F(0.0f, 0.0f);
+    captureSizeDip_ = D2D1::SizeF(0.0f, 0.0f);
     lastLuminance_ = -1.0f;
     dirty_ = true;
 }
@@ -94,10 +117,6 @@ bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, U
     }
 
     dirty_ = false;
-    blur_.Reset();
-    bmp_.Reset();
-    sourceRect_ = {};
-    lastLuminance_ = -1.0f;
     if ((!force && !frostedActive) || !hwnd)
         return true;
 
@@ -149,11 +168,11 @@ bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, U
 
     const int width = captureRect.right - captureRect.left;
     const int height = captureRect.bottom - captureRect.top;
+    if (width <= 0 || height <= 0)
+        return false;
     const int cardLeft = cardRect.left - captureRect.left;
     const int cardTop = cardRect.top - captureRect.top;
-    if (cardLeft < 0 || cardTop < 0 || cardLeft + cardWidthPx > width ||
-        cardTop + cardHeightPx > height)
-        return false;
+    // 卡片部分拖出虚拟桌面时仍抓取与桌面的可见交集；屏幕外部分由圆角裁剪隐藏。
 
     // 首次显示时窗口本来是隐藏的；切换设置或主题时可能已经可见，
     // 临时隐藏它再抓取，避免把自己的卡片拍进背景图形成递归灰层。
@@ -177,80 +196,132 @@ bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, U
             ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     };
 
+    if (!memoryDc_ || !dib_ || !pixels_ || captureWidthPx_ != width ||
+        captureHeightPx_ != height) {
+        releaseGdiCapture();
+        HDC screenDc = GetDC(nullptr);
+        if (!screenDc) {
+            restoreWindows();
+            return false;
+        }
+        BITMAPINFO bitmapInfo{};
+        bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
+        bitmapInfo.bmiHeader.biWidth = width;
+        bitmapInfo.bmiHeader.biHeight = -height;
+        bitmapInfo.bmiHeader.biPlanes = 1;
+        bitmapInfo.bmiHeader.biBitCount = 32;
+        bitmapInfo.bmiHeader.biCompression = BI_RGB;
+        void* pixels = nullptr;
+        dib_ = CreateDIBSection(screenDc, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
+        memoryDc_ = dib_ ? CreateCompatibleDC(screenDc) : nullptr;
+        if (memoryDc_ && dib_) {
+            oldBitmap_ = SelectObject(memoryDc_, dib_);
+            pixels_ = pixels;
+            captureWidthPx_ = width;
+            captureHeightPx_ = height;
+        } else {
+            releaseGdiCapture();
+        }
+        ReleaseDC(nullptr, screenDc);
+        if (!memoryDc_ || !pixels_) {
+            restoreWindows();
+            return false;
+        }
+    }
+
     HDC screenDc = GetDC(nullptr);
-    if (!screenDc) {
-        restoreWindows();
-        return false;
-    }
-
-    BITMAPINFO bitmapInfo{};
-    bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
-    bitmapInfo.bmiHeader.biWidth = width;
-    bitmapInfo.bmiHeader.biHeight = -height;
-    bitmapInfo.bmiHeader.biPlanes = 1;
-    bitmapInfo.bmiHeader.biBitCount = 32;
-    bitmapInfo.bmiHeader.biCompression = BI_RGB;
-
-    void* pixels = nullptr;
-    HBITMAP dib = CreateDIBSection(screenDc, &bitmapInfo, DIB_RGB_COLORS, &pixels, nullptr, 0);
-    HDC memoryDc = dib ? CreateCompatibleDC(screenDc) : nullptr;
-    HGDIOBJ oldBitmap = nullptr;
     bool copied = false;
-    if (memoryDc && dib) {
-        oldBitmap = SelectObject(memoryDc, dib);
-        if (oldBitmap && oldBitmap != HGDI_ERROR)
-            copied = BitBlt(memoryDc, 0, 0, width, height, screenDc, captureRect.left,
-                            captureRect.top, SRCCOPY | CAPTUREBLT) != FALSE;
+    if (screenDc) {
+        copied = BitBlt(memoryDc_, 0, 0, width, height, screenDc, captureRect.left,
+                        captureRect.top, SRCCOPY | CAPTUREBLT) != FALSE;
+        ReleaseDC(nullptr, screenDc);
     }
-    if (oldBitmap && oldBitmap != HGDI_ERROR)
-        SelectObject(memoryDc, oldBitmap);
-    if (memoryDc)
-        DeleteDC(memoryDc);
-    ReleaseDC(nullptr, screenDc);
     restoreWindows();
-    if (!copied || !pixels) {
-        if (dib)
-            DeleteObject(dib);
-        return false;
-    }
-
-    const auto* cardPixels = static_cast<const uint8_t*>(pixels) +
-        (static_cast<size_t>(cardTop) * width + cardLeft) * 4;
-    lastLuminance_ = graphics::backdropLuminance(cardPixels, cardWidthPx, cardHeightPx, width);
-
-    if (!rt) {
-        DeleteObject(dib);
-        return false;
-    }
-    const auto props = D2D1::BitmapProperties1(
-        D2D1_BITMAP_OPTIONS_NONE,
-        D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-        static_cast<float>(dpi), static_cast<float>(dpi));
-    Microsoft::WRL::ComPtr<ID2D1Bitmap1> captured;
-    const HRESULT bitmapHr = rt->CreateBitmap(
-        D2D1::SizeU(static_cast<UINT>(width), static_cast<UINT>(height)),
-        pixels, static_cast<UINT>(width * 4), &props, &captured);
-    DeleteObject(dib);
-    if (FAILED(bitmapHr) || !captured)
+    if (!copied)
         return false;
 
-    bmp_ = std::move(captured);
-    sourceRect_ = D2D1::RectF(toDip(cardLeft), toDip(cardTop),
-                              toDip(cardLeft + cardWidthPx), toDip(cardTop + cardHeightPx));
-
-    Microsoft::WRL::ComPtr<ID2D1Effect> blur;
-    HRESULT hr = rt->CreateEffect(kGaussianBlurClsid, &blur);
-    if (SUCCEEDED(hr) && blur) {
-        blur->SetInput(0, bmp_.Get());
-        hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, blurSigmaDip);
-        if (SUCCEEDED(hr))
-            hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-                                D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED);
-        if (SUCCEEDED(hr))
-            hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
-        if (SUCCEEDED(hr))
-            blur_ = std::move(blur);
+    const auto* pixels = static_cast<const uint8_t*>(pixels_);
+    // 只采样抓屏缓冲内可见的卡片交集，避免卡片越出屏幕后越界读取或误判亮度。
+    const int visibleLeft = std::max(0, cardLeft);
+    const int visibleTop = std::max(0, cardTop);
+    const int visibleRight = std::min(width, cardLeft + cardWidthPx);
+    const int visibleBottom = std::min(height, cardTop + cardHeightPx);
+    const int visibleWidth = visibleRight - visibleLeft;
+    const int visibleHeight = visibleBottom - visibleTop;
+    if (visibleWidth > 0 && visibleHeight > 0) {
+        const auto* visiblePixels =
+            pixels + (static_cast<size_t>(visibleTop) * width + visibleLeft) * 4;
+        constexpr int kSamplesX = 8;
+        constexpr int kSamplesY = 8;
+        uint8_t samples[kSamplesX * kSamplesY * 4]{};
+        const int sampleW = std::min(kSamplesX, visibleWidth);
+        const int sampleH = std::min(kSamplesY, visibleHeight);
+        for (int y = 0; y < sampleH; ++y) {
+            const int sy = std::min(visibleHeight - 1, (y * visibleHeight) / sampleH);
+            for (int x = 0; x < sampleW; ++x) {
+                const int sx = std::min(visibleWidth - 1, (x * visibleWidth) / sampleW);
+                const uint8_t* src = visiblePixels + (static_cast<size_t>(sy) * width + sx) * 4;
+                uint8_t* dst = samples + (y * sampleW + x) * 4;
+                dst[0] = src[0];
+                dst[1] = src[1];
+                dst[2] = src[2];
+                dst[3] = 255;
+            }
+        }
+        lastLuminance_ = graphics::backdropLuminance(samples, sampleW, sampleH);
     }
+
+    if (!rt)
+        return false;
+    const bool bitmapNeedsCreate = !bmp_ || bitmapWidthPx_ != width ||
+                                   bitmapHeightPx_ != height || bitmapDpi_ != dpi;
+    if (bitmapNeedsCreate) {
+        bmp_.Reset();
+        blur_.Reset();
+        const auto props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE,
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
+            static_cast<float>(dpi), static_cast<float>(dpi));
+        if (FAILED(rt->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT>(width), static_cast<UINT>(height)), pixels,
+                static_cast<UINT>(width * 4), &props, &bmp_)) ||
+            !bmp_)
+            return false;
+        bitmapWidthPx_ = width;
+        bitmapHeightPx_ = height;
+        bitmapDpi_ = dpi;
+        blurSigmaDip_ = 0.0f;
+    } else {
+        const D2D1_RECT_U fullRect{0, 0, static_cast<UINT>(width),
+                                   static_cast<UINT>(height)};
+        if (FAILED(bmp_->CopyFromMemory(&fullRect, pixels, static_cast<UINT32>(width * 4)))) {
+            releaseCaptureResources();
+            return false;
+        }
+    }
+
+    if (!blur_ || blurSigmaDip_ != blurSigmaDip) {
+        blur_.Reset();
+        Microsoft::WRL::ComPtr<ID2D1Effect> blur;
+        HRESULT hr = rt->CreateEffect(kGaussianBlurClsid, &blur);
+        if (SUCCEEDED(hr) && blur) {
+            blur->SetInput(0, bmp_.Get());
+            hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, blurSigmaDip);
+            if (SUCCEEDED(hr))
+                hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
+                                    D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED);
+            if (SUCCEEDED(hr))
+                hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
+            if (SUCCEEDED(hr))
+                blur_ = std::move(blur);
+        }
+        if (blur_)
+            blurSigmaDip_ = blurSigmaDip;
+    }
+    captureOffsetDip_ =
+        D2D1::Point2F(toDip(captureRect.left - cardRect.left),
+                      toDip(captureRect.top - cardRect.top));
+    captureSizeDip_ = D2D1::SizeF(toDip(width), toDip(height));
     return true;
 }
 
@@ -270,17 +341,25 @@ void MediaPopupBackdrop::drawBackdrop(ID2D1DeviceContext* rt, float widthDip, fl
                           D2D1::InfiniteRect(), clip_.Get(),
                           D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
                       clipLayer);
+    } else {
+        rt->PushAxisAlignedClip(D2D1::RectF(0.0f, 0.0f, widthDip, heightDip),
+                                D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
     }
     if (blur_) {
-        const D2D1_POINT_2F offset = D2D1::Point2F(0.0f, 0.0f);
-        rt->DrawImage(blur_.Get(), &offset, &sourceRect_, D2D1_INTERPOLATION_MODE_LINEAR,
+        const D2D1_POINT_2F offset = captureOffsetDip_;
+        rt->DrawImage(blur_.Get(), &offset, nullptr, D2D1_INTERPOLATION_MODE_LINEAR,
                       D2D1_COMPOSITE_MODE_SOURCE_OVER);
-    } else {
-        rt->DrawBitmap(bmp_.Get(), D2D1::RectF(0.0f, 0.0f, widthDip, heightDip), 1.0f,
-                       D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, sourceRect_);
+    } else if (bmp_) {
+        rt->DrawBitmap(bmp_.Get(),
+                       D2D1::RectF(captureOffsetDip_.x, captureOffsetDip_.y,
+                                   captureOffsetDip_.x + captureSizeDip_.width,
+                                   captureOffsetDip_.y + captureSizeDip_.height),
+                       1.0f, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
     }
     if (clipped)
         rt->PopLayer();
+    else
+        rt->PopAxisAlignedClip();
 }
 
 void MediaPopupBackdrop::drawDynamicTint(ID2D1DeviceContext* rt, float widthDip, float heightDip,

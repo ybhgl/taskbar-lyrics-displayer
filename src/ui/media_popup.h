@@ -50,6 +50,8 @@ public:
     void setAutoTextContrast(bool on);
     // 低渲染模式下动态凝光保持静态渐变，不驱动流动定时器。
     void setAlbumGlowStatic(bool on);
+    // 渲染/省电档位（RenderMode 整数值），限制亚克力抓屏等背景刷新最高帧率。
+    void setRenderMode(int mode);
     void setSongTransitionEnabled(bool on);
     void setSongTransitionStyle(SongTransitionStyle style);
     // 歌词面板开关（设置「媒体卡片歌词面板」）；关闭时收起已打开的面板。

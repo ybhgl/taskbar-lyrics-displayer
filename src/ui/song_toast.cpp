@@ -2,15 +2,15 @@
 #include "ui/font_sizes.h"
 
 #include "util/com_release.h"
-#include "graphics/pixel_luminance.h"
 
 #include "fluent_theme.h"
 #include "logging/runtime_logger.h"
 #include "graphics/composition_renderer.h"
 #include "media_control_icons.h"
 #include "platform_icon.h"
+#include "ui/card_background.h"
+#include "ui/card_material.h"
 
-#include <d2d1effects.h>
 #include <dwrite.h>
 #include <dwmapi.h>
 #include <gdiplus.h>
@@ -23,8 +23,6 @@
 #include <vector>
 
 namespace {
-using graphics::backdropLuminance;
-
 constexpr wchar_t kWndClassName[] = L"QQMusicLyricSongToast";
 constexpr UINT_PTR kEnterTimer = 1;
 constexpr UINT_PTR kAutoHideTimer = 2;
@@ -32,6 +30,7 @@ constexpr UINT_PTR kCloseTimer = 3;
 constexpr UINT_PTR kScrollTimer = 4;
 constexpr UINT_PTR kContentTimer = 5;
 constexpr UINT_PTR kDeviceIdleTimer = 6;
+constexpr UINT_PTR kCardTimer = 7;
 constexpr UINT kDeviceIdleMs = 5000;
 constexpr UINT kContentAnimationMs = 160;
 constexpr UINT kEnterAnimationMs = 240;
@@ -43,8 +42,8 @@ constexpr float kScrollSpeedDip = 24.0f;
 constexpr float kToastHeightDip = 64.0f;
 constexpr float kToastMinWidthDip = 248.0f;
 constexpr float kToastMaxWidthDip = 320.0f;
-constexpr float kToastRadiusDip = 12.0f;
-constexpr float kShadowPaddingDip = 8.0f;
+constexpr float kToastRadiusDip = 10.0f;
+constexpr float kShadowPaddingDip = 12.0f;
 constexpr float kCoverSizeDip = 36.0f;
 constexpr float kCoverRadiusDip = 8.0f;
 constexpr float kCoverLeftDip = 10.0f;
@@ -62,9 +61,12 @@ constexpr float kBottomMarginDip = 20.0f;
 constexpr float kEnterTravelDip = 12.0f;
 constexpr float kExitTravelDip = 6.0f;
 
-// d2d1effects.h 只声明这个 GUID；与 media_popup.cpp 相同，这里保留内部定义。
-constexpr CLSID kGaussianBlurClsid = {
-    0x1feb6d69, 0x2fe6, 0x4ac9, {0x8c, 0x58, 0x1d, 0x7f, 0x93, 0xe7, 0xa6, 0xa5}};
+PopupCardTheme defaultToastCardTheme() {
+    PopupCardTheme theme;
+    theme.enabled = true;
+    theme.mode = MediaPopupBackground::Solid;
+    return theme;
+}
 
 } // namespace
 
@@ -87,11 +89,12 @@ struct SongToast::Impl {
     bool themeDirty = true;
     bool themeRefreshPending = false;
     bool materialNeedsApply = true;
-    bool backdropDirty = true;
     bool coverDirty = true;
     bool sourceIconDirty = true;
     bool textDirty = true;
     bool scrollTimerRunning = false;
+    bool cardTimerRunning = false;
+    int cardTimerIntervalMs = 0;
     bool clientAnimations = true;
 
     OverlayMediaInfo media;
@@ -106,13 +109,12 @@ struct SongToast::Impl {
 
     CompositionRenderer renderer;
     uint64_t deviceGeneration = 0;
+    PopupCardTheme cardTheme = defaultToastCardTheme();
+    card_ui::CardBackground cardBackground;
     ID2D1SolidColorBrush* brushBackground = nullptr;
-    ID2D1SolidColorBrush* brushStroke = nullptr;
     ID2D1SolidColorBrush* brushText = nullptr;
     ID2D1SolidColorBrush* brushSecondary = nullptr;
     ID2D1SolidColorBrush* brushControl = nullptr;
-    ID2D1SolidColorBrush* brushTint = nullptr;
-    ID2D1SolidColorBrush* brushShadow = nullptr;
     ID2D1Layer* contentLayer = nullptr;
     ID2D1LinearGradientBrush* brushTextEdgeFade = nullptr;
     ID2D1Layer* textEdgeFadeLayer = nullptr;
@@ -133,10 +135,6 @@ struct SongToast::Impl {
     ID2D1Bitmap* sourceIconBmp = nullptr;
     ID2D1RoundedRectangleGeometry* coverClip = nullptr;
     ID2D1Layer* coverLayer = nullptr;
-    ID2D1Bitmap* backdropBmp = nullptr;
-    ID2D1Effect* backdropBlur = nullptr;
-    float lastBackdropLuminance = 0.0f;
-    bool hasBackdropLuminance = false;
 
     static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         Impl* self = nullptr;
@@ -171,12 +169,15 @@ struct SongToast::Impl {
         KillTimer(hwnd, kScrollTimer);
         KillTimer(hwnd, kContentTimer);
         KillTimer(hwnd, kDeviceIdleTimer);
+        KillTimer(hwnd, kCardTimer);
         deviceReleaseAt = 0;
         contentStartMs = 0;
         closeStartMs = 0;
         closeTravelPx = 0.0f;
         themeRefreshPending = false;
         scrollTimerRunning = false;
+        cardTimerRunning = false;
+        cardTimerIntervalMs = 0;
         entering = false;
         closing = false;
     }
@@ -281,18 +282,10 @@ struct SongToast::Impl {
         releaseCom(coverBmp);
         releaseCom(sourceIconBmp);
         sourceIconDirty = true;
-        releaseCom(backdropBmp);
-        releaseCom(backdropBlur);
-        backdropDirty = true;
-        lastBackdropLuminance = 0.0f;
-        hasBackdropLuminance = false;
         releaseCom(brushBackground);
-        releaseCom(brushStroke);
         releaseCom(brushText);
         releaseCom(brushSecondary);
         releaseCom(brushControl);
-        releaseCom(brushTint);
-        releaseCom(brushShadow);
         releaseCom(contentLayer);
         releaseCom(brushTextEdgeFade);
         releaseCom(textEdgeFadeLayer);
@@ -309,6 +302,7 @@ struct SongToast::Impl {
 
     void releaseDeviceResources() {
         releaseVisualResources();
+        cardBackground.releaseDeviceResources();
         themeDirty = true;
         coverDirty = true;
         materialNeedsApply = true;
@@ -337,23 +331,75 @@ struct SongToast::Impl {
                               sizeof(disableTransitions));
     }
 
-    D2D1_COLOR_F cardFillColor() const {
-        const auto& p = fluent::palette(fluent::ThemeTarget::Window);
-        // 截图模糊已经是弹窗底图，前景只保留一层很薄的 tint，避免再次变成灰蒙蒙。
-        D2D1_COLOR_F cardFill = p.cardFill;
-        cardFill.a = fluent::isDarkMode(fluent::ThemeTarget::Window) ? 0.10f : 0.16f;
-        return cardFill;
-    }
-
     void updateThemeBrushColors() {
-        if (!brushBackground || !brushStroke || !brushText || !brushSecondary || !brushControl)
+        if (!brushBackground || !brushText || !brushSecondary || !brushControl)
             return;
         const auto& p = fluent::palette(fluent::ThemeTarget::Window);
-        brushBackground->SetColor(cardFillColor());
-        brushStroke->SetColor(p.cardStroke);
+        brushBackground->SetColor(p.cardFillSolid);
         brushText->SetColor(p.text);
         brushSecondary->SetColor(p.textSecondary);
         brushControl->SetColor(p.controlFill);
+    }
+
+    void applyCardTextColors() {
+        const auto& p = fluent::palette(fluent::ThemeTarget::Window);
+        D2D1_COLOR_F text = p.text;
+        D2D1_COLOR_F secondary = p.textSecondary;
+        const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
+        if (cardTheme.autoTextContrast && cardBackground.hasTextContrastLuminance()) {
+            const bool useBlack = card_style::usesBlackText(cardBackground.textLuminance(dark));
+            text = useBlack ? D2D1::ColorF(D2D1::ColorF::Black) : D2D1::ColorF(D2D1::ColorF::White);
+            secondary = useBlack ? D2D1::ColorF(D2D1::ColorF::Black, 0.70f)
+                                 : D2D1::ColorF(D2D1::ColorF::White, 0.72f);
+        }
+        if (brushText)
+            brushText->SetColor(text);
+        if (brushSecondary)
+            brushSecondary->SetColor(secondary);
+    }
+
+    void syncThemeWithMedia() {
+        const bool hasColor = media.hasDominantColor;
+        cardTheme.albumColorAvailable = hasColor;
+        if (hasColor) {
+            cardTheme.albumColor = media.dominantColor;
+            cardTheme.albumPalette = media.albumPalette;
+        }
+        cardTheme.albumPaletteAvailable = hasColor;
+        cardBackground.setTheme(cardTheme);
+    }
+
+    void setCardTheme(const PopupCardTheme& theme) {
+        cardTheme = theme;
+        cardTheme.enabled = true;
+        syncThemeWithMedia();
+        if (hwnd)
+            cardBackground.syncCaptureExclusion(hwnd);
+        updateCardTimer();
+        if (visible && !closing) {
+            if (entering)
+                themeRefreshPending = true;
+            else
+                render();
+        }
+    }
+
+    void updateCardTimer() {
+        if (!hwnd)
+            return;
+        int interval = visible && !entering && !closing && enabled
+                           ? cardBackground.animationIntervalMs(hwnd)
+                           : 0;
+        if (interval > 0 && card_style::isLiveBackdropMaterial(cardTheme.mode) &&
+            !cardBackground.captureExcluded())
+            interval = 0;
+        if (interval == cardTimerIntervalMs && (interval > 0) == cardTimerRunning)
+            return;
+        cardTimerRunning = interval > 0;
+        cardTimerIntervalMs = interval;
+        KillTimer(hwnd, kCardTimer);
+        if (cardTimerRunning)
+            SetTimer(hwnd, kCardTimer, static_cast<UINT>(interval), nullptr);
     }
 
     bool createResources() {
@@ -367,14 +413,10 @@ struct SongToast::Impl {
             return false;
 
         const auto& p = fluent::palette(fluent::ThemeTarget::Window);
-        const D2D1_COLOR_F cardFill = cardFillColor();
-        if (FAILED(rt->CreateSolidColorBrush(cardFill, &brushBackground)) ||
-            FAILED(rt->CreateSolidColorBrush(p.cardStroke, &brushStroke)) ||
+        if (FAILED(rt->CreateSolidColorBrush(p.cardFillSolid, &brushBackground)) ||
             FAILED(rt->CreateSolidColorBrush(p.text, &brushText)) ||
             FAILED(rt->CreateSolidColorBrush(p.textSecondary, &brushSecondary)) ||
             FAILED(rt->CreateSolidColorBrush(p.controlFill, &brushControl)) ||
-            FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black, 0.0f), &brushTint)) ||
-            FAILED(rt->CreateSolidColorBrush(D2D1::ColorF(D2D1::ColorF::Black, 0.0f), &brushShadow)) ||
             FAILED(rt->CreateLayer(&contentLayer))) {
             releaseDrawingResources();
             return false;
@@ -419,153 +461,6 @@ struct SongToast::Impl {
         }
 
         themeDirty = false;
-        return true;
-    }
-
-    // 文字颜色固定跟随背景明暗，不提供关闭选项。
-    void applyBackdropTextContrast(float luminance) {
-        auto applyTint = [&luminance](D2D1_COLOR_F tint) {
-            const float alpha = std::clamp(tint.a, 0.0f, 1.0f);
-            if (alpha <= 0.0f)
-                return;
-            const uint8_t tintPixel[] = {
-                static_cast<uint8_t>(std::lround(std::clamp(tint.b, 0.0f, 1.0f) * 255.0f)),
-                static_cast<uint8_t>(std::lround(std::clamp(tint.g, 0.0f, 1.0f) * 255.0f)),
-                static_cast<uint8_t>(std::lround(std::clamp(tint.r, 0.0f, 1.0f) * 255.0f)), 255};
-            const float baseRoot = std::sqrt(std::clamp(luminance, 0.0f, 1.0f));
-            const float tintRoot =
-                std::sqrt(std::clamp(backdropLuminance(tintPixel, 1, 1), 0.0f, 1.0f));
-            const float blendedRoot = baseRoot * (1.0f - alpha) + tintRoot * alpha;
-            luminance = blendedRoot * blendedRoot;
-        };
-        applyTint(cardFillColor());
-        if (media.hasDominantColor)
-            applyTint(fluent::toD2D(media.dominantColor, 0.08f));
-        constexpr float kBlackTextLuminanceThreshold = 0.32f;
-        const bool useBlack = luminance >= kBlackTextLuminanceThreshold;
-        const D2D1_COLOR_F text = useBlack ? D2D1::ColorF(D2D1::ColorF::Black)
-                                           : D2D1::ColorF(D2D1::ColorF::White);
-        const D2D1_COLOR_F secondary =
-            useBlack ? D2D1::ColorF(D2D1::ColorF::Black, 0.70f)
-                     : D2D1::ColorF(D2D1::ColorF::White, 0.72f);
-        if (brushText)
-            brushText->SetColor(text);
-        if (brushSecondary)
-            brushSecondary->SetColor(secondary);
-    }
-
-    bool captureBackdrop() {
-        if (!backdropDirty)
-            return true;
-        backdropDirty = false;
-        releaseCom(backdropBlur);
-        releaseCom(backdropBmp);
-        if (!hwnd)
-            return true;
-
-        const int width = cardWidthPx;
-        const int height = cardHeightPx;
-        if (width <= 0 || height <= 0)
-            return false;
-
-        // 窗口已可见时先临时隐藏并等待合成器移除旧画面，避免把自己拍进背景图。
-        const bool restoreVisible = IsWindowVisible(hwnd) != FALSE;
-        if (restoreVisible) {
-            ShowWindow(hwnd, SW_HIDE);
-            DwmFlush();
-        }
-
-        HDC screenDc = GetDC(nullptr);
-        if (!screenDc) {
-            if (restoreVisible)
-                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            return false;
-        }
-
-        BITMAPINFO bitmapInfo{};
-        bitmapInfo.bmiHeader.biSize = sizeof(bitmapInfo.bmiHeader);
-        bitmapInfo.bmiHeader.biWidth = width;
-        bitmapInfo.bmiHeader.biHeight = -height;
-        bitmapInfo.bmiHeader.biPlanes = 1;
-        bitmapInfo.bmiHeader.biBitCount = 32;
-        bitmapInfo.bmiHeader.biCompression = BI_RGB;
-
-        void* pixels = nullptr;
-        HBITMAP dib = CreateDIBSection(screenDc, &bitmapInfo, DIB_RGB_COLORS, &pixels,
-                                       nullptr, 0);
-        HDC memoryDc = dib ? CreateCompatibleDC(screenDc) : nullptr;
-        HGDIOBJ oldBitmap = nullptr;
-        bool copied = false;
-        if (memoryDc && dib) {
-            oldBitmap = SelectObject(memoryDc, dib);
-            if (oldBitmap && oldBitmap != HGDI_ERROR)
-                copied = BitBlt(memoryDc, 0, 0, width, height, screenDc, cardScreenX,
-                                cardScreenY, SRCCOPY | CAPTUREBLT) != FALSE;
-        }
-        if (oldBitmap && oldBitmap != HGDI_ERROR)
-            SelectObject(memoryDc, oldBitmap);
-        if (memoryDc)
-            DeleteDC(memoryDc);
-        ReleaseDC(nullptr, screenDc);
-        if (restoreVisible)
-            ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        if (!copied || !pixels) {
-            if (dib)
-                DeleteObject(dib);
-            return false;
-        }
-
-        const int shadowPx = std::max(0, static_cast<int>(std::lround(kShadowPaddingDip * scale())));
-        const int cardWidth = width - shadowPx * 2;
-        const int cardHeight = height - shadowPx * 2;
-        float sampledLuminance = 0.0f;
-        if (cardWidth > 0 && cardHeight > 0) {
-            const auto* cardPixels = static_cast<const uint8_t*>(pixels) +
-                                     (static_cast<size_t>(shadowPx) * width + shadowPx) * 4;
-            sampledLuminance = backdropLuminance(cardPixels, cardWidth, cardHeight, width);
-        } else {
-            sampledLuminance = backdropLuminance(pixels, width, height);
-        }
-        lastBackdropLuminance = sampledLuminance;
-        hasBackdropLuminance = true;
-
-        auto* rt = renderer.renderTarget();
-        if (!rt) {
-            DeleteObject(dib);
-            return false;
-        }
-        const auto props = D2D1::BitmapProperties1(
-            D2D1_BITMAP_OPTIONS_NONE,
-            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE),
-            static_cast<float>(dpi), static_cast<float>(dpi));
-        ID2D1Bitmap1* captured = nullptr;
-        if (FAILED(rt->CreateBitmap(D2D1::SizeU(static_cast<UINT>(width),
-                                                static_cast<UINT>(height)),
-                                    pixels, static_cast<UINT>(width * 4), &props,
-                                    &captured)) ||
-            !captured) {
-            DeleteObject(dib);
-            return false;
-        }
-        DeleteObject(dib);
-        backdropBmp = captured;
-        applyBackdropTextContrast(sampledLuminance);
-
-        ID2D1Effect* blur = nullptr;
-        HRESULT hr = rt->CreateEffect(kGaussianBlurClsid, &blur);
-        if (SUCCEEDED(hr))
-            blur->SetInput(0, backdropBmp);
-        if (SUCCEEDED(hr))
-            hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_STANDARD_DEVIATION, 16.0f);
-        if (SUCCEEDED(hr))
-            hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_OPTIMIZATION,
-                                D2D1_GAUSSIANBLUR_OPTIMIZATION_BALANCED);
-        if (SUCCEEDED(hr))
-            hr = blur->SetValue(D2D1_GAUSSIANBLUR_PROP_BORDER_MODE, D2D1_BORDER_MODE_HARD);
-        if (SUCCEEDED(hr))
-            backdropBlur = blur;
-        else
-            releaseCom(blur);
         return true;
     }
 
@@ -810,7 +705,14 @@ struct SongToast::Impl {
         const int pxH = rc.bottom - rc.top;
         if (pxW <= 0 || pxH <= 0)
             return false;
-        if (!renderer.bind(hwnd, pxW, pxH))
+        const int padPx = static_cast<int>(std::lround(kShadowPaddingDip * scale()));
+        const int cardW = pxW - padPx * 2;
+        const int cardH = pxH - padPx * 2;
+        if (cardW <= 0 || cardH <= 0)
+            return false;
+        renderer.setDpi(dpi);
+        ID2D1DeviceContext* rt = renderer.beginSurfaceDraw(hwnd, cardW, cardH, nullptr, true);
+        if (!rt)
             return false;
         if (deviceGeneration != renderer.deviceGeneration()) {
             if (deviceGeneration != 0)
@@ -821,13 +723,24 @@ struct SongToast::Impl {
             applyWindowMaterial();
             materialNeedsApply = false;
         }
-        renderer.setDpi(dpi);
-        if (!createResources())
+        if (!createResources()) {
+            renderer.endSurfaceDraw(rt);
             return false;
+        }
+        D2D1_MATRIX_3X2_F surfaceTransform{};
+        rt->GetTransform(&surfaceTransform);
+        rt->SetTransform(surfaceTransform);
         themeRefreshPending = false;
-        captureBackdrop();
-        if (hasBackdropLuminance)
-            applyBackdropTextContrast(lastBackdropLuminance);
+        const float w = toastWidthDip;
+        const float h = kToastHeightDip;
+        const float radius = kToastRadiusDip;
+        const int cardLeft = cardScreenX + padPx;
+        const int cardTop = cardScreenY + padPx;
+        const RECT cardRect{cardLeft, cardTop, cardLeft + cardW, cardTop + cardH};
+        cardBackground.setDpi(dpi);
+        cardBackground.syncCaptureExclusion(hwnd);
+        cardBackground.prepare(hwnd, rt, cardRect, w, h, radius);
+        applyCardTextColors();
         buildTextLayouts();
         if (coverDirty)
             decodeCover();
@@ -835,63 +748,7 @@ struct SongToast::Impl {
             decodeSourceIcon();
         updateScrollTimer();
 
-        auto* rt = renderer.renderTarget();
-        if (!rt)
-            return false;
-        const float w = toastWidthDip;
-        const float h = kToastHeightDip;
-        const float radius = kToastRadiusDip;
-
-        ID2D1RoundedRectangleGeometry* capsule = nullptr;
-        ID2D1Layer* capsuleLayer = nullptr;
-        if (auto* factory = renderer.d2d()) {
-            factory->CreateRoundedRectangleGeometry(
-                D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h), radius, radius), &capsule);
-        }
-        if (capsule)
-            rt->CreateLayer(&capsuleLayer);
-
-        rt->BeginDraw();
-        rt->SetTransform(D2D1::Matrix3x2F::Identity());
-        rt->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
-        rt->SetTransform(D2D1::Matrix3x2F::Translation(kShadowPaddingDip, kShadowPaddingDip));
-        for (int ring = 3; ring >= 1; --ring) {
-            const float spread = static_cast<float>(ring) * 1.5f;
-            brushShadow->SetColor(D2D1::ColorF(D2D1::ColorF::Black, 0.025f));
-            rt->FillRoundedRectangle(D2D1::RoundedRect(
-                D2D1::RectF(-spread, 2.0f - spread, w + spread, h + 2.0f + spread),
-                radius + spread, radius + spread), brushShadow);
-        }
-
-        const bool clipped = capsule && capsuleLayer;
-        if (clipped) {
-            rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), capsule,
-                                                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE),
-                          capsuleLayer);
-        }
-        if (backdropBlur) {
-            const D2D1_POINT_2F offset = D2D1::Point2F(0.0f, 0.0f);
-            const D2D1_RECT_F source = D2D1::RectF(kShadowPaddingDip, kShadowPaddingDip,
-                                                   kShadowPaddingDip + w, kShadowPaddingDip + h);
-            rt->DrawImage(backdropBlur, &offset, &source, D2D1_INTERPOLATION_MODE_LINEAR,
-                          D2D1_COMPOSITE_MODE_SOURCE_OVER);
-        } else if (backdropBmp) {
-            const D2D1_RECT_F source = D2D1::RectF(kShadowPaddingDip, kShadowPaddingDip,
-                                                   kShadowPaddingDip + w, kShadowPaddingDip + h);
-            rt->DrawBitmap(backdropBmp, D2D1::RectF(0.0f, 0.0f, w, h), 1.0f,
-                           D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, &source);
-        }
-        if (clipped)
-            rt->PopLayer();
-
-        const auto card = D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, w, h), radius, radius);
-        rt->FillRoundedRectangle(card, brushBackground);
-        if (media.hasDominantColor) {
-            brushTint->SetColor(fluent::toD2D(media.dominantColor, 0.08f));
-            rt->FillRoundedRectangle(card, brushTint);
-        }
-        rt->DrawRoundedRectangle(D2D1::RoundedRect(
-            D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), radius, radius), brushStroke, 1.0f);
+        cardBackground.draw(rt, w, h, radius, brushBackground);
 
         const bool animateContent = contentStartMs != 0;
         if (animateContent) {
@@ -980,16 +837,20 @@ struct SongToast::Impl {
         if (animateContent)
             rt->PopLayer();
         rt->SetTransform(D2D1::Matrix3x2F::Identity());
-        const HRESULT hr = rt->EndDraw();
-        releaseCom(capsule);
-        releaseCom(capsuleLayer);
-        if (FAILED(hr)) {
-            runtime_log::writef(L"[song-toast] EndDraw failed: 0x%08X, releasing drawing resources",
-                                static_cast<unsigned>(hr));
+        if (!renderer.endSurfaceDraw(rt)) {
             releaseDrawingResources();
             return false;
         }
-        if (!renderer.present()) {
+        const float radiusPx = radius * scale();
+        const float shadowOpacity =
+            fluent::isDarkMode(fluent::ThemeTarget::Window) ? 0.018f : 0.012f;
+        if (!renderer.setRootRoundedClip(0.0f, static_cast<float>(cardH), radiusPx) ||
+            !renderer.setRootShadow(padPx, 0.0f, static_cast<float>(cardH), radiusPx,
+                                    shadowOpacity, padPx, padPx)) {
+            releaseDrawingResources();
+            return false;
+        }
+        if (!renderer.commit()) {
             releaseDrawingResources();
             return false;
         }
@@ -999,6 +860,7 @@ struct SongToast::Impl {
     void showSong() {
         if (!hwnd || !enabled || media.title.empty())
             return;
+        syncThemeWithMedia();
         const HMONITOR nextMonitor = selectedMonitor();
         if (!nextMonitor)
             return;
@@ -1007,7 +869,7 @@ struct SongToast::Impl {
         const bool monitorChanged = targetMonitor != nextMonitor;
         targetMonitor = nextMonitor;
         if (monitorChanged) {
-            backdropDirty = true;
+            cardBackground.resetLayout();
             if (visible && !layoutAndPosition())
                 return;
         }
@@ -1067,10 +929,11 @@ struct SongToast::Impl {
             }
             SetTimer(hwnd, kAutoHideTimer,
                      static_cast<UINT>(std::clamp(durationSec, 1, 10)) * 1000, nullptr);
+            updateCardTimer();
             return;
         }
         killTimers();
-        backdropDirty = true;
+        cardBackground.resetLayout();
         entering = clientAnimations;
         if (!layoutAndPosition() || !render()) {
             entering = false;
@@ -1093,6 +956,7 @@ struct SongToast::Impl {
             SetTimer(hwnd, kEnterTimer, kEnterAnimationMs, nullptr);
         else
             updateScrollTimer();
+        updateCardTimer();
         SetTimer(hwnd, kAutoHideTimer,
                  static_cast<UINT>(std::clamp(durationSec, 1, 10)) * 1000, nullptr);
     }
@@ -1123,6 +987,7 @@ struct SongToast::Impl {
         }
         closeStartMs = GetTickCount64();
         closeTravelPx = travel;
+        updateCardTimer();
     }
 
     void hideImmediate() {
@@ -1133,6 +998,7 @@ struct SongToast::Impl {
         if (!hwnd)
             return;
         killTimers();
+        cardBackground.clearCaptureExclusion(hwnd);
         ShowWindow(hwnd, SW_HIDE);
         // 画面立即回收；短时间连续切歌复用设备，闲置后再释放设备链。
         releaseDeviceResources();
@@ -1172,6 +1038,7 @@ struct SongToast::Impl {
         renderer.resetRoot();
         renderer.commit();
         updateScrollTimer();
+        updateCardTimer();
         SetTimer(hwnd, kAutoHideTimer,
                  static_cast<UINT>(std::clamp(durationSec, 1, 10)) * 1000, nullptr);
     }
@@ -1186,6 +1053,7 @@ struct SongToast::Impl {
         const bool coverChanged = info.thumbnail != media.thumbnail;
         const bool sourceChanged = info.sourceAppUserModelId != media.sourceAppUserModelId;
         media = info;
+        syncThemeWithMedia();
         if (coverChanged)
             coverDirty = true;
         if (sourceChanged)
@@ -1230,6 +1098,13 @@ struct SongToast::Impl {
                     render();
                 else
                     updateScrollTimer();
+                updateCardTimer();
+            } else if (wp == kCardTimer) {
+                if (visible && !entering && !closing) {
+                    render();
+                } else {
+                    updateCardTimer();
+                }
             } else if (wp == kAutoHideTimer) {
                 KillTimer(hwnd, kAutoHideTimer);
                 hideAnimated();
@@ -1250,7 +1125,7 @@ struct SongToast::Impl {
             if (positioning)
                 return 0;
             if (visible) {
-                backdropDirty = true;
+                cardBackground.resetLayout();
                 layoutAndPosition();
                 render();
             }
@@ -1258,7 +1133,7 @@ struct SongToast::Impl {
         case WM_DISPLAYCHANGE:
             targetMonitor = selectedMonitor();
             if (visible) {
-                backdropDirty = true;
+                cardBackground.resetLayout();
                 layoutAndPosition();
                 render();
             }
@@ -1319,6 +1194,7 @@ bool SongToast::create(HINSTANCE inst) {
             return true;
         impl_->inst = inst;
         impl_->refreshClientAnimations();
+        impl_->cardBackground.setTheme(impl_->cardTheme);
         if (!impl_->renderer.initialize())
             return false;
         if (!impl_->createTextFormats())
@@ -1376,8 +1252,7 @@ void SongToast::setPlacementTop(bool top) {
             return;
         impl_->placementTop = top;
         if (impl_->visible) {
-            // 位置改变需要重新抓背后内容
-            impl_->backdropDirty = true;
+            impl_->cardBackground.resetLayout();
             impl_->layoutAndPosition();
             impl_->render();
         }
@@ -1398,11 +1273,15 @@ void SongToast::setFollowMouseMonitor(bool follow) {
         impl_->followMouseMonitor = follow;
         impl_->targetMonitor = impl_->selectedMonitor();
         if (impl_->visible) {
-            impl_->backdropDirty = true;
+            impl_->cardBackground.resetLayout();
             if (impl_->layoutAndPosition())
                 impl_->render();
         }
     });
+}
+
+void SongToast::setCardTheme(const PopupCardTheme& theme) {
+    post([this, theme] { impl_->setCardTheme(theme); });
 }
 
 void SongToast::setMedia(const OverlayMediaInfo& info) {

@@ -2,8 +2,8 @@
 
 #include "graphics/album_glow.h"
 #include "graphics/composition_renderer.h"
+#include "ui/card_background.h"
 #include "ui/card_material.h"
-#include "ui/media_popup/backdrop_controller.h"
 #include "ui/popup_background_theme.h"
 
 #include <d2d1.h>
@@ -83,17 +83,9 @@ public:
     void setCardBackground(const PopupCardTheme& theme);
     const PopupCardTheme& cardBackground() const { return cardTheme_; }
     bool cardBackgroundEnabled() const { return cardTheme_.enabled; }
-    // 需要调用方定时驱动重绘：材质背景实时跟随后方画面，动态凝光持续流动。
+    // 需要调用方定时驱动重绘：亚克力背景实时跟随后方画面，动态凝光持续流动。
     // 返回重绘间隔（毫秒），0 表示无需定时器。
-    int cardAnimationIntervalMs() const {
-        if (!cardTheme_.enabled)
-            return 0;
-        if (card_style::isMaterialBackground(cardTheme_.mode))
-            return 160;
-        if (cardTheme_.mode == MediaPopupBackground::AlbumGlow && cardTheme_.flowEnabled)
-            return 33;
-        return 0;
-    }
+    int cardAnimationIntervalMs() const { return cardBackground_.animationIntervalMs(hwnd_); }
     bool cardAnimationActive() const { return cardAnimationIntervalMs() > 0; }
 
     // 卡片模式（资源悬停浮窗 / 详情弹窗启用卡片背景主题时）：窗口四周额外留出阴影留白，
@@ -149,10 +141,9 @@ private:
     void releaseBrushes();
     void prepareCardBackground(HWND hwnd, ID2D1DeviceContext* rt, float widthDip, float heightDip);
     void drawThemedCard(ID2D1DeviceContext* rt, float widthDip, float heightDip);
-    bool materialBackdropReady() const { return materialCaptured_; }
-    D2D1_COLOR_F solidCardFill(bool dark) const;
 
     CompositionRenderer renderer_;
+    HWND hwnd_ = nullptr;
     ID2D1RenderTarget* drawing_ = nullptr;
     Brushes brushes_;
     uint64_t brushGeneration_ = 0;
@@ -162,19 +153,7 @@ private:
     COLORREF accent_ = 0;
 
     PopupCardTheme cardTheme_;
-    media_popup_detail::MediaPopupBackdrop backdrop_;
-    graphics::AlbumGlowPainter albumGlow_;
-    bool backdropDirty_ = true;
-    bool backdropGeometryReady_ = false;
-    bool materialCaptured_ = false;
-    float backdropWidth_ = 0.0f;
-    float backdropHeight_ = 0.0f;
-    RECT lastCaptureRect_{};
-    bool hasLastCaptureRect_ = false;
-    uint64_t lastMaterialCaptureMs_ = 0;
-    bool excludeFromCaptureSet_ = false;
-    bool albumPaletteApplied_ = false;
-    AlbumPalette appliedAlbumPalette_{};
+    card_ui::CardBackground cardBackground_;
     uint64_t cardDeviceGeneration_ = 0;
     ID2D1DeviceContext* surfaceDc_ = nullptr;
     int surfaceCardPxW_ = 0;

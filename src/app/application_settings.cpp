@@ -1158,6 +1158,7 @@ bool App::applyEffectiveRenderMode(int mode) {
         armTaskbarAutoRestore();
     refreshSettingsDialog(true);
     updateRuntimeLogState(monitor.snapshot());
+    syncToastCardThemes();
     return true;
 }
 
@@ -1314,6 +1315,7 @@ void App::applyFloatingCardBackground(int mode) {
     settings_.floatingCardBackground_ = static_cast<MediaPopupBackground>(clamped);
     logSettingInt(L"floating-card-background", clamped);
     commitAppearanceSettings();
+    syncToastCardThemes();
 }
 
 void App::applyFloatingCardFollowAlbum(bool on) {
@@ -1322,6 +1324,7 @@ void App::applyFloatingCardFollowAlbum(bool on) {
     settings_.floatingCardFollowAlbum_ = on;
     logSettingBool(L"floating-card-follow-album", on);
     commitAppearanceSettings();
+    syncToastCardThemes();
 }
 
 void App::applyFloatingCardAutoTextContrast(bool on) {
@@ -1330,6 +1333,7 @@ void App::applyFloatingCardAutoTextContrast(bool on) {
     settings_.floatingCardAutoTextContrast_ = on;
     logSettingBool(L"floating-card-auto-text-contrast", on);
     commitAppearanceSettings();
+    syncToastCardThemes();
 }
 
 void App::applyFloatingCardLyricPanel(bool on) {
@@ -1491,6 +1495,34 @@ void App::cancelSongToastCoverWait() {
     songToastCoverWaitArmed_ = false;
 }
 
+PopupCardTheme App::toastCardTheme() const {
+    PopupCardTheme theme;
+    theme.enabled = true;
+    theme.mode = settings_.floatingCardBackground_;
+    theme.color = effectiveFloatingCardBackgroundColor();
+    theme.colorCustomized = settings_.floatingCardBackgroundColorCustomized_;
+    theme.followAlbum = settings_.floatingCardFollowAlbum_;
+    theme.autoTextContrast = settings_.floatingCardAutoTextContrast_;
+    const auto& media = presentation_.frame().media;
+    theme.albumColorAvailable = media.hasDominantColor;
+    theme.albumColor = media.hasDominantColor ? media.dominantColor : fluent::accentColor();
+    theme.albumPaletteAvailable = media.hasDominantColor;
+    theme.albumPalette = media.albumPalette;
+    theme.flowEnabled = !isMinimalRenderMode() && !isRenderMode(RenderMode::Low) &&
+                        !isRenderMode(RenderMode::Stopped);
+    theme.renderMode = renderMode_;
+    theme.focused = true;
+    return theme;
+}
+
+void App::syncToastCardThemes() {
+    const PopupCardTheme theme = toastCardTheme();
+    if (songToast_)
+        songToast_->setCardTheme(theme);
+    if (batteryAlertToast_)
+        batteryAlertToast_->setCardTheme(theme);
+}
+
 void App::notifySongToast() {
     if (isMinimalRenderMode() || !settings_.songToastEnabled_ ||
         presentation_.frame().media.title.empty())
@@ -1507,6 +1539,7 @@ void App::notifySongToast() {
         toast->setFollowMouseMonitor(settings_.songToastFollowMouseMonitor_);
         songToast_ = std::move(toast);
     }
+    songToast_->setCardTheme(toastCardTheme());
     songToast_->showSong(presentation_.frame().media);
     runtime_log::writef(L"[action][song-toast] shown title=%s artist=%s",
                         presentation_.frame().media.title.c_str(),
@@ -1573,6 +1606,7 @@ void App::previewBatteryAlert() {
         toast->setFollowMouseMonitor(settings_.batteryAlertFollowMouseMonitor_);
         batteryAlertToast_ = std::move(toast);
     }
+    batteryAlertToast_->setCardTheme(toastCardTheme());
     batteryAlertToast_->showAlert(info);
     runtime_log::writef(L"[action][battery-alert] preview device=%s percent=%d", info.subtitle.c_str(),
                         info.percent);
@@ -1799,6 +1833,7 @@ void App::notifyBatteryAlert(const battery_alert::AlertEvent& event,
     info.deviceType = sample.deviceType;
     info.system = sample.kind == system_monitor::BatteryDeviceKind::System;
     info.percent = event.percent;
+    batteryAlertToast_->setCardTheme(toastCardTheme());
     batteryAlertToast_->showAlert(info);
     runtime_log::writef(L"[action][battery-alert] shown device=%s title=%s percent=%d threshold=%d",
                         event.deviceId.c_str(), subtitle.c_str(), event.percent,
@@ -1832,6 +1867,7 @@ void App::refreshThemeWindows() {
         songToast_->refreshTheme();
     if (batteryAlertToast_)
         batteryAlertToast_->refreshTheme();
+    syncToastCardThemes();
 }
 
 void App::refreshTheme() {
@@ -3011,6 +3047,7 @@ void App::applyFloatingCardBackgroundColor(COLORREF color) {
     runtime_log::writef(L"[action][floating-card] background-color=#%02X%02X%02X", GetRValue(color),
                         GetGValue(color), GetBValue(color));
     commitAppearanceSettings();
+    syncToastCardThemes();
 }
 
 void App::applyFontColors() { publishTaskbarAppearance(); }

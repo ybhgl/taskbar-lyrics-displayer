@@ -810,6 +810,8 @@ private:
 
     // 切歌确认后弹出灵动岛；弹窗懒创建，关闭功能时不创建窗口。
     void notifySongToast();
+    PopupCardTheme toastCardTheme() const;
+    void syncToastCardThemes();
 
     void refreshThemeWindows();
 

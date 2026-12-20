@@ -21,13 +21,6 @@ namespace {
 constexpr float kFallbackCornerDip = fluent::metrics::cardRadius;
 constexpr float kThemedCardCornerDip = 10.0f; // 与媒体卡片 kPopupCornerDip 保持一致
 constexpr float kAlbumTintAlpha = 0.08f;
-constexpr DWORD kWdaExcludeFromCapture = 0x00000011; // WDA_EXCLUDEFROMCAPTURE (Win10 2004+)
-constexpr uint64_t kMaterialRecaptureIntervalMs = 150;
-
-D2D1_COLOR_F colorFromRef(COLORREF color, float alpha) {
-    return D2D1::ColorF(GetRValue(color) / 255.0f, GetGValue(color) / 255.0f,
-                        GetBValue(color) / 255.0f, alpha);
-}
 
 } // namespace
 
@@ -134,19 +127,14 @@ void Surface::setDpi(UINT dpi) {
     if (dpi_ == dpi)
         return;
     dpi_ = dpi;
-    backdropDirty_ = true;
-    hasLastCaptureRect_ = false;
+    cardBackground_.setDpi(dpi);
 }
 
 void Surface::setCardBackground(const PopupCardTheme& theme) {
     if (cardTheme_ == theme)
         return;
     cardTheme_ = theme;
-    backdropDirty_ = true;
-    hasLastCaptureRect_ = false;
-    lastMaterialCaptureMs_ = 0;
-    materialCaptured_ = false;
-    albumPaletteApplied_ = false;
+    cardBackground_.setTheme(theme);
     hasPendingReveal_ = false;
     rootAnimationEndMs_ = 0;
 }
@@ -154,6 +142,7 @@ void Surface::setCardBackground(const PopupCardTheme& theme) {
 bool Surface::syncBackdrop(HWND hwnd) {
     if (!hwnd)
         return false;
+    hwnd_ = hwnd;
     if (cardTheme_.enabled) {
         // 自绘卡片背景时不再启用 DWM Acrylic/Mica：先清掉创建阶段可能套上的窗口级底板，
         // 否则纯色/凝光卡片隐藏后 DWM 会在原位置残留灰色占位块。
@@ -163,17 +152,8 @@ bool Surface::syncBackdrop(HWND hwnd) {
         const int noRoundCorner = 1; // DWMWCP_DONOTROUND
         DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &noRoundCorner,
                               sizeof(noRoundCorner));
-        // 仅三种材质背景需要把窗口从抓屏排除，周期刷新可直接抓取背后内容；纯色/凝光不碰抓屏。
-        if (card_style::isMaterialBackground(cardTheme_.mode)) {
-            excludeFromCaptureSet_ =
-                SetWindowDisplayAffinity(hwnd, kWdaExcludeFromCapture) != FALSE;
-            // 可见状态下切换到材质模式时等一帧让排除生效，避免本次抓屏把浮窗自身拍进去。
-            if (excludeFromCaptureSet_ && IsWindowVisible(hwnd))
-                DwmFlush();
-        } else if (excludeFromCaptureSet_) {
-            SetWindowDisplayAffinity(hwnd, 0);
-            excludeFromCaptureSet_ = false;
-        }
+        // 仅亚克力实时抓屏需要把窗口从抓屏排除；Mica/MicaAlt 来自壁纸采样，纯色/凝光不碰抓屏。
+        cardBackground_.syncCaptureExclusion(hwnd);
         const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         const LONG_PTR desiredStyle = style & ~WS_THICKFRAME;
         if (desiredStyle != style) {
@@ -185,10 +165,7 @@ bool Surface::syncBackdrop(HWND hwnd) {
         nativeAcrylic_ = false;
         return false;
     }
-    if (excludeFromCaptureSet_) {
-        SetWindowDisplayAffinity(hwnd, 0); // WDA_NONE
-        excludeFromCaptureSet_ = false;
-    }
+    cardBackground_.clearCaptureExclusion(hwnd);
     const bool acrylic = fluent::applyAcrylicBackdrop(hwnd);
     const LONG_PTR style = GetWindowLongPtrW(hwnd, GWL_STYLE);
     const LONG_PTR desiredStyle = acrylic ? (style | WS_THICKFRAME) : (style & ~WS_THICKFRAME);
@@ -201,19 +178,13 @@ bool Surface::syncBackdrop(HWND hwnd) {
     return acrylic;
 }
 
-void Surface::clearCaptureExclusion(HWND hwnd) {
-    if (excludeFromCaptureSet_ && hwnd) {
-        SetWindowDisplayAffinity(hwnd, 0);
-        excludeFromCaptureSet_ = false;
-    }
-    hasLastCaptureRect_ = false;
-    lastMaterialCaptureMs_ = 0;
-}
+void Surface::clearCaptureExclusion(HWND hwnd) { cardBackground_.clearCaptureExclusion(hwnd); }
 
 ID2D1RenderTarget* Surface::beginDraw(HWND hwnd, D2D1_SIZE_F& size) {
     drawing_ = nullptr;
     if (!hwnd)
         return nullptr;
+    hwnd_ = hwnd;
     RECT rc{};
     GetClientRect(hwnd, &rc);
     const int pxW = rc.right - rc.left;
@@ -234,14 +205,7 @@ ID2D1RenderTarget* Surface::beginDraw(HWND hwnd, D2D1_SIZE_F& size) {
             return nullptr;
         const uint64_t deviceGeneration = renderer_.deviceGeneration();
         if (cardDeviceGeneration_ != deviceGeneration) {
-            backdrop_.releaseAll();
-            albumGlow_.discardDeviceResources();
-            backdropGeometryReady_ = false;
-            backdropDirty_ = true;
-            hasLastCaptureRect_ = false;
-            lastMaterialCaptureMs_ = 0;
-            materialCaptured_ = false;
-            albumPaletteApplied_ = false;
+            cardBackground_.releaseDeviceResources();
             cardDeviceGeneration_ = deviceGeneration;
         }
         if (!ensureBrushes()) {
@@ -270,14 +234,7 @@ ID2D1RenderTarget* Surface::beginDraw(HWND hwnd, D2D1_SIZE_F& size) {
     const uint64_t deviceGeneration = renderer_.deviceGeneration();
     if (cardDeviceGeneration_ != deviceGeneration) {
         // 设备链重建后旧的位图/效果/画刷已失效，需一起丢弃等待重新创建。
-        backdrop_.releaseAll();
-        albumGlow_.discardDeviceResources();
-        backdropGeometryReady_ = false;
-        backdropDirty_ = true;
-        hasLastCaptureRect_ = false;
-        lastMaterialCaptureMs_ = 0;
-        materialCaptured_ = false;
-        albumPaletteApplied_ = false;
+        cardBackground_.releaseDeviceResources();
         cardDeviceGeneration_ = deviceGeneration;
     }
     if (!ensureBrushes()) {
@@ -310,15 +267,6 @@ ID2D1RenderTarget* Surface::beginDraw(HWND hwnd, D2D1_SIZE_F& size) {
     return rt;
 }
 
-D2D1_COLOR_F Surface::solidCardFill(bool dark) const {
-    (void)dark;
-    if (cardTheme_.followAlbum && cardTheme_.albumColorAvailable)
-        return colorFromRef(cardTheme_.albumColor, 1.0f);
-    if (cardTheme_.colorCustomized)
-        return colorFromRef(cardTheme_.color, 1.0f);
-    return fluent::palette(fluent::ThemeTarget::Window).windowBg;
-}
-
 void Surface::prepareCardBackground(HWND hwnd, ID2D1DeviceContext* rt, float widthDip,
                                     float heightDip) {
     const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
@@ -343,111 +291,26 @@ void Surface::prepareCardBackground(HWND hwnd, ID2D1DeviceContext* rt, float wid
         if (brushes_.stroke)
             brushes_.stroke->SetColor(stroke);
     };
-
-    if (card_style::isMaterialBackground(cardTheme_.mode)) {
-        if (!backdropGeometryReady_ || backdropWidth_ != widthDip ||
-            backdropHeight_ != heightDip) {
-            backdrop_.createGeometryAndLayer(renderer_.d2d(), rt, widthDip, heightDip,
-                                            kThemedCardCornerDip);
-            backdropWidth_ = widthDip;
-            backdropHeight_ = heightDip;
-            backdropGeometryReady_ = true;
-            backdropDirty_ = true;
-        }
-        RECT rect{};
-        const bool haveRect = hwnd && GetWindowRect(hwnd, &rect);
-        if (haveRect) {
-            // 材质抓屏使用卡片矩形（不含窗口四周的阴影留白）。
-            const int pad = shadowPaddingPx();
-            rect.left += pad;
-            rect.top += pad;
-            rect.right -= pad;
-            rect.bottom -= pad;
-        }
-        const bool rectChanged =
-            haveRect && (!hasLastCaptureRect_ || !EqualRect(&rect, &lastCaptureRect_));
-        const uint64_t nowMs = GetTickCount64();
-        const uint64_t recaptureInterval =
-            excludeFromCaptureSet_ ? kMaterialRecaptureIntervalMs : 500;
-        // 只有抓屏排除生效时才周期重抓，避免不支持 WDA 的环境通过反复隐藏/显示窗口产生闪烁。
-        const bool refreshDue =
-            materialCaptured_ && excludeFromCaptureSet_ && haveRect &&
-            (lastMaterialCaptureMs_ == 0 ||
-             nowMs - lastMaterialCaptureMs_ >= recaptureInterval);
-        if (backdropDirty_ || rectChanged || refreshDue) {
-            if (haveRect)
-                backdrop_.markDirty();
-            const bool ok =
-                haveRect && backdrop_.capture(hwnd, nullptr, rect, dpi_, rt, false, true, false,
-                                              excludeFromCaptureSet_,
-                                              card_style::blurSigmaDip(cardTheme_.mode));
-            if (haveRect) {
-                lastCaptureRect_ = rect;
-                hasLastCaptureRect_ = true;
-            }
-            lastMaterialCaptureMs_ = nowMs;
-            backdropDirty_ = false;
-            materialCaptured_ = ok && backdrop_.hasBackdrop();
-        }
-        if (materialCaptured_ && cardTheme_.autoTextContrast && backdrop_.hasContrastReady()) {
-            applyContrast(card_style::materialLuminance(backdrop_.lastLuminance(),
-                                                        cardTheme_.mode, dark));
-        }
-    } else if (cardTheme_.mode == MediaPopupBackground::AlbumGlow) {
-        const AlbumPalette palette = cardTheme_.albumPaletteAvailable
-                                         ? cardTheme_.albumPalette
-                                         : deriveAlbumPalette(accent);
-        if (!albumPaletteApplied_ || appliedAlbumPalette_ != palette) {
-            albumGlow_.setPalette(palette, false);
-            appliedAlbumPalette_ = palette;
-            albumPaletteApplied_ = true;
-        }
-        albumGlow_.advance(cardTheme_.flowEnabled);
-        if (cardTheme_.autoTextContrast)
-            applyContrast(card_style::albumGlowLuminance(palette, !dark));
-    } else if (cardTheme_.autoTextContrast) {
-        applyContrast(card_style::colorLuminance(solidCardFill(dark)));
+    if (!cardTheme_.enabled)
+        return;
+    cardBackground_.setDpi(dpi_);
+    RECT cardRect{};
+    if (hwnd && GetWindowRect(hwnd, &cardRect)) {
+        const int pad = shadowPaddingPx();
+        cardRect.left += pad;
+        cardRect.top += pad;
+        cardRect.right -= pad;
+        cardRect.bottom -= pad;
     }
+    cardBackground_.prepare(hwnd, rt, cardRect, widthDip, heightDip, kThemedCardCornerDip);
+    if (cardTheme_.autoTextContrast && cardBackground_.hasTextContrastLuminance())
+        applyContrast(cardBackground_.textLuminance(dark));
 }
 
 void Surface::drawThemedCard(ID2D1DeviceContext* rt, float widthDip, float heightDip) {
-    if (!rt)
+    if (!rt || !cardTheme_.enabled)
         return;
-    const bool dark = fluent::isDarkMode(fluent::ThemeTarget::Window);
-    const auto& p = fluent::palette(fluent::ThemeTarget::Window);
-    const auto card = D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, widthDip, heightDip),
-                                        kThemedCardCornerDip, kThemedCardCornerDip);
-    if (card_style::isMaterialBackground(cardTheme_.mode) && materialCaptured_) {
-        backdrop_.drawBackdrop(rt, widthDip, heightDip, true, false);
-        if (brushes_.background) {
-            brushes_.background->SetColor(card_style::materialTint(cardTheme_.mode, dark));
-            rt->FillRoundedRectangle(card, brushes_.background);
-            if (card_style::materialAccentAlpha(cardTheme_.mode, dark) > 0.0f) {
-                brushes_.background->SetColor(card_style::materialAccentTint(cardTheme_.mode, dark));
-                rt->FillRoundedRectangle(card, brushes_.background);
-            }
-            brushes_.background->SetColor(p.windowBg);
-        }
-    } else if (cardTheme_.mode == MediaPopupBackground::AlbumGlow) {
-        if (brushes_.background) {
-            brushes_.background->SetColor(p.windowBg);
-            rt->FillRoundedRectangle(card, brushes_.background);
-        }
-        if (!albumGlow_.hasPalette())
-            albumGlow_.setPalette(deriveAlbumPalette(fluent::accentColor()), false);
-        albumGlow_.draw(rt, graphics::AlbumGlowShape{card},
-                        graphics::AlbumGlowStyle{!dark, 1.0f, 1.0f});
-    } else {
-        if (brushes_.background) {
-            // 纯色使用自定义颜色/专辑色/主题底色；材质抓屏未就绪时退回主题不透明底色。
-            brushes_.background->SetColor(card_style::isMaterialBackground(cardTheme_.mode)
-                                              ? p.cardFillSolid
-                                              : solidCardFill(dark));
-            rt->FillRoundedRectangle(card, brushes_.background);
-            brushes_.background->SetColor(p.windowBg);
-        }
-    }
-    // 卡片外缘不再画描边：与媒体卡片统一为“无外描边 + 根阴影”。
+    cardBackground_.draw(rt, widthDip, heightDip, kThemedCardCornerDip, brushes_.background);
 }
 
 bool Surface::endDraw() {
@@ -587,14 +450,7 @@ void Surface::releaseResources() {
     hasPendingReveal_ = false;
     rootAnimationEndMs_ = 0;
     releaseBrushes();
-    backdrop_.releaseAll();
-    albumGlow_.discardDeviceResources();
-    backdropGeometryReady_ = false;
-    backdropDirty_ = true;
-    hasLastCaptureRect_ = false;
-    lastMaterialCaptureMs_ = 0;
-    materialCaptured_ = false;
-    albumPaletteApplied_ = false;
+    cardBackground_.releaseDeviceResources();
     renderer_.discard();
 }
 

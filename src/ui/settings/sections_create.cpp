@@ -570,7 +570,8 @@ void SettingsSections::createFloatingCardRows() {
         {L"悬浮展开", L"点击展开"}, state.floatingCardTrigger, !minimal, kRowTallH);
     addHeader(kFloatingCardPage, L"背景");
     addRadio(kFloatingCardPage, kIdFloatingCardBackground, L"悬浮卡片背景",
-             L"媒体卡片、每日一言、快捷启动卡片与资源浮窗共用；动态凝光由专辑色渐变流动。",
+             L"媒体卡片、每日一言、快捷启动卡片、资源浮窗、切歌弹窗与低电量提醒弹窗共用；"
+             L"Mica 更接近纯色，Mica Alt 更通透；亚克力实时模糊后方，动态凝光由专辑色渐变流动。",
              {L"纯色", L"Mica", L"Mica Alt", L"亚克力", L"动态凝光"},
              state.floatingCardBackground, !minimal, kRowTallH);
     Row& floatingCardBackgroundColor =
