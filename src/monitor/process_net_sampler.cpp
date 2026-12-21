@@ -1,6 +1,7 @@
 #include "monitor/process_net_sampler.h"
 
 #include "logging/runtime_logger.h"
+#include "util/process_elevation.h"
 
 #include <windows.h>
 #include <sdkddkver.h>
@@ -36,8 +37,11 @@ using SruUnregisterRealTimeStatsFn = void(__stdcall*)(void* registrationHandle);
 using SruFreeRecordSetFn = void(__stdcall*)(void* recordSet);
 
 constexpr int kProviderClassNetwork = 0;
-// 0x100 实时模式 | 0x02 管理员按进程数据范围。
+// 0x100 实时模式 | 0x02 管理员按进程数据范围；0x01 为普通权限范围。
 constexpr uint32_t kFlagsRealtimeAdmin = 0x102;
+constexpr uint32_t kFlagsRealtimeUser = 0x101;
+// 注册失败后的重试间隔：覆盖登录初期 SRUM 服务未就绪等瞬时失败。
+constexpr uint64_t kRetryIntervalMs = 15'000;
 
 struct SrumApi {
     HMODULE module = nullptr;
@@ -146,8 +150,9 @@ void enumerateNetworkRecords(void* recordSetPtr, const std::function<void(uint32
 } // namespace
 
 struct ProcessNetSampler::Impl {
+    std::mutex registrationMutex;
     void* registration = nullptr;
-    bool available = false;
+    std::atomic<bool> available{false};
 
     struct Counters {
         uint64_t down = 0;
@@ -169,6 +174,7 @@ struct ProcessNetSampler::Impl {
     uint64_t consumedVersion = 0;
     std::unordered_map<uint32_t, Rate> lastRates;
     std::unordered_map<uint32_t, uint64_t> lastActive;
+    uint64_t nextRetryMs = 0;
 
     static void CALLBACK sruCallback(void* context, void* recordSet) {
         if (!context)
@@ -185,30 +191,52 @@ struct ProcessNetSampler::Impl {
         self->callbacksInFlight.fetch_sub(1, std::memory_order_acq_rel);
     }
 
-    void start() {
-        reset();
+    // 调用线程必须已初始化 COM（任务栏 UI 线程为 STA，采样工作线程为 MTA）。
+    // 管理员范围（0x102）失败时回退普通范围（0x101，任务管理器非管理员同款），
+    // 某些系统版本上 0x102 会返回拒绝访问或无效数据，而 0x101 仍可正常按进程统计。
+    bool startLocked() {
         SrumApi& api = sharedSrumApi();
-        if (!api.ensure())
-            return;
+        if (!api.ensure()) {
+            runtime_log::writef(L"[srum] srumapi.dll unavailable");
+            nextRetryMs = monotonicMilliseconds() + kRetryIntervalMs;
+            return false;
+        }
+        static constexpr uint32_t kAttemptsAdmin[] = {kFlagsRealtimeAdmin, kFlagsRealtimeUser};
+        static constexpr uint32_t kAttemptsUser[] = {kFlagsRealtimeUser};
+        const bool elevated = process_elevation::isElevated();
+        const uint32_t* attempts = elevated ? kAttemptsAdmin : kAttemptsUser;
+        const size_t attemptCount = elevated ? 2 : 1;
         SYSTEMTIME now{};
         GetSystemTime(&now);
-        void* initialRecordSet = nullptr;
-        const int rc = api.registerFn(kProviderClassNetwork, &now, kFlagsRealtimeAdmin, this,
-                                      &Impl::sruCallback, &registration, &initialRecordSet);
-        if (initialRecordSet)
-            api.freeRecordSetFn(initialRecordSet);
-        if (rc < 0 || !registration) {
-            registration = nullptr;
-            runtime_log::writef(L"[srum] SruRegisterRealTimeStats failed rc=0x%08X", rc);
-            return;
+        for (size_t i = 0; i < attemptCount; ++i) {
+            const uint32_t flags = attempts[i];
+            void* handle = nullptr;
+            void* initialRecordSet = nullptr;
+            const int rc = api.registerFn(kProviderClassNetwork, &now, flags, this,
+                                          &Impl::sruCallback, &handle, &initialRecordSet);
+            if (initialRecordSet)
+                api.freeRecordSetFn(initialRecordSet);
+            if (rc >= 0 && handle) {
+                registration = handle;
+                available.store(true, std::memory_order_release);
+                firstFrameLogged = false;
+                nextRetryMs = 0;
+                runtime_log::writef(L"[srum] realtime registered flags=0x%X handle=%p", flags,
+                                    handle);
+                return true;
+            }
+            if (handle && api.unregisterFn)
+                api.unregisterFn(handle);
+            runtime_log::writef(L"[srum] SruRegisterRealTimeStats failed flags=0x%X rc=0x%08X",
+                                flags, static_cast<uint32_t>(rc));
         }
-        available = true;
-        firstFrameLogged = false;
-        runtime_log::writef(L"[srum] realtime registered handle=%p", registration);
+        available.store(false, std::memory_order_release);
+        nextRetryMs = monotonicMilliseconds() + kRetryIntervalMs;
+        return false;
     }
 
-    void stop() {
-        available = false;
+    void stopLocked() {
+        available.store(false, std::memory_order_release);
         SrumApi& api = sharedSrumApi();
         if (registration) {
             if (api.unregisterFn)
@@ -220,17 +248,35 @@ struct ProcessNetSampler::Impl {
             Sleep(1);
     }
 
+    void start() {
+        std::lock_guard lock(registrationMutex);
+        if (available.load(std::memory_order_relaxed))
+            return;
+        startLocked();
+    }
+
+    void stop() {
+        std::lock_guard lock(registrationMutex);
+        stopLocked();
+    }
+
     void reset() {
         stop();
-        std::lock_guard lock(mutex);
-        current.clear();
-        dataVersion = 0;
-        consumedVersion = 0;
-        previous.clear();
-        hasPrevious = false;
-        lastTicksMs = 0;
-        lastRates.clear();
-        lastActive.clear();
+        {
+            std::lock_guard lock(mutex);
+            current.clear();
+            dataVersion = 0;
+            consumedVersion = 0;
+            previous.clear();
+            hasPrevious = false;
+            lastTicksMs = 0;
+            lastRates.clear();
+            lastActive.clear();
+        }
+        {
+            std::lock_guard lock(registrationMutex);
+            nextRetryMs = 0;
+        }
     }
 };
 
@@ -251,8 +297,23 @@ void ProcessNetSampler::reset() {
 std::vector<ProcessUsageSample> ProcessNetSampler::sample(
     const std::unordered_map<uint32_t, std::wstring>& pidNames) {
     std::vector<ProcessUsageSample> result;
-    if (!impl_->available)
-        return result;
+    if (!impl_->available.load(std::memory_order_acquire)) {
+        const uint64_t retryNowMs = monotonicMilliseconds();
+        bool due = false;
+        {
+            std::lock_guard lock(impl_->registrationMutex);
+            due = !impl_->available.load(std::memory_order_relaxed) &&
+                  retryNowMs >= impl_->nextRetryMs;
+        }
+        if (due) {
+            std::lock_guard lock(impl_->registrationMutex);
+            if (!impl_->available.load(std::memory_order_relaxed) &&
+                retryNowMs >= impl_->nextRetryMs)
+                impl_->startLocked();
+        }
+        if (!impl_->available.load(std::memory_order_acquire))
+            return result;
+    }
 
     std::unordered_map<uint32_t, Impl::Counters> snapshot;
     uint64_t version = 0;

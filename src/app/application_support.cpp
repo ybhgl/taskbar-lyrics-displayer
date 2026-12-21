@@ -1,5 +1,10 @@
 #include "app/application_internal.h"
 #include "media/player_source.h"
+#include "util/process_elevation.h"
+#include <shellapi.h>
+#include <sddl.h>
+#include <taskschd.h>
+#include <oleauto.h>
 namespace lyrics_app {
 const wchar_t* trayCommandName(int command) {
     switch (command) {
@@ -9,6 +14,8 @@ const wchar_t* trayCommandName(int command) {
         return L"spectrum";
     case kCmdAutoStart:
         return L"autostart";
+    case kCmdAutoStartElevated:
+        return L"autostart-elevated";
     case kCmdFollowAlbum:
         return L"follow-album";
     case kCmdSecondaryTranslation:
@@ -269,35 +276,341 @@ void registerProcessNotificationIdentity() {
     SetCurrentProcessExplicitAppUserModelID(app_info::kAppUserModelId);
 }
 
-bool autoStartEnabled() {
+namespace {
+
+template <typename T>
+class ComRef {
+public:
+    ComRef() = default;
+    ~ComRef() { reset(); }
+    ComRef(const ComRef&) = delete;
+    ComRef& operator=(const ComRef&) = delete;
+    T** put() {
+        reset();
+        return &ptr_;
+    }
+    T* get() const { return ptr_; }
+    T* operator->() const { return ptr_; }
+    explicit operator bool() const { return ptr_ != nullptr; }
+    void reset() {
+        if (ptr_) {
+            ptr_->Release();
+            ptr_ = nullptr;
+        }
+    }
+
+private:
+    T* ptr_ = nullptr;
+};
+
+std::wstring moduleFilePath() {
+    std::wstring path(32768, L'\0');
+    const DWORD length =
+        GetModuleFileNameW(nullptr, path.data(), static_cast<DWORD>(path.size()));
+    if (length == 0 || length >= path.size())
+        return {};
+    path.resize(length);
+    return path;
+}
+
+bool runAutoStartValueExists() {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_QUERY_VALUE, &key) != ERROR_SUCCESS)
         return false;
     DWORD type = 0, size = 0;
-    LONG ret = RegQueryValueExW(key, kAutoStartValueName, nullptr, &type, nullptr, &size);
+    const LONG ret = RegQueryValueExW(key, kAutoStartValueName, nullptr, &type, nullptr, &size);
     RegCloseKey(key);
     return ret == ERROR_SUCCESS && type == REG_SZ;
 }
 
-bool setAutoStart(bool enable) {
+bool writeRunAutoStart(bool enable) {
     HKEY key = nullptr;
     if (RegOpenKeyExW(HKEY_CURRENT_USER, kRunKeyPath, 0, KEY_SET_VALUE, &key) != ERROR_SUCCESS)
         return false;
-    LONG ret;
+    LONG ret = ERROR_SUCCESS;
     if (enable) {
-        wchar_t path[MAX_PATH];
-        GetModuleFileNameW(nullptr, path, MAX_PATH);
+        const std::wstring executable = moduleFilePath();
+        if (executable.empty()) {
+            RegCloseKey(key);
+            return false;
+        }
         std::wstring cmd = L"\""; // 引号包裹，防止含空格路径解析失败
-        cmd += path;
+        cmd += executable;
         cmd += L"\"";
         ret = RegSetValueExW(key, kAutoStartValueName, 0, REG_SZ,
                              reinterpret_cast<const BYTE*>(cmd.c_str()),
                              static_cast<DWORD>((cmd.size() + 1) * sizeof(wchar_t)));
     } else {
         ret = RegDeleteValueW(key, kAutoStartValueName);
+        if (ret == ERROR_FILE_NOT_FOUND)
+            ret = ERROR_SUCCESS;
     }
     RegCloseKey(key);
     return ret == ERROR_SUCCESS;
+}
+
+bool connectTaskService(ComRef<ITaskService>& service, ComRef<ITaskFolder>& folder) {
+    if (FAILED(CoCreateInstance(CLSID_TaskScheduler, nullptr, CLSCTX_INPROC_SERVER,
+                                IID_ITaskService, reinterpret_cast<void**>(service.put()))))
+        return false;
+    VARIANT empty;
+    VariantInit(&empty);
+    if (FAILED(service->Connect(empty, empty, empty, empty)))
+        return false;
+    BSTR rootPath = SysAllocString(L"\\");
+    if (!rootPath)
+        return false;
+    const HRESULT hr = service->GetFolder(rootPath, folder.put());
+    SysFreeString(rootPath);
+    return SUCCEEDED(hr) && folder.get();
+}
+
+bool elevatedAutoStartTaskExists() {
+    ComRef<ITaskService> service;
+    ComRef<ITaskFolder> folder;
+    if (!connectTaskService(service, folder))
+        return false;
+    ComRef<IRegisteredTask> task;
+    BSTR name = SysAllocString(kAutoStartTaskName);
+    if (!name)
+        return false;
+    const HRESULT hr = folder->GetTask(name, task.put());
+    SysFreeString(name);
+    return SUCCEEDED(hr) && task.get();
+}
+
+bool deleteElevatedAutoStartTask() {
+    ComRef<ITaskService> service;
+    ComRef<ITaskFolder> folder;
+    if (!connectTaskService(service, folder))
+        return false;
+    BSTR name = SysAllocString(kAutoStartTaskName);
+    if (!name)
+        return false;
+    ComRef<IRegisteredTask> existing;
+    if (FAILED(folder->GetTask(name, existing.put())) || !existing) {
+        SysFreeString(name);
+        return true; // 任务本就不存在，无需写权限
+    }
+    const HRESULT hr = folder->DeleteTask(name, 0);
+    SysFreeString(name);
+    return SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+}
+
+std::wstring currentUserSidString() {
+    HANDLE token = nullptr;
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token)
+        return {};
+    DWORD size = 0;
+    GetTokenInformation(token, TokenUser, nullptr, 0, &size);
+    if (size == 0) {
+        CloseHandle(token);
+        return {};
+    }
+    std::vector<BYTE> buffer(size);
+    const bool ok = GetTokenInformation(token, TokenUser, buffer.data(), size, &size) != FALSE;
+    CloseHandle(token);
+    if (!ok)
+        return {};
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(buffer.data());
+    LPWSTR sidText = nullptr;
+    if (!ConvertSidToStringSidW(user->User.Sid, &sidText) || !sidText)
+        return {};
+    std::wstring result = sidText;
+    LocalFree(sidText);
+    return result;
+}
+
+bool createElevatedAutoStartTask() {
+    const std::wstring executable = moduleFilePath();
+    if (executable.empty())
+        return false;
+    std::wstring workingDirectory = executable;
+    const size_t slash = workingDirectory.find_last_of(L"\\/");
+    if (slash == std::wstring::npos)
+        return false;
+    workingDirectory.resize(slash);
+    const std::wstring userSid = currentUserSidString();
+
+    ComRef<ITaskService> service;
+    ComRef<ITaskFolder> folder;
+    if (!connectTaskService(service, folder))
+        return false;
+    ComRef<ITaskDefinition> task;
+    if (FAILED(service->NewTask(0, task.put())) || !task)
+        return false;
+
+    ComRef<IRegistrationInfo> registrationInfo;
+    if (SUCCEEDED(task->get_RegistrationInfo(registrationInfo.put())) && registrationInfo) {
+        if (BSTR author = SysAllocString(L"WindowsTaskbarLyrics")) {
+            registrationInfo->put_Author(author);
+            SysFreeString(author);
+        }
+        if (BSTR description =
+                SysAllocString(L"登录时以管理员权限启动 Windows 任务栏歌词，用于完整显示按进程网络流量。")) {
+            registrationInfo->put_Description(description);
+            SysFreeString(description);
+        }
+    }
+
+    ComRef<IPrincipal> principal;
+    if (FAILED(task->get_Principal(principal.put())) || !principal)
+        return false;
+    if (FAILED(principal->put_LogonType(TASK_LOGON_INTERACTIVE_TOKEN)) ||
+        FAILED(principal->put_RunLevel(TASK_RUNLEVEL_HIGHEST)))
+        return false;
+    if (!userSid.empty()) {
+        if (BSTR userId = SysAllocString(userSid.c_str())) {
+            principal->put_UserId(userId);
+            SysFreeString(userId);
+        }
+    }
+
+    ComRef<ITriggerCollection> triggers;
+    if (FAILED(task->get_Triggers(triggers.put())) || !triggers)
+        return false;
+    ComRef<ITrigger> baseTrigger;
+    if (FAILED(triggers->Create(TASK_TRIGGER_LOGON, baseTrigger.put())) || !baseTrigger)
+        return false;
+    ComRef<ILogonTrigger> logonTrigger;
+    if (FAILED(baseTrigger->QueryInterface(IID_ILogonTrigger,
+                                           reinterpret_cast<void**>(logonTrigger.put()))))
+        return false;
+    if (!userSid.empty()) {
+        if (BSTR userId = SysAllocString(userSid.c_str())) {
+            logonTrigger->put_UserId(userId);
+            SysFreeString(userId);
+        }
+    }
+    logonTrigger->put_Enabled(VARIANT_TRUE);
+
+    ComRef<IActionCollection> actions;
+    if (FAILED(task->get_Actions(actions.put())) || !actions)
+        return false;
+    ComRef<IAction> baseAction;
+    if (FAILED(actions->Create(TASK_ACTION_EXEC, baseAction.put())) || !baseAction)
+        return false;
+    ComRef<IExecAction> execAction;
+    if (FAILED(baseAction->QueryInterface(IID_IExecAction,
+                                          reinterpret_cast<void**>(execAction.put()))))
+        return false;
+    if (BSTR path = SysAllocString(executable.c_str())) {
+        execAction->put_Path(path);
+        SysFreeString(path);
+    }
+    if (BSTR directory = SysAllocString(workingDirectory.c_str())) {
+        execAction->put_WorkingDirectory(directory);
+        SysFreeString(directory);
+    }
+
+    ComRef<ITaskSettings> settings;
+    if (FAILED(task->get_Settings(settings.put())) || !settings)
+        return false;
+    settings->put_DisallowStartIfOnBatteries(VARIANT_FALSE);
+    settings->put_StopIfGoingOnBatteries(VARIANT_FALSE);
+    settings->put_StartWhenAvailable(VARIANT_TRUE);
+    settings->put_MultipleInstances(TASK_INSTANCES_IGNORE_NEW);
+    settings->put_Enabled(VARIANT_TRUE);
+    if (BSTR noLimit = SysAllocString(L"PT0S")) {
+        settings->put_ExecutionTimeLimit(noLimit);
+        SysFreeString(noLimit);
+    }
+
+    VARIANT empty;
+    VariantInit(&empty);
+    BSTR name = SysAllocString(kAutoStartTaskName);
+    if (!name)
+        return false;
+    const HRESULT hr = folder->RegisterTaskDefinition(
+        name, task.get(), TASK_CREATE_OR_UPDATE, empty, empty, TASK_LOGON_INTERACTIVE_TOKEN, empty,
+        nullptr);
+    SysFreeString(name);
+    return SUCCEEDED(hr);
+}
+
+// 当前非管理员时，以 runas 拉起自身辅助进程完成计划任务创建/删除；用户取消 UAC 不视为错误弹窗。
+bool launchElevatedAutoStartHelper(AutoStartMode mode, bool& cancelled) {
+    cancelled = false;
+    const std::wstring executable = moduleFilePath();
+    if (executable.empty())
+        return false;
+    std::wstring parameters = kApplyAutoStartArgument;
+    parameters += L" ";
+    parameters += std::to_wstring(static_cast<int>(mode));
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"runas";
+    info.lpFile = executable.c_str();
+    info.lpParameters = parameters.c_str();
+    info.nShow = SW_HIDE;
+    if (!ShellExecuteExW(&info)) {
+        cancelled = GetLastError() == ERROR_CANCELLED;
+        return false;
+    }
+    if (!info.hProcess)
+        return false;
+    const DWORD wait = WaitForSingleObject(info.hProcess, 30000);
+    DWORD exitCode = 1;
+    const bool exited =
+        wait == WAIT_OBJECT_0 && GetExitCodeProcess(info.hProcess, &exitCode) != FALSE;
+    CloseHandle(info.hProcess);
+    return exited && exitCode == 0;
+}
+
+} // namespace
+
+AutoStartMode autoStartMode() {
+    if (elevatedAutoStartTaskExists())
+        return AutoStartMode::Elevated;
+    return runAutoStartValueExists() ? AutoStartMode::Standard : AutoStartMode::Off;
+}
+
+bool applyAutoStartMode(AutoStartMode mode) {
+    switch (mode) {
+    case AutoStartMode::Off:
+        return deleteElevatedAutoStartTask() && writeRunAutoStart(false);
+    case AutoStartMode::Standard:
+        if (!deleteElevatedAutoStartTask())
+            return false;
+        return writeRunAutoStart(true);
+    case AutoStartMode::Elevated:
+        if (!createElevatedAutoStartTask())
+            return false;
+        return writeRunAutoStart(false);
+    }
+    return false;
+}
+
+void App::applyAutoStartModeSetting(AutoStartMode mode) {
+    const AutoStartMode current = autoStartMode();
+    if (current == mode) {
+        refreshSettingsDialog(true);
+        return;
+    }
+    const bool taskChangeNeeded =
+        current == AutoStartMode::Elevated || mode == AutoStartMode::Elevated;
+    bool ok = false;
+    if (taskChangeNeeded && !process_elevation::isElevated()) {
+        bool cancelled = false;
+        ok = launchElevatedAutoStartHelper(mode, cancelled);
+        runtime_log::writef(L"[autostart] helper mode=%d ok=%d cancelled=%d",
+                            static_cast<int>(mode), ok ? 1 : 0, cancelled ? 1 : 0);
+        if (!ok && !cancelled) {
+            message_dialog::showModal(
+                GetModuleHandleW(nullptr), trayHwnd, L"开机自启动",
+                L"设置管理员权限开机自启动失败，请重试或以管理员权限运行后再设置。", L"确定");
+        }
+    } else {
+        ok = applyAutoStartMode(mode);
+        runtime_log::writef(L"[autostart] apply mode=%d ok=%d", static_cast<int>(mode),
+                            ok ? 1 : 0);
+        if (!ok) {
+            message_dialog::showModal(GetModuleHandleW(nullptr), trayHwnd, L"开机自启动",
+                                      L"保存开机自启动设置失败。", L"确定");
+        }
+    }
+    refreshSettingsDialog(true);
 }
 
 AudioSessionTarget audioTargetForSnapshot(const SmtcSnapshot& snap) {

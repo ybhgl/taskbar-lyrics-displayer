@@ -193,6 +193,7 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/util/cache_cleanup.cpp
     src/util/credential_store.cpp
     src/util/dominant_color.cpp
+    src/util/process_elevation.cpp
     src/util/text_encoding.cpp
 )
 
@@ -218,7 +219,9 @@ target_link_libraries(WindowsTaskbarLyricsCore PUBLIC
     gdi32
     shell32
     ole32
+    oleaut32
     advapi32
+    taskschd
     pdh
     psapi
     setupapi

@@ -197,6 +197,7 @@ inline constexpr int kIdBatteryAlertPosition = 588;
 inline constexpr int kIdBatteryAlertMonitor = 589;
 inline constexpr int kIdBatteryAlertSkipFullscreen = 590;
 inline constexpr int kIdBatteryAlertPreview = 591;
+inline constexpr int kIdAutoStartMode = 592;
 inline constexpr int kIdContentScrollBar = 401;
 inline constexpr int kIdNavScrollBar = 402;
 inline constexpr int kIdIdleAppNames = 460;

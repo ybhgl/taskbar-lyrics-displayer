@@ -680,6 +680,7 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     std::function<void(TaskbarContextMenuRequest)> onContextMenu;
     std::function<void(POINT)> onImmersiveMenu;
     std::function<void(POINT)> onDockQuickApps;
+    std::function<void()> onElevatedRestart;
     std::function<void(const std::wstring&)> onIdleAppOpen;
     std::function<void(const ResourceHardwareCatalog&)> onResourceHardwareCatalog;
     std::function<void(TaskbarAnchorSpec)> onAnchorChanged_;
@@ -1604,6 +1605,10 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
             runtime_log::writef(L"[taskbar] resource hover panel creation failed");
         if (!resourceDetailPopup_.create(inst))
             runtime_log::writef(L"[taskbar] resource detail popup creation failed");
+        resourceDetailPopup_.setElevatedStartCallback([this] {
+            if (onElevatedRestart)
+                onElevatedRestart();
+        });
         resourceHoverPanel_.setLaunchAppCallback([this](const std::wstring& path) {
             if (onIdleAppOpen)
                 onIdleAppOpen(path);
@@ -11652,6 +11657,13 @@ void TaskbarHost::setMediaPopupOpenedCallback(std::function<void()> cb) {
     cb = callbacks_->callback(std::move(cb));
     thread_->invoke([=, this]() mutable {
         impl_->mediaPopup.setPanelOpenedCallback(std::move(cb));
+    });
+}
+
+void TaskbarHost::setElevatedRestartCallback(std::function<void()> cb) {
+    cb = callbacks_->callback(std::move(cb));
+    thread_->invoke([=, this]() mutable {
+        impl_->onElevatedRestart = std::move(cb);
     });
 }
 

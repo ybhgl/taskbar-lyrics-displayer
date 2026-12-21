@@ -508,6 +508,11 @@ void SettingsSections::handleCommand(int id, int option) {
         if (actions.onPetVisible)
             actions.onPetVisible(row->checked);
         break;
+    case kIdAutoStartMode:
+        state.autoStartMode = std::clamp(row->selected, 0, 2);
+        if (actions.onAutoStartMode)
+            actions.onAutoStartMode(state.autoStartMode);
+        break;
     case kIdTaskbarViewMode:
         if ((row->selected == 0 && !state.editingMonitorHasTaskbar) ||
             (row->selected == 1 && (!state.editingMonitorHasTaskbar || state.editingMonitorVertical))) {

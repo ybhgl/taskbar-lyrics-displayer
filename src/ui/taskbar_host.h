@@ -78,6 +78,8 @@ public:
     void setIdleTaskOpenCallback(std::function<void(const IdleTaskInfo&)> cb);
     void setIdleTaskCompleteCallback(std::function<void(const IdleTaskInfo&)> cb);
     void setMediaPopupOpenedCallback(std::function<void()> cb);
+    // 资源详情卡片点击「以管理员权限启动」后回主线程触发提权重启。
+    void setElevatedRestartCallback(std::function<void()> cb);
     void setContextMenuCallback(std::function<void(TaskbarContextMenuRequest)> cb);
     void setImmersiveMenuCallback(std::function<void(POINT)> cb);
     // Dock 模式快捷应用按钮：显示每日一言“快捷启动”配置中的应用；沉浸模式不显示。

@@ -3220,6 +3220,7 @@ SettingsState App::currentSettingsState() const {
     st.dockResourceOrder = editingProfile.dockResourceOrder;
     st.resourceHardwareSelection = settings_.resourceHardwareSelection_;
     st.resourcePublicNetworkProbe = settings_.resourcePublicNetworkProbe_;
+    st.autoStartMode = static_cast<int>(autoStartMode());
     st.resourceHardwareCatalog = resourceHardwareCatalog_;
     st.songInfoVisible = view.songInfoVisible;
     st.albumCoverVisible = settings_.albumCoverVisible_;
@@ -3470,6 +3471,9 @@ SettingsActions App::buildSettingsActions() {
             applyResourceBatterySelection(batteries, order);
         };
     act.onResourcePublicNetworkProbe = [this](bool on) { applyResourcePublicNetworkProbe(on); };
+    act.onAutoStartMode = [this](int mode) {
+        applyAutoStartModeSetting(static_cast<AutoStartMode>(mode));
+    };
     act.onDockResourceSmallFont = [this](bool on) { applyDockResourceSmallFont(on); };
     act.onDockResourceHideLabels = [this](bool on) { applyDockResourceHideLabels(on); };
     act.onDockResourcePlacement = [this](int placement) { applyDockResourcePlacement(placement); };

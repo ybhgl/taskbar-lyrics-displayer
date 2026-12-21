@@ -494,7 +494,11 @@ std::vector<fluent::FluentMenuItem> App::buildMenuItems(bool fullTrayMenu,
         addItem(kCmdOnboarding, L"新手引导", settings_icon::Kind::Guide);
         addItem(kCmdGenericSmtc, L"通用 SMTC 识别", settings_icon::Kind::MediaSession,
                 settings_.genericSmtcEnabled_);
-        addItem(kCmdAutoStart, L"开机自启动", settings_icon::Kind::Power, autoStartEnabled());
+        const AutoStartMode startMode = autoStartMode();
+        addItem(kCmdAutoStart, L"开机自启动", settings_icon::Kind::Power,
+                startMode == AutoStartMode::Standard);
+        addItem(kCmdAutoStartElevated, L"以管理员权限开机自启动", settings_icon::Kind::Shield,
+                startMode == AutoStartMode::Elevated);
         addSeparator();
         addItem(kCmdAbout, L"检查更新…", settings_icon::Kind::Download);
         const update_service::UpdateSource updateSource = update_service::UpdateSource::GitHub;
@@ -793,14 +797,16 @@ void App::onMenuCommand(int cmd, const wchar_t* source) {
     case kCmdGenericSmtc:
         applyGenericSmtcEnabled(!settings_.genericSmtcEnabled_);
         break;
-    case kCmdAutoStart: {
-        bool enable = !autoStartEnabled();
-        if (setAutoStart(enable))
-            runtime_log::writef(L"[autostart] %s", enable ? L"enabled" : L"disabled");
-        else
-            runtime_log::writef(L"[autostart] failed to %s", enable ? L"enable" : L"disable");
+    case kCmdAutoStart:
+        applyAutoStartModeSetting(autoStartMode() == AutoStartMode::Standard
+                                      ? AutoStartMode::Off
+                                      : AutoStartMode::Standard);
         break;
-    }
+    case kCmdAutoStartElevated:
+        applyAutoStartModeSetting(autoStartMode() == AutoStartMode::Elevated
+                                      ? AutoStartMode::Off
+                                      : AutoStartMode::Elevated);
+        break;
     case kCmdAbout:
         showAbout();
         break;

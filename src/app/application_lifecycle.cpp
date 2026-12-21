@@ -4,6 +4,9 @@
 #include "logging/ui_timing.h"
 #include "media/smtc_host.h"
 #include "ui/dock_backdrop.h"
+#include "util/process_elevation.h"
+#include <objbase.h>
+#include <shellapi.h>
 #include <tlhelp32.h>
 
 #include <algorithm>
@@ -45,6 +48,23 @@ DWORD launchRestartProcess(const std::wstring& executable, bool afterUiHang) {
     CloseHandle(process.hProcess);
     return ERROR_SUCCESS;
 }
+
+// 以管理员权限（UAC 提权）拉起等待当前进程退出的新实例；用户取消 UAC 时返回 ERROR_CANCELLED。
+DWORD launchElevatedRestartProcess(const std::wstring& executable) {
+    std::wstring parameters = L"--restart-parent " + std::to_wstring(GetCurrentProcessId());
+    SHELLEXECUTEINFOW info{};
+    info.cbSize = sizeof(info);
+    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
+    info.lpVerb = L"runas";
+    info.lpFile = executable.c_str();
+    info.lpParameters = parameters.c_str();
+    info.nShow = SW_SHOWNORMAL;
+    if (!ShellExecuteExW(&info))
+        return GetLastError();
+    if (info.hProcess)
+        CloseHandle(info.hProcess);
+    return ERROR_SUCCESS;
+}
 } // namespace
 
 App::~App() {
@@ -82,6 +102,34 @@ void App::restartApplication() {
         return;
     }
     runtimeLogger_.write(L"[lifecycle] restart requested");
+    requestQuit();
+}
+
+void App::restartApplicationElevated() {
+    if (shutdownRequested_)
+        return;
+    if (process_elevation::isElevated()) {
+        restartApplication();
+        return;
+    }
+    const std::wstring executable = currentExecutablePath();
+    if (executable.empty()) {
+        message_dialog::showModal(GetModuleHandleW(nullptr), trayHwnd, L"以管理员权限启动",
+                                  L"无法获取应用路径，重启失败。", L"确定");
+        return;
+    }
+    const DWORD error = launchElevatedRestartProcess(executable);
+    if (error == ERROR_CANCELLED) {
+        runtimeLogger_.write(L"[lifecycle] elevated restart cancelled");
+        return;
+    }
+    if (error != ERROR_SUCCESS) {
+        runtimeLogger_.writef(L"[lifecycle] elevated restart failed error=%lu", error);
+        message_dialog::showModal(GetModuleHandleW(nullptr), trayHwnd, L"以管理员权限启动",
+                                  L"无法以管理员权限启动应用，重启失败。", L"确定");
+        return;
+    }
+    runtimeLogger_.write(L"[lifecycle] elevated restart requested");
     requestQuit();
 }
 
@@ -559,6 +607,8 @@ struct StartupOptions {
     bool wantTaskbar = true;
     bool afterUiHang = false;
     DWORD restartParent = 0;
+    // 提权辅助进程：仅执行开机自启动方式写入/清理后退出，不创建界面。
+    int applyAutoStart = -1;
     // SMTC 子进程：由主进程拉起，携带两条继承的匿名管道句柄。
     bool smtcHost = false;
     HANDLE smtcCommandPipe = nullptr;
@@ -618,6 +668,25 @@ StartupOptions parseStartupOptions() {
                 options.verifyRelease = true;
                 break;
             }
+            if (wcscmp(verifyArgv[i], kApplyAutoStartArgument) == 0) {
+                if (i + 1 >= verifyArgc) {
+                    LocalFree(verifyArgv);
+                    options.valid = false;
+                    return options;
+                }
+                const std::wstring modeArgument = verifyArgv[++i];
+                if (modeArgument == L"0")
+                    options.applyAutoStart = 0;
+                else if (modeArgument == L"1")
+                    options.applyAutoStart = 1;
+                else if (modeArgument == L"2")
+                    options.applyAutoStart = 2;
+                else {
+                    LocalFree(verifyArgv);
+                    options.valid = false;
+                    return options;
+                }
+            }
         }
         LocalFree(verifyArgv);
     }
@@ -626,18 +695,6 @@ StartupOptions parseStartupOptions() {
 }
 constexpr wchar_t kSingleInstanceMutexName[] =
     L"Local\\QQMusicLyric.SingleInstance.{7E3A9C41-2B5D-4F1E-9A6C-0D8B3E5F2A74}";
-
-bool processIsElevated() {
-    HANDLE token = nullptr;
-    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token) || !token)
-        return false;
-    TOKEN_ELEVATION elevation{};
-    DWORD size = sizeof(elevation);
-    const bool elevated = GetTokenInformation(token, TokenElevation, &elevation, size, &size) &&
-                          elevation.TokenIsElevated != 0;
-    CloseHandle(token);
-    return elevated;
-}
 
 bool fileStemIsAppExecutable(const std::wstring& path) {
     const size_t slash = path.find_last_of(L"\\/");
@@ -728,6 +785,16 @@ int runApplication() {
 #endif
     }
 
+    // 提权辅助进程：单实例检查与界面创建之前处理，任务完成后直接退出。
+    if (options.applyAutoStart >= 0) {
+        const HRESULT comInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+        const bool applied =
+            applyAutoStartMode(static_cast<AutoStartMode>(options.applyAutoStart));
+        if (SUCCEEDED(comInit))
+            CoUninitialize();
+        return applied ? 0 : 1;
+    }
+
     if (options.restartParent != 0) {
         HANDLE parentProcess = OpenProcess(SYNCHRONIZE, FALSE, options.restartParent);
         if (parentProcess) {
@@ -753,7 +820,7 @@ int runApplication() {
         }
         // 以管理员身份启动时，若已有普通权限实例在运行，提示后关闭旧实例再继续，
         // 否则管理员运行会直接被单实例拦截，SRUM 进程网络等需要管理员的功能仍不可用。
-        if (processIsElevated()) {
+        if (process_elevation::isElevated()) {
             const auto choice = message_dialog::showModal(
                 GetModuleHandleW(nullptr), nullptr, L"以管理员权限运行",
                 L"检测到已有普通权限的实例正在运行。是否关闭旧实例并以管理员权限继续运行？",

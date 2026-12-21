@@ -636,6 +636,8 @@ void SettingsSections::syncDisplayRows(const SettingsState& s) {
         row->checked = s.taskbarContextMenu;
     if (auto* row = findRow(kIdPetVisible))
         row->checked = s.petVisible;
+    if (auto* row = findRow(kIdAutoStartMode))
+        row->selected = std::clamp(s.autoStartMode, 0, 2);
 }
 
 void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {

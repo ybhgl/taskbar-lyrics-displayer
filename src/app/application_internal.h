@@ -120,6 +120,7 @@ constexpr UINT kCmdManualSearch = 107;
 constexpr UINT kCmdFontColorEffect = 108;
 constexpr UINT kCmdSpectrum = 111;
 constexpr UINT kCmdAutoStart = 112;
+constexpr UINT kCmdAutoStartElevated = 110;
 constexpr UINT kCmdFollowAlbum = 113;
 constexpr UINT kCmdSecondaryTranslation = 114;
 constexpr UINT kCmdSecondaryRomanization = 115;
@@ -183,9 +184,15 @@ enum class TaskbarCreateResult {
 
 constexpr size_t kIdleCustomWelcomeMaxLen = 20;
 
-// 开机自启动：HKCU\...\Run（仅当前用户，无需管理员权限；注册表即真源，菜单勾选态实时读取）
+// 开机自启动三态：
+// - Standard：当前用户 Run 键（无需管理员权限）；
+// - Elevated：登录触发的计划任务（最高权限，登录时静默以管理员身份启动，不弹 UAC）。
+// 以系统真源（计划任务 / 注册表）实时读取，互斥切换。
 constexpr const wchar_t* kRunKeyPath = L"Software\\Microsoft\\Windows\\CurrentVersion\\Run";
 constexpr const wchar_t* kAutoStartValueName = L"QQMusicLyric";
+constexpr const wchar_t* kAutoStartTaskName = L"QQMusicLyric";
+enum class AutoStartMode { Off = 0, Standard = 1, Elevated = 2 };
+constexpr wchar_t kApplyAutoStartArgument[] = L"--apply-autostart";
 
 const wchar_t* trayCommandName(int command);
 const wchar_t* coverSourceDisplayName(CoverSource source);
@@ -199,8 +206,8 @@ bool validExePath(const std::wstring& path);
 std::wstring fallbackExeName(const std::wstring& path);
 std::wstring configDir();
 void registerProcessNotificationIdentity();
-bool autoStartEnabled();
-bool setAutoStart(bool enable);
+AutoStartMode autoStartMode();
+bool applyAutoStartMode(AutoStartMode mode);
 AudioSessionTarget audioTargetForSnapshot(const SmtcSnapshot& snap);
 fluent::NativeMenuIcon ownMenuIcon(HICON icon);
 fluent::NativeMenuIcon shellIconForPath(const std::wstring& path);
@@ -702,6 +709,8 @@ private:
                                        const std::vector<std::wstring>& order);
 
     void applyResourcePublicNetworkProbe(bool on);
+    // 开机自启动方式切换：涉及计划任务且当前非管理员时通过提权辅助进程创建/删除任务。
+    void applyAutoStartModeSetting(AutoStartMode mode);
 
     bool isRenderMode(RenderMode mode) const;
 
@@ -1039,6 +1048,9 @@ private:
     bool taskbarEnabledForUserAction();
 
     void restartApplication();
+
+    // 非管理员时通过 UAC 提权拉起新实例并退出当前实例；已在管理员权限下退化为普通重启。
+    void restartApplicationElevated();
 
     void requestQuit();
 

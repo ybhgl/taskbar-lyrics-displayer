@@ -93,6 +93,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::ContextMenu;
     case kIdPetVisible:
         return Kind::MusicNote;
+    case kIdAutoStartMode:
+        return Kind::Power;
     case kIdProgressBackground:
         return Kind::Progress;
     case kIdTaskbarBackground:

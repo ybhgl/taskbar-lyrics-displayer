@@ -11,6 +11,7 @@
 #include "ui/settings_icons.h"
 #include "ui/text_fit.h"
 #include "util/com_release.h"
+#include "util/process_elevation.h"
 
 #include <d2d1_1.h>
 #include <dwrite.h>
@@ -62,6 +63,7 @@ constexpr float kProcessHeaderGapDip = 6.0f;
 constexpr float kProcessListHeightDip = 216.0f;
 constexpr float kProcessRowHeightDip = 26.0f;
 constexpr float kProcessIconDip = 16.0f;
+constexpr float kElevateButtonHeightDip = 32.0f;
 constexpr float kPinButtonDip = 28.0f;
 constexpr float kCloseButtonDip = 46.0f;
 constexpr float kCompositionBarDip = 10.0f;
@@ -71,7 +73,7 @@ using resource_detail_ui::DetailKind;
 
 struct DetailHit {
     D2D1_RECT_F rect{};
-    int kind = -1; // 0 固定按钮，1 关闭按钮，2 分页签，3 可复制文本
+    int kind = -1; // 0 固定按钮，1 关闭按钮，2 分页签，3 可复制文本，4 管理员权限启动
     size_t index = 0;
     std::wstring copyText;
 };
@@ -114,6 +116,7 @@ struct DetailContent {
     std::vector<ProcessRowContent> processRows;
     std::wstring processHint;
     bool hasProcessList = false;
+    bool showElevateButton = false; // 非管理员查看网络详情时提供提权重启入口
     bool dualChart = false;
     float chartMax = 100.0f;
     const system_monitor::ResourceHistory* primaryHistory = nullptr;
@@ -303,6 +306,7 @@ struct ResourceDetailPopup::Impl {
     DetailContent content;
     std::wstring copiedValue;
     uint64_t copyNoticeUntilMs = 0;
+    std::function<void()> onElevatedStart;
 
     float dip(int px) const { return surface.dip(px); }
 
@@ -672,12 +676,14 @@ struct ResourceDetailPopup::Impl {
             out.title = L"网络";
             out.tabs = tabsForKind(kind);
             out.dualChart = true;
+            // 非管理员也能靠普通范围实时统计显示进程，但按进程流量需要管理员权限才完整。
+            out.showElevateButton = !process_elevation::isElevated();
             if (snapshot.networks.empty()) {
                 out.primaryHistory = &snapshot.downloadHistory;
                 out.secondaryHistory = &snapshot.uploadHistory;
                 out.chartMax = 0.1f;
                 out.placeholder = L"未检测到可用网卡";
-                out.processHint = L"暂无进程网络数据（按进程流量需要管理员权限）";
+                out.processHint = L"暂无进程网络数据";
                 break;
             }
             const auto& adapter = snapshot.networks[activeDeviceIndex()];
@@ -756,7 +762,7 @@ struct ResourceDetailPopup::Impl {
                      makeCell(L"公网延迟",
                               formatRtt(adapter.publicProbeEnabled, adapter.publicRttMs))});
             out.hasProcessList = true;
-            out.processHint = L"暂无进程网络数据（按进程流量需要管理员权限）";
+            out.processHint = L"暂无进程网络数据";
             for (const auto& process : snapshot.networkProcesses) {
                 ProcessRowContent row;
                 row.name = process.name;
@@ -918,6 +924,8 @@ struct ResourceDetailPopup::Impl {
         }
         if (content.hasProcessList)
             y += kStackGap + processBlockHeight();
+        if (content.showElevateButton)
+            y += kStackGap + kElevateButtonHeightDip;
         y += kPaddingBottom;
         return y;
     }
@@ -1565,6 +1573,18 @@ struct ResourceDetailPopup::Impl {
         rt->PopAxisAlignedClip();
     }
 
+    void drawElevateButton(ID2D1RenderTarget* rt, float left, float right, float top,
+                           IDWriteFactory* dwrite) {
+        const auto& brushes = surface.brushes();
+        const D2D1_RECT_F rect = D2D1::RectF(left, top, right, top + kElevateButtonHeightDip);
+        const bool hovered = hoverKind == 4;
+        brushes.accent->SetOpacity(hovered ? 1.0f : 0.86f);
+        rt->FillRoundedRectangle(D2D1::RoundedRect(rect, 6.0f, 6.0f), brushes.accent);
+        brushes.accent->SetOpacity(1.0f);
+        ui_text::draw(dwrite, rt, L"以管理员权限启动", fmtButton, rect, brushes.knob);
+        hits.push_back({rect, 4, 0});
+    }
+
     bool render() {
         if (!hwnd || closing || !ensureFormats())
             return false;
@@ -1717,6 +1737,11 @@ struct ResourceDetailPopup::Impl {
         if (content.hasProcessList) {
             y += kStackGap;
             drawProcessSection(rt, left, right, y, dwrite);
+            y += processBlockHeight();
+        }
+        if (content.showElevateButton) {
+            y += kStackGap;
+            drawElevateButton(rt, left, right, y, dwrite);
         }
 
         (void)h;
@@ -2151,6 +2176,9 @@ struct ResourceDetailPopup::Impl {
                         SetTimer(hwnd, kCopyNoticeTimer, kCopyNoticeMs, nullptr);
                         render();
                     }
+                } else if (hit.kind == 4) {
+                    if (onElevatedStart)
+                        onElevatedStart();
                 }
                 return 0;
             }
@@ -2374,4 +2402,9 @@ void ResourceDetailPopup::notifyAnchorHover(bool hover) {
     } else if (impl_->visible) {
         impl_->scheduleHide();
     }
+}
+
+void ResourceDetailPopup::setElevatedStartCallback(std::function<void()> cb) {
+    if (impl_)
+        impl_->onElevatedStart = std::move(cb);
 }

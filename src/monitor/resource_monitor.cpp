@@ -2,6 +2,8 @@
 #include "monitor/process_image_path.h"
 #include "monitor/resource_selection.h"
 
+#include <objbase.h>
+
 #include <algorithm>
 #include <chrono>
 #include <iterator>
@@ -148,6 +150,15 @@ ResourceSnapshot ResourceMonitor::snapshot() const {
 }
 
 void ResourceMonitor::run() {
+    // SRUM 实时统计需要 COM；工作线程也承担注册失败后的重试。
+    const HRESULT comInit = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    struct ComGuard {
+        HRESULT hr;
+        ~ComGuard() {
+            if (SUCCEEDED(hr))
+                CoUninitialize();
+        }
+    } comGuard{comInit};
     for (;;) {
         ResourceHardwareSelection selection;
         {

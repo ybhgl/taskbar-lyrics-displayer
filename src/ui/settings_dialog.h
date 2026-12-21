@@ -107,6 +107,7 @@ struct SettingsState {
     bool dockResourceDiskUsage = false;
     bool dockResourceBatteryUsage = false;
     bool resourcePublicNetworkProbe = false; // 公网 IP 与公网延迟探测，默认关闭
+    int autoStartMode = 0; // 开机自启动：0 关闭 1 普通权限 2 管理员权限（计划任务）
     DockResourceOrder dockResourceOrder = defaultDockResourceOrder();
     ResourceHardwareSelection resourceHardwareSelection;
     ResourceHardwareCatalog resourceHardwareCatalog;
@@ -289,6 +290,7 @@ struct SettingsActions {
     std::function<void(const std::vector<std::wstring>&, const std::vector<std::wstring>&)>
         onResourceBatterySelectionChanged;
     std::function<void(bool)> onResourcePublicNetworkProbe;
+    std::function<void(int)> onAutoStartMode; // 0 关闭 1 普通权限 2 管理员权限
     // (监控项标识, 拖拽落位后的行号)
     std::function<void(int, int)> onDockResourceReorder;
     std::function<void(bool)> onSpectrum;

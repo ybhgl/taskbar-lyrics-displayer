@@ -80,6 +80,11 @@ void SettingsSections::createDisplayRows() {
         L"在沉浸、Dock 模式的任务栏和媒体卡片中显示；关闭后不再为宠物预留空间。", 40.0f,
         kRowTallH);
     petVisible.checked = state.petVisible;
+    addHeader(0, L"开机启动");
+    addRadio(0, kIdAutoStartMode, L"开机自启动方式",
+             L"管理员权限方式会在登录时静默以管理员身份启动（不弹 UAC），用于完整显示按进程网络流量；切换时可能请求管理员授权。",
+             {L"关闭", L"普通权限", L"管理员权限"}, std::clamp(state.autoStartMode, 0, 2), true,
+             kRowTallH);
 }
 
 void SettingsSections::createMonitorScopeRows() {

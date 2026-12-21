@@ -893,3 +893,40 @@ TEST_CASE("settings_sections.card_background_modes_and_text_contrast_availabilit
         EXPECT_TRUE(contrast->enabled);
     }
 }
+
+TEST_CASE("settings_sections.auto_start_mode_three_state_row") {
+    SettingsSections sections;
+    sections.state.autoStartMode = 0;
+    sections.create();
+
+    const auto* row = sections.findRow(settings_ui::kIdAutoStartMode);
+    EXPECT_TRUE(row != nullptr);
+    if (!row)
+        return;
+    EXPECT_EQ(row->kind, settings_ui::ControlKind::Radio);
+    EXPECT_EQ(row->options.size(), 3u);
+    if (row->options.size() == 3u) {
+        EXPECT_EQ(row->options[0], L"关闭");
+        EXPECT_EQ(row->options[1], L"普通权限");
+        EXPECT_EQ(row->options[2], L"管理员权限");
+    }
+    EXPECT_EQ(row->selected, 0);
+    EXPECT_TRUE(row->enabled);
+
+    int reported = -1;
+    sections.actions.onAutoStartMode = [&](int mode) { reported = mode; };
+    if (auto* mutableRow = sections.findRow(settings_ui::kIdAutoStartMode))
+        mutableRow->selected = 2;
+    sections.onCommand(settings_ui::kIdAutoStartMode);
+    EXPECT_EQ(sections.state.autoStartMode, 2);
+    EXPECT_EQ(reported, 2);
+
+    SettingsState updated = sections.state;
+    updated.autoStartMode = 1;
+    sections.update(updated);
+    EXPECT_EQ(row->selected, 1);
+
+    updated.autoStartMode = 2;
+    sections.update(updated);
+    EXPECT_EQ(row->selected, 2);
+}
