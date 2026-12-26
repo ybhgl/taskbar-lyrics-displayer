@@ -22,6 +22,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <ctime>
 #include <cwchar>
 #include <string>
 #include <unordered_map>
@@ -161,6 +162,18 @@ settings_icon::Kind detailIconKind(DetailKind kind) {
         return Kind::Battery;
     }
     return Kind::Performance;
+}
+
+std::wstring formatLastUpdatedClock(int64_t unixMs) {
+    if (unixMs <= 0)
+        return L"—";
+    const std::time_t seconds = static_cast<std::time_t>(unixMs / 1000);
+    std::tm local{};
+    if (localtime_s(&local, &seconds) != 0)
+        return L"—";
+    wchar_t text[32]{};
+    swprintf_s(text, L"%02d:%02d:%02d", local.tm_hour, local.tm_min, local.tm_sec);
+    return text;
 }
 
 std::wstring formatRtt(bool probeEnabled, long long ms) {
@@ -431,10 +444,11 @@ struct ResourceDetailPopup::Impl {
         return result;
     }
 
-    size_t activeDeviceIndex() const {
-        if (content.tabs.empty())
+    // 按当前设备数量夹取活动页签索引：设备隐藏/移除时上一次的 activeTab 可能已越界。
+    size_t activeDeviceIndex(size_t deviceCount) const {
+        if (deviceCount == 0)
             return 0;
-        return std::min(activeTab, content.tabs.size() - 1);
+        return std::min(activeTab, deviceCount - 1);
     }
 
     bool shouldShowTabs() const {
@@ -570,7 +584,7 @@ struct ResourceDetailPopup::Impl {
                 out.processHint = L"暂无进程 GPU 数据";
                 break;
             }
-            const size_t gpuDeviceIndex = activeDeviceIndex();
+            const size_t gpuDeviceIndex = activeDeviceIndex(snapshot.gpus.size());
             const auto& gpu = snapshot.gpus[gpuDeviceIndex];
             // 图表跟随当前页签的显卡，而不是任务栏所选显卡。
             out.primaryHistory = &gpu.utilizationHistory;
@@ -631,7 +645,7 @@ struct ResourceDetailPopup::Impl {
                 out.processHint = L"暂无进程磁盘数据";
                 break;
             }
-            const auto& disk = snapshot.disks[activeDeviceIndex()];
+            const auto& disk = snapshot.disks[activeDeviceIndex(snapshot.disks.size())];
             // 图表跟随当前页签的磁盘。
             out.primaryHistory = &disk.utilizationHistory;
             out.headline = disk.metricsAvailable
@@ -686,7 +700,7 @@ struct ResourceDetailPopup::Impl {
                 out.processHint = L"暂无进程网络数据";
                 break;
             }
-            const auto& adapter = snapshot.networks[activeDeviceIndex()];
+            const auto& adapter = snapshot.networks[activeDeviceIndex(snapshot.networks.size())];
             // 双图跟随当前页签的网卡。
             out.primaryHistory = &adapter.downloadHistory;
             out.secondaryHistory = &adapter.uploadHistory;
@@ -781,7 +795,8 @@ struct ResourceDetailPopup::Impl {
                 out.placeholder = selection.batteries.empty() ? L"未选择电池" : L"未检测到已选电池";
                 break;
             }
-            const auto& reading = snapshot.batteryReadings[activeDeviceIndex()];
+            const auto& reading =
+                snapshot.batteryReadings[activeDeviceIndex(snapshot.batteryReadings.size())];
             const auto& battery = reading.sample;
             out.headline = battery.percent >= 0
                                ? resource_ui::formatPercent(
@@ -826,6 +841,9 @@ struct ResourceDetailPopup::Impl {
                               battery.remainingCapacityMWh > 0
                                   ? std::to_wstring(battery.remainingCapacityMWh) + L" mWh"
                                   : std::wstring(L"—"))});
+            addInfo(out.infoRows,
+                    {makeCell(L"最后刷新",
+                              formatLastUpdatedClock(battery.lastUpdatedUnixMs))});
             break;
         }
         }
