@@ -563,6 +563,18 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
             resourceHardwareSelection_.batteryOrder = {kSystemBatteryOptionId, legacy};
         }
     }
+    resourceHardwareSelection_.batteryPollSeconds.clear();
+    if (j.contains("resourceBatteryPollSeconds") &&
+        j["resourceBatteryPollSeconds"].is_object()) {
+        for (const auto& [key, value] : j["resourceBatteryPollSeconds"].items()) {
+            if (!value.is_number_integer() && !value.is_number_unsigned())
+                continue;
+            std::wstring id = toWide(key);
+            if (!id.empty())
+                resourceHardwareSelection_.batteryPollSeconds[std::move(id)] =
+                    clampBatteryPollSeconds(value.get<int>());
+        }
+    }
     resourcePublicNetworkProbe_ = j.value("resourcePublicNetworkProbe", false);
     monitorTaskbarSettings_.clear();
     if (j.contains("monitorTaskbarSettings") && j["monitorTaskbarSettings"].is_array()) {
@@ -1123,6 +1135,13 @@ nlohmann::json AppSettings::toJson() const {
     j["resourceHardwareBatteries"] = idArrayToJson(resourceHardwareSelection_.batteries);
     j["resourceHardwareBatteryOrder"] = idArrayToJson(resourceHardwareSelection_.batteryOrder);
     j.erase("resourceHardwareBattery");
+    nlohmann::json pollSeconds = nlohmann::json::object();
+    for (const auto& [id, seconds] : resourceHardwareSelection_.batteryPollSeconds) {
+        if (!id.empty())
+            pollSeconds[toUtf8(id)] = clampBatteryPollSeconds(seconds);
+    }
+    j["resourceBatteryPollSeconds"] = std::move(pollSeconds);
+    j.erase("resourceBatterySleepSeconds");
     j["resourcePublicNetworkProbe"] = resourcePublicNetworkProbe_;
     if (!monitorTaskbarSettings_.empty()) {
         nlohmann::json monitors = nlohmann::json::array();

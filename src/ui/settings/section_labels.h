@@ -177,6 +177,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Drive;
     case kIdResourceHardwareBattery:
         return Kind::Battery;
+    case kIdResourceBatteryPoll:
+        return Kind::Duration;
     case kIdResourcePublicNetworkProbe:
         return Kind::Target;
     case kIdBatteryAlert:

@@ -308,6 +308,9 @@ void SettingsSections::createResourceMonitorRows() {
     addButton(kResourceMonitorPage, kIdResourceHardwareBattery, L"监视的电池",
               L"可同时勾选电脑电池与已连接的电池外设并调整显示顺序。", L"选择电池…",
               kRowTallH);
+    addButton(kResourceMonitorPage, kIdResourceBatteryPoll, L"轮询时间",
+              L"按设备设置外设电量轮询间隔（0 秒表示不轮询，默认为 1 分钟）；轮询时连续两次无结果或明确离线即隐藏，断联复查最快 15 秒；不轮询时仅在检测到设备输入后查询显示，无数据 60 秒后隐藏。",
+              L"点击设置", kRowTallH);
     Row& publicNetworkProbe = addRow(
         kResourceMonitorPage, kIdResourcePublicNetworkProbe, ControlKind::Toggle,
         L"公网 IP 与延迟探测",

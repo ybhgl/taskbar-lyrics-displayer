@@ -48,9 +48,23 @@ constexpr wchar_t kBluetoothClass[] = L"{e0cbf06c-cd8b-4647-bb8a-263b43f0f974}";
 constexpr wchar_t kBatteryFmtid[] = L"{104EA319-6EE2-4701-BD47-8DDBF425BBE5}";
 constexpr wchar_t kConnectedFmtid[] = L"{83DA6326-97A6-4088-9453-A1923F573B29}";
 constexpr wchar_t kNameFmtid[] = L"{b725f130-47ef-101a-a5f1-02608c9eebac}";
-constexpr long long kScanIntervalMs = 5 * 60 * 1000;
+constexpr long long kScanIntervalMs = 15 * 60 * 1000;
 constexpr long long kStaleMs = 2 * kScanIntervalMs + 60 * 1000;
 constexpr int kScanBudgetMs = 45000;
+
+// WinRT GATT 对象在离开作用域时显式关闭，尽快释放 BLE 连接，避免外设被持续保活。
+template <typename T>
+struct CloseOnExit {
+    T value{nullptr};
+    ~CloseOnExit() {
+        if (value) {
+            try {
+                value.Close();
+            } catch (...) {
+            }
+        }
+    }
+};
 
 template <typename T>
 std::optional<T> waitAsync(IAsyncOperation<T> const& operation, int timeoutMs) {
@@ -132,6 +146,7 @@ int bleGattLevel(uint64_t address) {
         if (!deviceOpt || !deviceOpt.value())
             return -1;
         const ble::BluetoothLEDevice device = *deviceOpt;
+        CloseOnExit<ble::BluetoothLEDevice> deviceCloser{device};
         const auto services = waitAsync(
             device.GetGattServicesForUuidAsync(gatt::GattServiceUuids::Battery(),
                                                ble::BluetoothCacheMode::Uncached),
@@ -139,6 +154,7 @@ int bleGattLevel(uint64_t address) {
         if (!services || services->Status() != gatt::GattCommunicationStatus::Success)
             return -1;
         for (const auto& service : services->Services()) {
+            CloseOnExit<gatt::GattDeviceService> serviceCloser{service};
             const auto characteristics = waitAsync(
                 service.GetCharacteristicsForUuidAsync(gatt::GattCharacteristicUuids::BatteryLevel(),
                                                        ble::BluetoothCacheMode::Uncached),
@@ -211,12 +227,14 @@ std::optional<std::pair<int, bool>> xpPenLevel(uint64_t address) {
         if (!deviceOpt || !deviceOpt.value())
             return std::nullopt;
         const ble::BluetoothLEDevice device = *deviceOpt;
+        CloseOnExit<ble::BluetoothLEDevice> deviceCloser{device};
         const auto services = waitAsync(
             device.GetGattServicesForUuidAsync(penServiceUuid(), ble::BluetoothCacheMode::Uncached),
             5000);
         if (!services || services->Status() != gatt::GattCommunicationStatus::Success)
             return std::nullopt;
         for (const auto& service : services->Services()) {
+            CloseOnExit<gatt::GattDeviceService> serviceCloser{service};
             const auto characteristics =
                 waitAsync(service.GetCharacteristicsAsync(ble::BluetoothCacheMode::Uncached), 3000);
             if (!characteristics ||
@@ -350,6 +368,7 @@ std::optional<std::pair<int, bool>> appleLevel(const std::array<unsigned char, 2
 
 struct AppleTarget {
     std::wstring mac;
+    std::wstring instanceId;
     int model = 0;
     std::wstring name;
     std::array<unsigned char, 27> best{};
@@ -401,6 +420,7 @@ std::vector<AppleTarget> appleTargets() {
                 name = L"Bluetooth headset";
             AppleTarget target;
             target.mac = mac;
+            target.instanceId = id;
             target.model = found->second;
             target.name = std::move(name);
             targets.push_back(std::move(target));
@@ -498,7 +518,8 @@ BatteryDeviceSample makeSample(const std::wstring& id, const std::wstring& name,
     return sample;
 }
 
-std::vector<BatteryDeviceSample> scanBle() {
+std::vector<BatteryDeviceSample> scanBle(
+    std::map<std::wstring, std::wstring>& sampleInstanceIds) {
     std::vector<BatteryDeviceSample> found;
     std::set<std::wstring> seen;
     std::set<std::wstring> xppen = xpPenMacs();
@@ -553,6 +574,7 @@ std::vector<BatteryDeviceSample> scanBle() {
             sample.chargingKnown = true;
             sample.charging = *charging;
         }
+        sampleInstanceIds[sample.id] = id;
         found.push_back(std::move(sample));
     }
 
@@ -567,9 +589,28 @@ std::vector<BatteryDeviceSample> scanBle() {
         BatteryDeviceSample sample = makeSample(L"ble:" + target.mac, target.name, level->first);
         sample.chargingKnown = true;
         sample.charging = level->second;
+        if (!target.instanceId.empty())
+            sampleInstanceIds[sample.id] = target.instanceId;
         found.push_back(std::move(sample));
     }
     return found;
+}
+
+// 轻量查询当前已连接的蓝牙 PnP 设备（不建立 GATT 连接），用于 6 秒级设备状态刷新。
+std::set<std::wstring> connectedBluetoothInstanceIds() {
+    std::set<std::wstring> connected;
+    try {
+        for (const auto& id : battery_system::pnpDeviceIds(
+                 kBluetoothClass, kFilterPresent | kFilterClass)) {
+            if (id.rfind(L"BTHLE\\", 0) != 0 && id.rfind(L"BTHENUM\\", 0) != 0)
+                continue;
+            const auto state = bleDeviceConnected(id);
+            if (state && *state)
+                connected.insert(id);
+        }
+    } catch (...) {
+    }
+    return connected;
 }
 
 } // namespace
@@ -578,6 +619,7 @@ struct BleBatteryService::Impl {
     struct Entry {
         BatteryDeviceSample sample;
         long long seenAt = 0;
+        std::wstring instanceId; // 对应 PnP 设备实例 ID，用于轻量连接状态检查
     };
     std::thread worker;
     std::atomic<bool> running{false};
@@ -585,6 +627,56 @@ struct BleBatteryService::Impl {
     mutable std::mutex mutex;
     std::condition_variable cv;
     std::map<std::wstring, Entry> cache;
+
+    void updateCache(std::vector<BatteryDeviceSample> found,
+                     const std::map<std::wstring, std::wstring>& sampleInstanceIds) {
+        const long long now = GetTickCount64();
+        const long long updatedUnixMs =
+            std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch())
+                .count();
+        std::map<std::wstring, BatteryDeviceSample> byId;
+        for (auto& sample : found) {
+            sample.lastUpdatedUnixMs = updatedUnixMs;
+            const std::wstring id = sample.id;
+            byId[id] = std::move(sample);
+        }
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& [id, entry] : cache) {
+            const auto it = byId.find(id);
+            if (it != byId.end()) {
+                entry.sample = std::move(it->second);
+                entry.sample.present = true;
+                entry.seenAt = now;
+                const auto instance = sampleInstanceIds.find(id);
+                if (instance != sampleInstanceIds.end())
+                    entry.instanceId = instance->second;
+                byId.erase(it);
+            } else {
+                // 本轮扫描未读到该设备：立即视为未连接，避免旧缓存持续显示。
+                entry.sample.present = false;
+            }
+        }
+        for (auto& [id, sample] : byId) {
+            Entry entry;
+            entry.sample = std::move(sample);
+            entry.sample.present = true;
+            entry.seenAt = now;
+            const auto instance = sampleInstanceIds.find(id);
+            if (instance != sampleInstanceIds.end())
+                entry.instanceId = instance->second;
+            cache[id] = std::move(entry);
+        }
+    }
+
+    void markDisconnectedExcept(const std::set<std::wstring>& connectedIds) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (auto& [id, entry] : cache) {
+            (void)id;
+            if (!entry.instanceId.empty() && connectedIds.count(entry.instanceId) == 0)
+                entry.sample.present = false;
+        }
+    }
 
     void run() {
         try {
@@ -597,23 +689,31 @@ struct BleBatteryService::Impl {
                             [&] { return stopRequested.load(std::memory_order_relaxed); }))
                 return;
         }
+        std::set<std::wstring> lastConnected;
+        bool firstScan = true;
+        long long nextPeriodicScan = 0;
         while (!stopRequested.load(std::memory_order_relaxed)) {
-            std::vector<BatteryDeviceSample> found;
-            try {
-                found = scanBle();
-            } catch (...) {
-            }
+            const std::set<std::wstring> connected = connectedBluetoothInstanceIds();
             const long long now = GetTickCount64();
-            {
-                std::lock_guard<std::mutex> lock(mutex);
-                for (auto& sample : found) {
-                    const std::wstring id = sample.id;
-                    cache[id] = Entry{std::move(sample), now};
+            const bool hasNewConnection =
+                std::any_of(connected.begin(), connected.end(),
+                            [&](const std::wstring& id) { return lastConnected.count(id) == 0; });
+            if (firstScan || hasNewConnection || now >= nextPeriodicScan) {
+                std::vector<BatteryDeviceSample> found;
+                std::map<std::wstring, std::wstring> sampleInstanceIds;
+                try {
+                    found = scanBle(sampleInstanceIds);
+                } catch (...) {
                 }
+                updateCache(std::move(found), sampleInstanceIds);
+                nextPeriodicScan = GetTickCount64() + kScanIntervalMs;
+                firstScan = false;
             }
+            markDisconnectedExcept(connected);
+            lastConnected = connected;
             {
                 std::unique_lock<std::mutex> lock(mutex);
-                if (cv.wait_for(lock, std::chrono::milliseconds(kScanIntervalMs),
+                if (cv.wait_for(lock, std::chrono::milliseconds(6000),
                                 [&] { return stopRequested.load(std::memory_order_relaxed); }))
                     break;
             }

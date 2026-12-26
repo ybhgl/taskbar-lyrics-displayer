@@ -320,6 +320,7 @@ add_executable(WindowsTaskbarLyrics
     src/ui/dock_backdrop.cpp
     src/ui/song_toast.cpp
     src/ui/battery_alert_dialog.cpp
+    src/ui/battery_poll_dialog.cpp
     src/ui/battery_alert_toast.cpp
     src/ui/app_icon.cpp
     src/ui/platform_icon.cpp

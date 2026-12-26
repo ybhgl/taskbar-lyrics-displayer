@@ -4,7 +4,9 @@
 
 #include <condition_variable>
 #include <functional>
+#include <map>
 #include <mutex>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -24,6 +26,8 @@ public:
 
     void start(Callback callback);
     void stop();
+    // 按设备选项 ID 设置外设电量轮询间隔（秒）：0=不轮询（输入活动驱动）。
+    void setBatteryPollSeconds(const std::map<std::wstring, int>& pollSeconds);
 
 private:
     void run(Callback callback);
@@ -31,6 +35,7 @@ private:
 
     int intervalSeconds_ = 3;
     mutable std::mutex mutex_;
+    std::map<std::wstring, int> batteryPollSecondsMap_;
     std::condition_variable wake_;
     std::thread worker_;
     bool running_ = false;

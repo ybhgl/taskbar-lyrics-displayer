@@ -528,6 +528,11 @@ struct SettingsDialog::Impl {
                 openResourceBatteryMenu(*row, id);
                 return;
             }
+            if (id == kIdResourceBatteryPoll) {
+                if (sections_.actions.onEditBatteryPoll)
+                    sections_.actions.onEditBatteryPoll();
+                return;
+            }
         }
         const bool toggle = row && row->kind == ControlKind::Toggle;
         const bool checkedBefore = toggle && row->checked;

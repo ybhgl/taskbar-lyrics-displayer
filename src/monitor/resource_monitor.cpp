@@ -78,7 +78,7 @@ void ResourceMonitor::start() {
     gpuSampler_.reset();
     networkSampler_.reset();
     diskSampler_.reset();
-    batterySampler_.reset();
+    batterySampler_ = acquireBatterySampler();
     processSampler_.reset();
     processGpuSampler_.reset();
     processNetSampler_.reset();
@@ -354,7 +354,10 @@ ResourceSnapshot ResourceMonitor::sample(const ResourceHardwareSelection& select
         }
     }
 
-    result.batteries = batterySampler_.sample();
+    if (batterySampler_) {
+        batterySampler_->setBatteryPollSeconds(selection.batteryPollSeconds);
+        result.batteries = batterySampler_->sample();
+    }
     // 电池按用户多选顺序输出；每个已选项独立维护历史，断开的设备暂不输出。
     result.batterySelected = !selection.batteries.empty();
     for (const auto& optionId : selection.batteries) {

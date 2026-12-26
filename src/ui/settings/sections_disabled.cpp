@@ -351,7 +351,8 @@ NoticeParts SettingsSections::disabledReason(int id, int option) const {
     case kIdResourceHardwareGpu:
     case kIdResourceHardwareNetwork:
     case kIdResourceHardwareDisk:
-    case kIdResourceHardwareBattery: {
+    case kIdResourceHardwareBattery:
+    case kIdResourceBatteryPoll: {
         const bool resourceVisible =
             viewMode == 2 || (hasTaskbar && viewMode == 0 && state.embeddedResourceMonitor);
         if (!resourceVisible) {

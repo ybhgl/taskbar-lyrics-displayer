@@ -14,6 +14,7 @@
 #include <condition_variable>
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -56,7 +57,7 @@ private:
     GpuSampler gpuSampler_;
     NetworkSampler networkSampler_;
     DiskSampler diskSampler_;
-    BatterySampler batterySampler_;
+    std::shared_ptr<BatterySampler> batterySampler_;
     ProcessSampler processSampler_;
     ProcessGpuSampler processGpuSampler_;
     ProcessNetSampler processNetSampler_;

@@ -336,6 +336,8 @@ struct SettingsActions {
     std::function<void(int)> onBatteryAlertPosition;
     std::function<void(bool)> onBatteryAlertFollowMouseMonitor;
     std::function<void()> onEditBatteryAlertDevices;
+    // 打开按设备的轮询时间配置窗（滑块 + 秒输入框）。
+    std::function<void()> onEditBatteryPoll;
     std::function<void()> onPreviewBatteryAlert;
     std::function<void(fluent::ThemeMode)> onTaskbarTheme;
     std::function<void(fluent::ThemeMode)> onWindowTheme;

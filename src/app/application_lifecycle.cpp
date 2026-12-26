@@ -80,6 +80,7 @@ App::~App() {
     batteryStatusMonitor_.reset();
     batteryAlertToast_.reset();
     batteryAlertDialog_.reset();
+    batteryPollDialog_.reset();
     if (appMessageHwnd_)
         DestroyWindow(std::exchange(appMessageHwnd_, nullptr));
     // 宿主销毁同样可能卡在显示线程上，看门狗需要覆盖到这一步之后再停止。
@@ -188,6 +189,7 @@ void App::requestQuit() {
     batteryStatusMonitor_.reset();
     batteryAlertToast_.reset();
     batteryAlertDialog_.reset();
+    batteryPollDialog_.reset();
     closeUpdatePrompt();
     destroyTray();
     PostQuitMessage(0);
@@ -330,6 +332,9 @@ bool App::translateDialogMessage(MSG& msg) {
         return true;
     if (batteryAlertDialog_ && batteryAlertDialog_->isOpen() &&
         IsDialogMessageW(batteryAlertDialog_->hwnd(), &msg))
+        return true;
+    if (batteryPollDialog_ && batteryPollDialog_->isOpen() &&
+        IsDialogMessageW(batteryPollDialog_->hwnd(), &msg))
         return true;
     // 设置、手动搜索和选择字体使用窗口级自绘输入框，字符输入必须经过
     // TranslateMessage 生成 WM_CHAR，再由各自窗口处理；不能交给

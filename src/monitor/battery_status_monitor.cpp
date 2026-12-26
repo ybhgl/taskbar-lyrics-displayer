@@ -28,6 +28,11 @@ void BatteryStatusMonitor::start(Callback callback) {
     worker_ = std::thread([this, cb = std::move(callback)]() mutable { run(std::move(cb)); });
 }
 
+void BatteryStatusMonitor::setBatteryPollSeconds(const std::map<std::wstring, int>& pollSeconds) {
+    std::lock_guard lock(mutex_);
+    batteryPollSecondsMap_ = pollSeconds;
+}
+
 void BatteryStatusMonitor::stop() {
     {
         std::lock_guard lock(mutex_);
@@ -48,12 +53,18 @@ bool BatteryStatusMonitor::stopRequested() const {
 }
 
 void BatteryStatusMonitor::run(Callback callback) {
-    // 采样器及其 HID/BLE 后台服务在本线程创建并销毁，避免跨线程停止。
-    BatterySampler sampler;
+    // 与资源监视共享同一个电池采样器；本线程只负责按间隔转发最新样本。
+    auto sampler = acquireBatterySampler();
     for (;;) {
         if (stopRequested())
             break;
-        std::vector<BatteryDeviceSample> samples = sampler.sample();
+        std::map<std::wstring, int> pollSeconds;
+        {
+            std::lock_guard lock(mutex_);
+            pollSeconds = batteryPollSecondsMap_;
+        }
+        sampler->setBatteryPollSeconds(pollSeconds);
+        std::vector<BatteryDeviceSample> samples = sampler->sample();
         if (stopRequested())
             break;
         callback(std::move(samples));

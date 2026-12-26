@@ -4,6 +4,8 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -201,6 +203,22 @@ inline DockResourceOrder defaultDockResourceOrder() { return {0, 1, 2, 3, 4, 5, 
 // 电池选项里“电脑本体电池”的固定标识；与具体 ACPI 实例 ID 解耦，跨设备/重启保持勾选。
 inline constexpr wchar_t kSystemBatteryOptionId[] = L"__system_battery__";
 
+// 外设电量轮询间隔（按设备选项 ID 设置，单位秒）：0 表示不轮询（仅由设备输入活动触发查询）。
+inline constexpr int kDefaultBatteryPollSeconds = 60;
+inline constexpr int kMinBatteryPollSeconds = 0;
+inline constexpr int kMaxBatteryPollSeconds = 1200;
+
+inline int clampBatteryPollSeconds(int seconds) {
+    return std::clamp(seconds, kMinBatteryPollSeconds, kMaxBatteryPollSeconds);
+}
+
+inline int batteryPollSecondsFor(const std::map<std::wstring, int>& pollSeconds,
+                                 const std::wstring& optionId) {
+    const auto found = pollSeconds.find(optionId);
+    return found == pollSeconds.end() ? kDefaultBatteryPollSeconds
+                                      : clampBatteryPollSeconds(found->second);
+}
+
 inline std::vector<std::wstring> defaultResourceBatteries() {
     return {kSystemBatteryOptionId};
 }
@@ -214,6 +232,8 @@ struct ResourceHardwareSelection {
     std::wstring disk;
     std::vector<std::wstring> batteries = defaultResourceBatteries();
     std::vector<std::wstring> batteryOrder = defaultResourceBatteries();
+    // 按电池设备选项 ID 保存的外设电量轮询间隔（秒）：0=不轮询，缺省按 60 秒。
+    std::map<std::wstring, int> batteryPollSeconds;
     bool operator==(const ResourceHardwareSelection&) const = default;
 };
 

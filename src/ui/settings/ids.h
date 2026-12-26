@@ -189,6 +189,7 @@ inline constexpr int kIdResourceHardwareGpu = 580;
 inline constexpr int kIdResourceHardwareNetwork = 581;
 inline constexpr int kIdResourceHardwareDisk = 582;
 inline constexpr int kIdResourceHardwareBattery = 583;
+inline constexpr int kIdResourceBatteryPoll = 593;
 inline constexpr int kIdResourcePublicNetworkProbe = 584;
 inline constexpr int kIdBatteryAlert = 585;
 inline constexpr int kIdBatteryAlertDevices = 586;

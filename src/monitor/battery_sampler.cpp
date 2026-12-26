@@ -14,9 +14,12 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cwchar>
+#include <memory>
+#include <mutex>
 #include <set>
 #include <string>
 #include <vector>
@@ -269,17 +272,30 @@ std::vector<BatteryDeviceSample> dedupeBluetoothSamples(std::vector<BatteryDevic
 struct BatterySampler::Impl {
     HidBatteryService hidService;
     BleBatteryService bleService;
+    std::mutex mutex;
 };
 
 BatterySampler::BatterySampler() : impl_(std::make_unique<Impl>()) {}
 BatterySampler::~BatterySampler() = default;
 
-void BatterySampler::reset() {
-    impl_->hidService.stop();
-    impl_->bleService.stop();
+std::shared_ptr<BatterySampler> acquireBatterySampler() {
+    static std::mutex mutex;
+    static std::weak_ptr<BatterySampler> weak;
+    std::lock_guard lock(mutex);
+    if (auto existing = weak.lock())
+        return existing;
+    auto created = std::make_shared<BatterySampler>();
+    weak = created;
+    return created;
+}
+
+void BatterySampler::setBatteryPollSeconds(const std::map<std::wstring, int>& pollSeconds) {
+    std::lock_guard sampleLock(impl_->mutex);
+    impl_->hidService.setBatteryPollSeconds(pollSeconds);
 }
 
 std::vector<BatteryDeviceSample> BatterySampler::sample() {
+    std::lock_guard sampleLock(impl_->mutex);
     std::vector<BatteryDeviceSample> result = enumerateBatteryClassDevices();
     impl_->hidService.start();
     impl_->bleService.start();
@@ -315,6 +331,15 @@ std::vector<BatteryDeviceSample> BatterySampler::sample() {
                              return static_cast<int>(a.kind) < static_cast<int>(b.kind);
                          return false;
                      });
+    // 系统电池/PnP/XInput 等当次采集即视为刚刷新；HID 与 BLE 保留各自实际读取时间。
+    const int64_t nowUnixMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch())
+            .count();
+    for (auto& sample : result) {
+        if (sample.lastUpdatedUnixMs <= 0)
+            sample.lastUpdatedUnixMs = nowUnixMs;
+    }
     return result;
 }
 

@@ -173,6 +173,7 @@ struct BatteryDeviceSample {
     std::wstring deviceType; // 设备表分类：mouse/keyboard/headset/controller 等，空为未知
     int voltageMv = 0;       // 设备上报电压（毫伏），0 为未知
     bool chargingKnown = false; // 设备是否明确提供充电状态
+    int64_t lastUpdatedUnixMs = 0; // 最近一次成功刷新电量数据的 UTC 毫秒时间戳
     bool operator==(const BatteryDeviceSample&) const = default;
 };
 

@@ -18,6 +18,7 @@
 #include "ui/settings_dialog.h"
 #include "ui/song_toast.h"
 #include "ui/battery_alert_dialog.h"
+#include "ui/battery_poll_dialog.h"
 #include "ui/battery_alert_toast.h"
 #include "model/battery_alert.h"
 #include "monitor/battery_status_monitor.h"
@@ -415,6 +416,7 @@ private:
     // 低电量提醒：独立显示偏好与设备规则，后台轮询电池；弹窗、配置窗口和提醒记录均仅本次运行有效。
     bool batteryAlertDurationLogPending_ = false;
     std::unique_ptr<BatteryAlertDialog> batteryAlertDialog_;
+    std::unique_ptr<BatteryPollDialog> batteryPollDialog_;
     std::unique_ptr<BatteryAlertToast> batteryAlertToast_;
     std::unique_ptr<system_monitor::BatteryStatusMonitor> batteryStatusMonitor_;
     std::vector<system_monitor::BatteryDeviceSample> batteryStatusSamples_;
@@ -707,6 +709,7 @@ private:
     void applyResourceHardwareSelection(ResourceHardwareKind kind, const std::wstring& hardwareId);
     void applyResourceBatterySelection(const std::vector<std::wstring>& batteries,
                                        const std::vector<std::wstring>& order);
+    void applyBatteryPollValues(const std::vector<BatteryPollDialogDevice>& devices);
 
     void applyResourcePublicNetworkProbe(bool on);
     // 开机自启动方式切换：涉及计划任务且当前非管理员时通过提权辅助进程创建/删除任务。
@@ -803,6 +806,9 @@ private:
     void applyBatteryAlertRule(const std::wstring& deviceId, bool enabled, int thresholdPercent);
     void showBatteryAlertDialog();
     void refreshBatteryAlertDialog();
+    void showBatteryPollDialog();
+    void refreshBatteryPollDialog();
+    std::vector<BatteryPollDialogDevice> batteryPollDialogDevices() const;
     void updateBatteryStatusMonitor();
     void onBatteryStatusUpdated(std::vector<system_monitor::BatteryDeviceSample> batteries);
     void checkBatteryAlerts();

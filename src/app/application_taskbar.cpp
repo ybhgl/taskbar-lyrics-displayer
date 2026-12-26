@@ -726,6 +726,7 @@ void App::configureTaskbarHostCallbacks(TaskbarHost* host, bool primary) {
         resourceHardwareCatalog_ = catalog;
         if (settingsDialog)
             refreshSettingsDialog(false);
+        refreshBatteryPollDialog();
     });
     host->setImmersiveMenuCallback([this, host](POINT pt) {
         if (isLiveTaskbarHost(host))

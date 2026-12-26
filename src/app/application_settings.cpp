@@ -989,6 +989,30 @@ void App::applyResourceBatterySelection(const std::vector<std::wstring>& batteri
     saveSettings();
 }
 
+void App::applyBatteryPollValues(const std::vector<BatteryPollDialogDevice>& devices) {
+    auto& pollSeconds = settings_.resourceHardwareSelection_.batteryPollSeconds;
+    bool changed = false;
+    for (const auto& device : devices) {
+        if (device.deviceId.empty())
+            continue;
+        const int clamped = clampBatteryPollSeconds(device.pollSeconds);
+        const auto found = pollSeconds.find(device.deviceId);
+        if (found != pollSeconds.end() && found->second == clamped)
+            continue;
+        pollSeconds[device.deviceId] = clamped;
+        runtime_log::writef(L"[setting] resource-battery-poll device=%s seconds=%d",
+                            device.deviceId.c_str(), clamped);
+        changed = true;
+    }
+    if (!changed)
+        return;
+    if (batteryStatusMonitor_)
+        batteryStatusMonitor_->setBatteryPollSeconds(pollSeconds);
+    publishTaskbarAppearance();
+    refreshSettingsDialog(true);
+    saveSettings();
+}
+
 void App::applyResourcePublicNetworkProbe(bool on) {
     settings_.resourcePublicNetworkProbe_ = on;
     publishTaskbarAppearance();
@@ -1731,6 +1755,48 @@ void App::refreshBatteryAlertDialog() {
         batteryAlertDialog_->setDevices(batteryAlertDialogDevices());
 }
 
+std::vector<BatteryPollDialogDevice> App::batteryPollDialogDevices() const {
+    std::vector<BatteryPollDialogDevice> rows;
+    for (const auto& option : resourceHardwareCatalog_.batteries) {
+        if (option.id.empty() || option.id == kSystemBatteryOptionId)
+            continue;
+        if (std::any_of(rows.begin(), rows.end(), [&option](const auto& row) {
+                return row.deviceId == option.id;
+            }))
+            continue;
+        BatteryPollDialogDevice row;
+        row.deviceId = option.id;
+        row.title = option.name.empty() ? option.id : option.name;
+        row.pollSeconds = batteryPollSecondsFor(
+            settings_.resourceHardwareSelection_.batteryPollSeconds, option.id);
+        rows.push_back(std::move(row));
+    }
+    return rows;
+}
+
+void App::showBatteryPollDialog() {
+    if (batteryPollDialog_ && batteryPollDialog_->isOpen()) {
+        refreshBatteryPollDialog();
+        SetForegroundWindow(batteryPollDialog_->hwnd());
+        return;
+    }
+    batteryPollDialog_.reset();
+    auto dialog = std::make_unique<BatteryPollDialog>();
+    HWND parent = settingsDialog ? settingsDialog->hwnd() : trayHwnd;
+    if (!dialog->create(GetModuleHandleW(nullptr), parent, batteryPollDialogDevices()))
+        return;
+    dialog->setSaveCallback([this](const std::vector<BatteryPollDialogDevice>& devices) {
+        applyBatteryPollValues(devices);
+    });
+    batteryPollDialog_ = std::move(dialog);
+    batteryPollDialog_->show();
+}
+
+void App::refreshBatteryPollDialog() {
+    if (batteryPollDialog_ && batteryPollDialog_->isOpen())
+        batteryPollDialog_->setDevices(batteryPollDialogDevices());
+}
+
 void App::updateBatteryStatusMonitor() {
     const bool shouldRun =
         settings_.batteryAlertEnabled_ && !isMinimalRenderMode() && !shutdownRequested_;
@@ -1738,6 +1804,8 @@ void App::updateBatteryStatusMonitor() {
         if (!batteryStatusMonitor_) {
             HWND window = appMessageHwnd_;
             auto monitor = std::make_unique<system_monitor::BatteryStatusMonitor>(3);
+            monitor->setBatteryPollSeconds(
+                settings_.resourceHardwareSelection_.batteryPollSeconds);
             monitor->start([window](std::vector<system_monitor::BatteryDeviceSample> samples) {
                 if (!window)
                     return;
@@ -1862,6 +1930,7 @@ void App::refreshThemeWindows() {
     refresh(tickTickApiTokenDialog ? tickTickApiTokenDialog->hwnd() : nullptr);
     refresh(aiServiceFieldDialog_ ? aiServiceFieldDialog_->hwnd() : nullptr);
     refresh(batteryAlertDialog_ ? batteryAlertDialog_->hwnd() : nullptr);
+    refresh(batteryPollDialog_ ? batteryPollDialog_->hwnd() : nullptr);
     refresh(updatePromptHwnd_);
     if (songToast_)
         songToast_->refreshTheme();
@@ -3553,6 +3622,7 @@ SettingsActions App::buildSettingsActions() {
         applyBatteryAlertFollowMouseMonitor(follow);
     };
     act.onEditBatteryAlertDevices = [this] { showBatteryAlertDialog(); };
+    act.onEditBatteryPoll = [this] { showBatteryPollDialog(); };
     act.onPreviewBatteryAlert = [this] { previewBatteryAlert(); };
     act.onTaskbarTheme = [this](fluent::ThemeMode mode) { applyTaskbarTheme(mode); };
     act.onWindowTheme = [this](fluent::ThemeMode mode) { applyWindowTheme(mode); };

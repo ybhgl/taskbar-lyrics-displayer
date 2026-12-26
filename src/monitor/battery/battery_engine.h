@@ -2,7 +2,9 @@
 
 #include "monitor/resource_types.h"
 
+#include <map>
 #include <memory>
+#include <string>
 #include <vector>
 
 namespace system_monitor {
@@ -18,6 +20,9 @@ public:
 
     void start();
     void stop();
+    // 按设备选项 ID（如 hid:...）设置外设电量轮询间隔（秒）：
+    // 0=不轮询（仅设备输入活动触发查询）；未单独设置的设备默认 60 秒。
+    void setBatteryPollSeconds(const std::map<std::wstring, int>& pollSeconds);
     std::vector<BatteryDeviceSample> snapshot() const;
 
 private:

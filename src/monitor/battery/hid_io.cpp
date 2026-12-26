@@ -11,6 +11,9 @@
 
 #include <algorithm>
 #include <map>
+#include <mutex>
+#include <set>
+#include <vector>
 
 namespace system_monitor::battery_hid {
 namespace {
@@ -21,6 +24,28 @@ struct QueriedChannel {
     unsigned outputLength = 0;
     unsigned featureLength = 0;
 };
+
+// 单个 HID 接口路径的静态信息：路径本身在设备实例存续期间不变，
+// 6 秒设备列表刷新只复用缓存，避免重复打开句柄和发送 HID 控制请求打断外设休眠。
+struct PathInfo {
+    unsigned vendorId = 0;
+    unsigned productId = 0;
+    std::wstring product;
+    std::wstring manufacturer;
+    std::wstring serial;
+    bool hasChannel = false;
+    QueriedChannel channel;
+};
+
+struct PathCache {
+    std::mutex mutex;
+    std::map<std::wstring, PathInfo> entries;
+};
+
+PathCache& pathCache() {
+    static PathCache cache;
+    return cache;
+}
 
 HANDLE openForQuery(const std::wstring& path) {
     HANDLE handle = CreateFileW(path.c_str(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
@@ -61,10 +86,9 @@ int interfaceNumberFromPath(const std::wstring& path) {
     return h * 16 + l;
 }
 
-// 读取单个接口路径的厂商/产品/字符串与集合能力；无法取得能力的集合跳过。
-bool queryChannel(const std::wstring& path, unsigned vendorId, unsigned productId,
-                  std::wstring& product, std::wstring& manufacturer, std::wstring& serial,
-                  QueriedChannel& out) {
+// 首次遇到某 HID 接口路径时读取厂商/产品/字符串与集合能力；
+// 无法取得枚举属性的路径跳过，集合能力失败仍保留基础信息。
+bool queryPathInfo(const std::wstring& path, PathInfo& out) {
     HANDLE handle = openForQuery(path);
     if (handle == INVALID_HANDLE_VALUE)
         return false;
@@ -75,35 +99,29 @@ bool queryChannel(const std::wstring& path, unsigned vendorId, unsigned productI
         CloseHandle(handle);
         return false;
     }
+    out.vendorId = attributes.VendorID;
+    out.productId = attributes.ProductID;
+    out.product = wideStringQuery(handle, HidD_GetProductString);
+    out.manufacturer = wideStringQuery(handle, HidD_GetManufacturerString);
+    out.serial = wideStringQuery(handle, HidD_GetSerialNumberString);
 
     PHIDP_PREPARSED_DATA preparsed = nullptr;
-    if (!HidD_GetPreparsedData(handle, &preparsed) || !preparsed) {
-        CloseHandle(handle);
-        return false;
+    if (HidD_GetPreparsedData(handle, &preparsed) && preparsed) {
+        HIDP_CAPS caps{};
+        const NTSTATUS capsStatus = HidP_GetCaps(preparsed, &caps);
+        HidD_FreePreparsedData(preparsed);
+        if (capsStatus == HIDP_STATUS_SUCCESS) {
+            out.hasChannel = true;
+            out.channel.channel.path = path;
+            out.channel.channel.usagePage = caps.UsagePage;
+            out.channel.channel.usage = caps.Usage;
+            out.channel.channel.interfaceNumber = interfaceNumberFromPath(path);
+            out.channel.inputLength = caps.InputReportByteLength;
+            out.channel.outputLength = caps.OutputReportByteLength;
+            out.channel.featureLength = caps.FeatureReportByteLength;
+        }
     }
-    HIDP_CAPS caps{};
-    const NTSTATUS capsStatus = HidP_GetCaps(preparsed, &caps);
-    HidD_FreePreparsedData(preparsed);
-    if (capsStatus != HIDP_STATUS_SUCCESS) {
-        CloseHandle(handle);
-        return false;
-    }
-
-    if (product.empty())
-        product = wideStringQuery(handle, HidD_GetProductString);
-    if (manufacturer.empty())
-        manufacturer = wideStringQuery(handle, HidD_GetManufacturerString);
-    if (serial.empty())
-        serial = wideStringQuery(handle, HidD_GetSerialNumberString);
     CloseHandle(handle);
-
-    out.channel.path = path;
-    out.channel.usagePage = caps.UsagePage;
-    out.channel.usage = caps.Usage;
-    out.channel.interfaceNumber = interfaceNumberFromPath(path);
-    out.inputLength = caps.InputReportByteLength;
-    out.outputLength = caps.OutputReportByteLength;
-    out.featureLength = caps.FeatureReportByteLength;
     return true;
 }
 
@@ -122,7 +140,9 @@ std::vector<LogicalDevice> enumerateHidDevices() {
     if (set == INVALID_HANDLE_VALUE)
         return devices;
 
-    std::map<std::wstring, size_t> indexByKey;
+    // 仅枚举当前存在的接口路径；HID 属性与字符串走缓存，不再每轮打开设备。
+    std::vector<std::wstring> paths;
+    std::set<std::wstring> present;
     for (DWORD index = 0;; ++index) {
         SP_DEVICE_INTERFACE_DATA interfaceData{};
         interfaceData.cbSize = sizeof(interfaceData);
@@ -140,81 +160,76 @@ std::vector<LogicalDevice> enumerateHidDevices() {
         if (!SetupDiGetDeviceInterfaceDetailW(set, &interfaceData, detail, required, nullptr,
                                               nullptr))
             continue;
-
         const std::wstring path = detail->DevicePath;
-        HANDLE handle = openForQuery(path);
-        if (handle == INVALID_HANDLE_VALUE)
-            continue;
-        HIDD_ATTRIBUTES attributes{};
-        attributes.Size = sizeof(attributes);
-        const BOOL attrOk = HidD_GetAttributes(handle, &attributes);
-        CloseHandle(handle);
-        if (!attrOk)
-            continue;
+        if (present.insert(path).second)
+            paths.push_back(path);
+    }
+    SetupDiDestroyDeviceInfoList(set);
 
-        const unsigned vendorId = attributes.VendorID;
-        const unsigned productId = attributes.ProductID;
-        const std::wstring key = std::to_wstring(vendorId) + L":" + std::to_wstring(productId);
-        // 先放入临时清单，待收集字符串后再决定分组键（serial 来自任一集合）。
-        wchar_t productBuffer[256]{};
-        wchar_t serialBuffer[256]{};
-        wchar_t manufacturerBuffer[256]{};
-        HANDLE query = openForQuery(path);
-        if (query != INVALID_HANDLE_VALUE) {
-            HidD_GetProductString(query, productBuffer, sizeof(productBuffer));
-            HidD_GetSerialNumberString(query, serialBuffer, sizeof(serialBuffer));
-            HidD_GetManufacturerString(query, manufacturerBuffer, sizeof(manufacturerBuffer));
-            CloseHandle(query);
+    auto& cache = pathCache();
+    std::lock_guard cacheLock(cache.mutex);
+    for (auto it = cache.entries.begin(); it != cache.entries.end();) {
+        if (present.count(it->first) == 0)
+            it = cache.entries.erase(it);
+        else
+            ++it;
+    }
+
+    std::map<std::wstring, size_t> indexByKey;
+    for (const auto& path : paths) {
+        auto found = cache.entries.find(path);
+        if (found == cache.entries.end()) {
+            PathInfo info;
+            if (!queryPathInfo(path, info))
+                continue;
+            found = cache.entries.emplace(path, std::move(info)).first;
         }
-        const std::wstring serial = serialBuffer;
-        const std::wstring groupKey = key + L":" + serial;
+        const PathInfo& info = found->second;
+        const std::wstring key =
+            std::to_wstring(info.vendorId) + L":" + std::to_wstring(info.productId);
+        const std::wstring groupKey = key + L":" + info.serial;
 
         size_t position = 0;
-        const auto found = indexByKey.find(groupKey);
-        if (found == indexByKey.end()) {
+        const auto existing = indexByKey.find(groupKey);
+        if (existing == indexByKey.end()) {
             position = devices.size();
             indexByKey.emplace(groupKey, position);
             LogicalDevice device;
-            device.id = std::to_wstring(vendorId) + L":" + std::to_wstring(productId) + L":" +
-                        serial;
-            device.vendorId = vendorId;
-            device.productId = productId;
-            device.serial = serial;
+            device.id = key + L":" + info.serial;
+            device.vendorId = info.vendorId;
+            device.productId = info.productId;
+            device.serial = info.serial;
             devices.push_back(std::move(device));
         } else {
-            position = found->second;
+            position = existing->second;
         }
 
         LogicalDevice& device = devices[position];
         if (device.product.empty()) {
-            std::wstring text = productBuffer;
+            std::wstring text = info.product;
             if (!text.empty()) {
                 for (auto& ch : text) {
                     if (ch == L'_')
                         ch = L' ';
                 }
-                device.product = text;
+                device.product = std::move(text);
             }
         }
         if (device.manufacturer.empty())
-            device.manufacturer = manufacturerBuffer;
+            device.manufacturer = info.manufacturer;
 
-        QueriedChannel queried;
-        std::wstring ignoredProduct, ignoredManufacturer, ignoredSerial;
-        if (queryChannel(path, vendorId, productId, ignoredProduct, ignoredManufacturer,
-                         ignoredSerial, queried)) {
+        if (info.hasChannel) {
             bool duplicate = false;
-            for (const auto& existing : device.channels) {
-                if (existing.path == queried.channel.path) {
+            for (const auto& channel : device.channels) {
+                if (channel.path == info.channel.channel.path) {
                     duplicate = true;
                     break;
                 }
             }
             if (!duplicate)
-                device.channels.push_back(std::move(queried.channel));
+                device.channels.push_back(info.channel.channel);
         }
     }
-    SetupDiDestroyDeviceInfoList(set);
 
     for (auto& device : devices) {
         if (device.product.empty())

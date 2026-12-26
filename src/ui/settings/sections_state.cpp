@@ -376,14 +376,9 @@ void SettingsSections::syncResourceHardwareRows(bool resourceExtrasEnabled) {
             if (!found)
                 label = L"未检测到设备（自动回退）";
         }
-        std::wstring hint;
-        if (!selected.empty()) {
-            hint = found ? (L"当前设备：" + label)
-                         : L"所选设备当前未检测到，已自动回退；设备重新连接后恢复。";
-        }
-        row->controlText = std::move(label);
-        row->hint = std::move(hint);
-        row->showHint = !row->hint.empty();
+        row->controlText = label;
+        row->hint = L"当前选择：" + label;
+        row->showHint = true;
     };
     const auto& selection = state.resourceHardwareSelection;
     update(kIdResourceHardwareGpu, ResourceHardwareKind::Gpu, selection.gpu,
@@ -393,32 +388,23 @@ void SettingsSections::syncResourceHardwareRows(bool resourceExtrasEnabled) {
     update(kIdResourceHardwareDisk, ResourceHardwareKind::Disk, selection.disk,
            state.dockResourceDiskUsage);
 
-    // 电池：固定“电脑电池”选项 + 当前连接外设，多选并支持排序，摘要列出已选设备。
+    // 电池：固定“电脑电池”选项 + 当前连接外设，多选并支持排序；摘要只显示数量与操作提示。
     if (auto* row = findRow(kIdResourceHardwareBattery)) {
         row->enabled = resourceExtrasEnabled && state.dockResourceBatteryUsage;
-        const auto options = orderedBatteryOptions(state.resourceHardwareCatalog, selection);
-        std::wstring summary;
-        int count = 0;
-        for (const auto& id : selection.batteries) {
-            std::wstring name = id;
-            for (const auto& option : options) {
-                if (option.id == id) {
-                    name = option.name.empty() ? option.id : option.name;
-                    break;
-                }
-            }
-            if (!summary.empty())
-                summary += L"、";
-            summary += name;
-            ++count;
-        }
-        row->controlText = count > 0 ? L"已选 " + std::to_wstring(count) + L" 项"
-                                     : L"选择电池…";
+        const int count = static_cast<int>(selection.batteries.size());
+        row->controlText =
+            count > 0 ? L"已选 " + std::to_wstring(count) + L" 项" : L"选择电池…";
         if (count > 0)
-            row->hint = L"已选 " + std::to_wstring(count) + L" 项：" + summary +
-                        L"；点击按钮可勾选并调整顺序";
+            row->hint = L"已选 " + std::to_wstring(count) + L" 项；点击按钮可勾选并调整顺序";
         else
             row->hint = row->enabled ? L"未选择任何电池，暂不显示电池监控项。" : L"未选择任何电池";
+        row->showHint = true;
+    }
+    if (auto* row = findRow(kIdResourceBatteryPoll)) {
+        row->enabled = resourceExtrasEnabled && state.dockResourceBatteryUsage;
+        row->controlText = L"点击设置";
+        row->hint =
+            L"按设备设置外设电量轮询间隔（0 秒表示不轮询，默认为 1 分钟）；轮询时连续两次无结果或明确离线即隐藏，断联复查最快 15 秒；不轮询时仅在检测到设备输入后查询显示，无数据 60 秒后隐藏。";
         row->showHint = true;
     }
 }
