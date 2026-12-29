@@ -11,6 +11,8 @@
 #include <cmath>
 #include <cstdint>
 #include <memory>
+#include <string>
+#include <vector>
 
 // 悬浮卡片背景（纯色 / Mica / Mica Alt / 亚克力 / 动态凝光）的统一观感参数与配色配方。
 // Mica / Mica Alt 采用 Windows 11 官方配方思路：模糊后的桌面壁纸 + Luminosity/Color 混合
@@ -200,20 +202,22 @@ struct MicaRecipe {
     float luminosityOpacity = 0.92f;
 };
 
-// Mica 与 Mica Alt 的官方配方参数：Mica 更接近不透明纯色底，Mica Alt 更通透并保留更多壁纸色彩。
-// tintOpacity 越高，壁纸色相/饱和度越少；luminosityOpacity 越高，越贴近底色明度，壁纸亮度残留越少。
+// Mica 与 Mica Alt 的配方参数（对齐 WinUI SystemBackdropBrushFactory 口径）：
+// 合成底色统一使用主题基底 #F3F3F3 / #202020（MicaAlt 的 #DADADA / #0A0A0A 仅作失焦/不支持回退色）；
+// LuminosityOpacity=1.0 让卡片亮度稳定跟随主题底色，不再被壁纸亮度拉亮；
+// tintOpacity 越高壁纸饱和度保留越少：Mica 浅色 0.8 / 深色 0.5，MicaAlt 更低以加强壁纸着色。
 inline MicaRecipe micaRecipe(MediaPopupBackground mode, bool dark) {
-    const D2D1_COLOR_F base = micaFallbackFill(mode, dark);
+    const D2D1_COLOR_F base =
+        dark ? D2D1::ColorF(32 / 255.0f, 32 / 255.0f, 32 / 255.0f, 1.0f)
+             : D2D1::ColorF(243 / 255.0f, 243 / 255.0f, 243 / 255.0f, 1.0f);
     MicaRecipe recipe;
     recipe.tintColor = base;
     recipe.luminosityColor = base;
-    if (mode == MediaPopupBackground::MicaAlt) {
-        recipe.tintOpacity = 0.50f;
-        recipe.luminosityOpacity = 0.80f;
-    } else {
-        recipe.tintOpacity = 0.90f;
-        recipe.luminosityOpacity = 0.92f;
-    }
+    recipe.luminosityOpacity = 1.0f;
+    if (mode == MediaPopupBackground::MicaAlt)
+        recipe.tintOpacity = dark ? 0.35f : 0.65f;
+    else
+        recipe.tintOpacity = dark ? 0.50f : 0.80f;
     return recipe;
 }
 
@@ -242,5 +246,36 @@ struct MicaFieldSnapshot {
 
 // 返回卡片所在显示器的模糊壁纸场；壁纸不可用时返回 null（由调用方回退主题色）。
 std::shared_ptr<const MicaFieldSnapshot> wallpaperFieldForRect(const RECT& cardRectPx);
+
+#if defined(_DEBUG)
+// 仅供 Debug 构建的诊断详情显示：报告参考矩形所在显示器实际解析到的壁纸来源、
+// 元数据、Mica 输入场以及原始壁纸缩略图（BGRA）。
+struct DebugWallpaperSnapshot {
+    enum class Source {
+        Unavailable,
+        DesktopWallpaper,
+        SpiFallback,
+    };
+
+    Source source = Source::Unavailable;
+    std::wstring path;
+    RECT monitorRect{};
+    DWORD style = 10;
+    int position = -1;
+    bool monitorMatched = false;
+    HRESULT comHr = E_FAIL;
+    HRESULT desktopCreateHr = E_FAIL;
+    HRESULT desktopWallpaperHr = E_FAIL;
+    bool fieldAvailable = false;
+    std::shared_ptr<const MicaFieldSnapshot> field;
+    D2D1_COLOR_F averageColor{};
+    float averageLuminance = 0.0f;
+    int previewWidth = 0;
+    int previewHeight = 0;
+    std::vector<uint8_t> previewBgra;
+};
+
+DebugWallpaperSnapshot debugWallpaperSnapshotForRect(const RECT& referenceRect);
+#endif
 
 } // namespace card_style

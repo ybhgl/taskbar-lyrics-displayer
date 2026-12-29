@@ -4,6 +4,7 @@
 #include "ui/fluent_theme.h"
 
 #include <gdiplus.h>
+#include <shobjidl.h>
 #include <winternl.h>
 
 #include <algorithm>
@@ -63,6 +64,175 @@ DWORD readWallpaperStyle() {
     }
     RegCloseKey(key);
     return style;
+}
+
+DWORD wallpaperStyleFromPosition(DESKTOP_WALLPAPER_POSITION position) {
+    switch (position) {
+    case DWPOS_CENTER:
+        return 0;
+    case DWPOS_TILE:
+        return 1;
+    case DWPOS_STRETCH:
+        return 2;
+    case DWPOS_FIT:
+        return 6;
+    case DWPOS_SPAN:
+        return 22;
+    case DWPOS_FILL:
+    default:
+        return 10;
+    }
+}
+
+struct ComApartment {
+    HRESULT hr = E_FAIL;
+    ComApartment() { hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED); }
+    ~ComApartment() {
+        if (hr == S_OK || hr == S_FALSE)
+            CoUninitialize();
+    }
+    ComApartment(const ComApartment&) = delete;
+    ComApartment& operator=(const ComApartment&) = delete;
+    bool usable() const { return SUCCEEDED(hr) || hr == RPC_E_CHANGED_MODE; }
+};
+
+struct DesktopWallpaperQueryInfo {
+    HRESULT comHr = E_FAIL;
+    HRESULT createHr = E_FAIL;
+    HRESULT wallpaperHr = E_FAIL;
+    bool usable = false;
+    bool monitorMatched = false;
+    bool positionValid = false;
+    DESKTOP_WALLPAPER_POSITION position = DWPOS_FILL;
+};
+
+// SPI_GETDESKWALLPAPER 返回的 TranscodedWallpaper 在多显示器独立壁纸
+// （MultimonBackgrounds=1）或切换壁纸后可能停留在旧图；优先按卡片所在显示器读取真实壁纸。
+// 注意必须使用 CLSCTX_ALL：CLSID_DesktopWallpaper 需要壳层注册路径，使用
+// CLSCTX_INPROC_SERVER 会返回 REGDB_E_CLASSNOTREG 并让调用方静默回退 SPI 旧图。
+bool queryDesktopWallpaper(const RECT& monitorRect, std::wstring& path, DWORD& style,
+                           DesktopWallpaperQueryInfo& info) {
+    info = DesktopWallpaperQueryInfo{};
+    ComApartment com;
+    info.comHr = com.hr;
+    info.usable = com.usable();
+    if (!com.usable())
+        return false;
+    IDesktopWallpaper* desktop = nullptr;
+    const HRESULT createHr =
+        CoCreateInstance(CLSID_DesktopWallpaper, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&desktop));
+    info.createHr = createHr;
+    if (FAILED(createHr) || !desktop)
+        return false;
+
+    std::wstring monitorId;
+    LONG bestOverlap = 0;
+    UINT count = 0;
+    if (SUCCEEDED(desktop->GetMonitorDevicePathCount(&count))) {
+        std::wstring onlyId;
+        for (UINT i = 0; i < count; ++i) {
+            LPWSTR id = nullptr;
+            if (FAILED(desktop->GetMonitorDevicePathAt(i, &id)) || !id)
+                continue;
+            if (onlyId.empty())
+                onlyId = id;
+            RECT monitor{};
+            if (SUCCEEDED(desktop->GetMonitorRECT(id, &monitor))) {
+                if (EqualRect(&monitor, &monitorRect)) {
+                    monitorId = id;
+                    bestOverlap = LONG_MAX;
+                } else if (bestOverlap != LONG_MAX) {
+                    RECT intersection{};
+                    if (IntersectRect(&intersection, &monitor, &monitorRect)) {
+                        const LONG area = (intersection.right - intersection.left) *
+                                          (intersection.bottom - intersection.top);
+                        if (area > bestOverlap) {
+                            bestOverlap = area;
+                            monitorId = id;
+                        }
+                    }
+                }
+            }
+            CoTaskMemFree(id);
+        }
+        if (monitorId.empty() && count == 1)
+            monitorId = onlyId;
+    }
+    info.monitorMatched = !monitorId.empty();
+
+    LPWSTR wallpaper = nullptr;
+    HRESULT wallHr = monitorId.empty()
+                         ? E_FAIL
+                         : desktop->GetWallpaper(monitorId.c_str(), &wallpaper);
+    if (FAILED(wallHr) || !wallpaper || !*wallpaper) {
+        if (wallpaper)
+            CoTaskMemFree(wallpaper);
+        wallpaper = nullptr;
+        wallHr = desktop->GetWallpaper(nullptr, &wallpaper);
+    }
+    info.wallpaperHr = wallHr;
+    bool resolved = false;
+    if (SUCCEEDED(wallHr) && wallpaper && *wallpaper) {
+        path = wallpaper;
+        DESKTOP_WALLPAPER_POSITION position{};
+        if (SUCCEEDED(desktop->GetPosition(&position))) {
+            info.positionValid = true;
+            info.position = position;
+            style = wallpaperStyleFromPosition(position);
+        } else {
+            style = readWallpaperStyle();
+        }
+        resolved = true;
+    }
+    if (wallpaper)
+        CoTaskMemFree(wallpaper);
+    desktop->Release();
+    return resolved;
+}
+
+enum class WallpaperSourceKind {
+    Unavailable,
+    DesktopWallpaper,
+    SpiFallback,
+};
+
+struct WallpaperSource {
+    std::wstring path;
+    uint64_t writeTime = 0;
+    uint64_t fileSize = 0;
+    DWORD style = 10;
+    WallpaperSourceKind kind = WallpaperSourceKind::Unavailable;
+    DesktopWallpaperQueryInfo queryInfo{};
+};
+
+bool resolveWallpaperSource(const RECT& monitorRect, WallpaperSource& source) {
+    std::wstring path;
+    DWORD style = 10;
+    uint64_t writeTime = 0;
+    uint64_t fileSize = 0;
+    DesktopWallpaperQueryInfo queryInfo;
+    bool ok = queryDesktopWallpaper(monitorRect, path, style, queryInfo) &&
+              queryFileStamp(path, writeTime, fileSize);
+    WallpaperSourceKind kind =
+        ok ? WallpaperSourceKind::DesktopWallpaper : WallpaperSourceKind::Unavailable;
+    if (!ok) {
+        path = currentWallpaperPath();
+        style = readWallpaperStyle();
+        ok = !path.empty() && queryFileStamp(path, writeTime, fileSize);
+        if (ok)
+            kind = WallpaperSourceKind::SpiFallback;
+    }
+    if (!ok) {
+        source.queryInfo = queryInfo;
+        return false;
+    }
+    source.path = std::move(path);
+    source.writeTime = writeTime;
+    source.fileSize = fileSize;
+    source.style = style;
+    source.kind = kind;
+    source.queryInfo = queryInfo;
+    return true;
 }
 
 // 把壁纸按 Windows 的填充/适应/拉伸/跨屏规则绘制到 64×36 的显示器网格中。
@@ -254,34 +424,45 @@ std::shared_ptr<const MicaFieldSnapshot> wallpaperFieldForRect(const RECT& cardR
     const RECT monitorRect = info.rcMonitor;
 
     struct WallpaperInfoCache {
+        RECT monitorRect{};
         uint64_t checkedAtMs = 0;
         bool valid = false;
-        std::wstring path;
-        uint64_t writeTime = 0;
-        uint64_t fileSize = 0;
-        DWORD style = 10;
+        WallpaperSource source;
     };
     static std::mutex mutex;
     static std::vector<WallpaperFieldCacheEntry> cache;
-    static WallpaperInfoCache infoCache;
+    static std::vector<WallpaperInfoCache> infoCaches;
     static uint64_t revisionProduct = 0;
     std::lock_guard lock(mutex);
-    // 位置映射每帧都会查询空间场；壁纸路径/样式/文件时间只在缓存过期或
-    // 系统设置变更后重新读取，避免拖动时逐帧进行注册表和文件系统调用。
+    // 位置映射每帧都会查询空间场；壁纸路径/样式/文件时间按显示器分别缓存，
+    // 只在缓存过期或系统设置变更后重新读取，避免拖动时逐帧进行 COM 与文件系统调用。
     const uint64_t nowMs = GetTickCount64();
-    if (infoCache.checkedAtMs == 0 || nowMs - infoCache.checkedAtMs >= 1000) {
-        infoCache.path = currentWallpaperPath();
-        infoCache.style = readWallpaperStyle();
-        infoCache.valid =
-            queryFileStamp(infoCache.path, infoCache.writeTime, infoCache.fileSize);
-        infoCache.checkedAtMs = nowMs;
+    WallpaperInfoCache* infoCache = nullptr;
+    for (auto& entry : infoCaches) {
+        if (EqualRect(&entry.monitorRect, &monitorRect)) {
+            infoCache = &entry;
+            break;
+        }
     }
-    if (!infoCache.valid)
+    if (!infoCache) {
+        if (infoCaches.size() >= 8)
+            infoCaches.erase(infoCaches.begin());
+        infoCaches.push_back(WallpaperInfoCache{});
+        infoCache = &infoCaches.back();
+        infoCache->monitorRect = monitorRect;
+    }
+    if (infoCache->checkedAtMs == 0 || nowMs - infoCache->checkedAtMs >= 1000) {
+        WallpaperSource source;
+        infoCache->valid = resolveWallpaperSource(monitorRect, source);
+        infoCache->source = infoCache->valid ? std::move(source) : WallpaperSource{};
+        infoCache->checkedAtMs = nowMs;
+    }
+    if (!infoCache->valid)
         return nullptr;
-    const std::wstring& path = infoCache.path;
-    const uint64_t writeTime = infoCache.writeTime;
-    const uint64_t fileSize = infoCache.fileSize;
-    const DWORD style = infoCache.style;
+    const std::wstring& path = infoCache->source.path;
+    const uint64_t writeTime = infoCache->source.writeTime;
+    const uint64_t fileSize = infoCache->source.fileSize;
+    const DWORD style = infoCache->source.style;
     for (const auto& entry : cache) {
         if (EqualRect(&entry.monitorRect, &monitorRect) && entry.path == path &&
             entry.writeTime == writeTime && entry.fileSize == fileSize &&
@@ -312,5 +493,110 @@ std::shared_ptr<const MicaFieldSnapshot> wallpaperFieldForRect(const RECT& cardR
         cache.erase(cache.begin());
     return snapshot;
 }
+
+#if defined(_DEBUG)
+namespace {
+
+bool decodeWallpaperPreview(const std::wstring& path, int width, int height,
+                            std::vector<uint8_t>& pixels) {
+    if (path.empty() || width <= 0 || height <= 0 || graphics::gdiplusStatus() != Gdiplus::Ok)
+        return false;
+    Gdiplus::Bitmap source(path.c_str(), FALSE);
+    if (source.GetLastStatus() != Gdiplus::Ok)
+        return false;
+    Gdiplus::Bitmap scaled(width, height, PixelFormat32bppARGB);
+    if (scaled.GetLastStatus() != Gdiplus::Ok)
+        return false;
+    Gdiplus::Graphics graphics(&scaled);
+    if (graphics.GetLastStatus() != Gdiplus::Ok)
+        return false;
+    graphics.SetInterpolationMode(Gdiplus::InterpolationModeHighQualityBilinear);
+    graphics.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHalf);
+    graphics.Clear(Gdiplus::Color(255, 0, 0, 0));
+    if (graphics.DrawImage(&source, 0, 0, width, height) != Gdiplus::Ok)
+        return false;
+    Gdiplus::Rect lockRect(0, 0, width, height);
+    Gdiplus::BitmapData data{};
+    if (scaled.LockBits(&lockRect, Gdiplus::ImageLockModeRead, PixelFormat32bppARGB, &data) !=
+            Gdiplus::Ok ||
+        !data.Scan0)
+        return false;
+    pixels.resize(static_cast<size_t>(width) * static_cast<size_t>(height) * 4);
+    const auto* base = static_cast<const uint8_t*>(data.Scan0);
+    for (int y = 0; y < height; ++y) {
+        const auto* row = base + static_cast<size_t>(y) * static_cast<size_t>(data.Stride);
+        for (int x = 0; x < width; ++x) {
+            auto* dst = pixels.data() + (static_cast<size_t>(y) * width + x) * 4;
+            dst[0] = row[x * 4 + 0];
+            dst[1] = row[x * 4 + 1];
+            dst[2] = row[x * 4 + 2];
+            dst[3] = 255;
+        }
+    }
+    scaled.UnlockBits(&data);
+    return true;
+}
+
+} // namespace
+
+DebugWallpaperSnapshot debugWallpaperSnapshotForRect(const RECT& referenceRect) {
+    DebugWallpaperSnapshot snapshot;
+    HMONITOR monitor = MonitorFromRect(&referenceRect, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO monitorInfo{};
+    monitorInfo.cbSize = sizeof(monitorInfo);
+    if (!monitor || !GetMonitorInfoW(monitor, &monitorInfo))
+        return snapshot;
+    const RECT monitorRect = monitorInfo.rcMonitor;
+    snapshot.monitorRect = monitorRect;
+
+    WallpaperSource source;
+    const bool resolved = resolveWallpaperSource(monitorRect, source);
+    snapshot.comHr = source.queryInfo.comHr;
+    snapshot.desktopCreateHr = source.queryInfo.createHr;
+    snapshot.desktopWallpaperHr = source.queryInfo.wallpaperHr;
+    snapshot.monitorMatched = source.queryInfo.monitorMatched;
+    snapshot.position =
+        source.queryInfo.positionValid ? static_cast<int>(source.queryInfo.position) : -1;
+    if (!resolved)
+        return snapshot;
+
+    snapshot.source = source.kind == WallpaperSourceKind::DesktopWallpaper
+                          ? DebugWallpaperSnapshot::Source::DesktopWallpaper
+                      : source.kind == WallpaperSourceKind::SpiFallback
+                          ? DebugWallpaperSnapshot::Source::SpiFallback
+                          : DebugWallpaperSnapshot::Source::Unavailable;
+    snapshot.path = source.path;
+    snapshot.style = source.style;
+
+    snapshot.field = wallpaperFieldForRect(monitorRect);
+    if (snapshot.field && snapshot.field->valid) {
+        float sumR = 0.0f;
+        float sumG = 0.0f;
+        float sumB = 0.0f;
+        for (const auto& color : snapshot.field->colors) {
+            sumR += color.r;
+            sumG += color.g;
+            sumB += color.b;
+        }
+        const float count = static_cast<float>(snapshot.field->colors.size());
+        snapshot.averageColor =
+            D2D1::ColorF(sumR / count, sumG / count, sumB / count, 1.0f);
+        snapshot.averageLuminance = colorLuminance(snapshot.averageColor);
+        snapshot.fieldAvailable = true;
+    }
+
+    const int thumbWidth = 256;
+    const int monWidth = std::max<LONG>(1, monitorRect.right - monitorRect.left);
+    const int monHeight = std::max<LONG>(1, monitorRect.bottom - monitorRect.top);
+    const int thumbHeight = std::max(
+        1, static_cast<int>(std::lround(thumbWidth * static_cast<double>(monHeight) /
+                                        static_cast<double>(monWidth))));
+    if (decodeWallpaperPreview(source.path, thumbWidth, thumbHeight, snapshot.previewBgra)) {
+        snapshot.previewWidth = thumbWidth;
+        snapshot.previewHeight = thumbHeight;
+    }
+    return snapshot;
+}
+#endif
 
 } // namespace card_style

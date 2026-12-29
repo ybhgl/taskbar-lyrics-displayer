@@ -534,18 +534,38 @@ TEST_CASE("card_material.wallpaper_mica_and_focus_semantics") {
     EXPECT_EQ(static_cast<int>(std::lround(altLight.r * 255.0f)), 218);
     EXPECT_EQ(static_cast<int>(std::lround(altDark.r * 255.0f)), 10);
 
-    // Mica 比 Mica Alt 更接近纯色：两项不透明度都更高，对壁纸亮度变化更不敏感。
+    // 配方对齐 WinUI 默认口径：共享主题底色、LuminosityOpacity=1.0；
+    // Mica tint 浅 0.80 / 深 0.50，MicaAlt 更低以保留更多壁纸颜色。
+    const auto micaLightParams = micaRecipe(MediaPopupBackground::Mica, false);
     const auto micaParams = micaRecipe(MediaPopupBackground::Mica, true);
+    const auto altLightParams = micaRecipe(MediaPopupBackground::MicaAlt, false);
     const auto altParams = micaRecipe(MediaPopupBackground::MicaAlt, true);
-    EXPECT_TRUE(micaParams.tintOpacity > altParams.tintOpacity);
-    EXPECT_TRUE(micaParams.luminosityOpacity > altParams.luminosityOpacity);
+    EXPECT_NEAR(micaLightParams.tintOpacity, 0.80f, 1e-6f);
+    EXPECT_NEAR(micaParams.tintOpacity, 0.50f, 1e-6f);
+    EXPECT_TRUE(altLightParams.tintOpacity < micaLightParams.tintOpacity);
+    EXPECT_TRUE(altParams.tintOpacity < micaParams.tintOpacity);
+    EXPECT_NEAR(micaLightParams.luminosityOpacity, 1.0f, 1e-6f);
+    EXPECT_NEAR(micaParams.luminosityOpacity, 1.0f, 1e-6f);
+    EXPECT_NEAR(altLightParams.luminosityOpacity, 1.0f, 1e-6f);
+    EXPECT_NEAR(altParams.luminosityOpacity, 1.0f, 1e-6f);
+    EXPECT_EQ(static_cast<int>(std::lround(micaLightParams.tintColor.r * 255.0f)), 243);
+    EXPECT_EQ(static_cast<int>(std::lround(altLightParams.tintColor.r * 255.0f)), 243);
+    EXPECT_EQ(static_cast<int>(std::lround(micaParams.tintColor.r * 255.0f)), 32);
+    EXPECT_EQ(static_cast<int>(std::lround(altParams.tintColor.r * 255.0f)), 32);
+
     const D2D1_COLOR_F wallpaper = D2D1::ColorF(0.58f, 0.42f, 0.24f, 1.0f);
+    const auto micaLightOut = applyMicaRecipe(wallpaper, MediaPopupBackground::Mica, false);
+    const auto altLightOut = applyMicaRecipe(wallpaper, MediaPopupBackground::MicaAlt, false);
+    // 浅色不再发灰：输出亮度贴近 #F3F3F3 基底，且明显高于 MicaAlt 旧回退灰底 #DADADA。
+    EXPECT_NEAR(colorLuminance(micaLightOut), colorLuminance(micaLightParams.tintColor), 0.02f);
+    EXPECT_NEAR(colorLuminance(altLightOut), colorLuminance(altLightParams.tintColor), 0.02f);
+    EXPECT_TRUE(colorLuminance(altLightOut) > colorLuminance(altLight) + 0.1f);
     const auto micaOut = applyMicaRecipe(wallpaper, MediaPopupBackground::Mica, true);
     const auto altOut = applyMicaRecipe(wallpaper, MediaPopupBackground::MicaAlt, true);
     EXPECT_TRUE(colorLuminance(micaOut) < colorLuminance(wallpaper));
     EXPECT_TRUE(colorLuminance(altOut) < colorLuminance(wallpaper));
     EXPECT_TRUE(micaOut.r != wallpaper.r || micaOut.g != wallpaper.g || micaOut.b != wallpaper.b);
-    // 深色主题遇到亮壁纸时仍保持较暗；Mica 的壁纸亮度变化幅度小于 Mica Alt。
+    // 深色遇到亮/暗壁纸保持稳定底色亮度；MicaAlt 保留更多壁纸饱和度。
     const D2D1_COLOR_F brightWallpaper = D2D1::ColorF(0.90f, 0.90f, 0.90f, 1.0f);
     const D2D1_COLOR_F darkWallpaper = D2D1::ColorF(0.10f, 0.10f, 0.10f, 1.0f);
     const auto micaOnBright = applyMicaRecipe(brightWallpaper, MediaPopupBackground::Mica, true);
@@ -553,8 +573,9 @@ TEST_CASE("card_material.wallpaper_mica_and_focus_semantics") {
     const auto altOnBright = applyMicaRecipe(brightWallpaper, MediaPopupBackground::MicaAlt, true);
     const auto altOnDark = applyMicaRecipe(darkWallpaper, MediaPopupBackground::MicaAlt, true);
     EXPECT_TRUE(colorLuminance(micaOnBright) < 0.30f);
-    EXPECT_TRUE(std::fabs(colorLuminance(micaOnBright) - colorLuminance(micaOnDark)) <
-                std::fabs(colorLuminance(altOnBright) - colorLuminance(altOnDark)));
+    EXPECT_TRUE(std::fabs(colorLuminance(micaOnBright) - colorLuminance(micaOnDark)) < 0.005f);
+    EXPECT_TRUE(std::fabs(colorLuminance(altOnBright) - colorLuminance(altOnDark)) < 0.005f);
+    EXPECT_TRUE(card_style::w3cSaturation(altOut) > card_style::w3cSaturation(micaOut));
     PopupCardTheme theme;
     EXPECT_TRUE(theme.focused);
 }

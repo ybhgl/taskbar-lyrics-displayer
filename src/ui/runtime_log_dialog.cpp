@@ -7,6 +7,11 @@
 #include "ui/fluent_dialog_surface.h"
 #include "ui/fluent_theme.h"
 #include "util/cache_cleanup.h"
+#if defined(_DEBUG)
+#include "ui/card_material.h"
+
+#include <wrl/client.h>
+#endif
 
 #include <objbase.h>
 #include <objidl.h>
@@ -49,6 +54,12 @@ constexpr int kHitCoverToggle = 4;
 constexpr int kHitDiagnostics = 5;
 constexpr int kHitExportDiagnostics = 6;
 constexpr int kHitIncludeCrashDumps = 7;
+
+#if defined(_DEBUG)
+constexpr float kDebugWallpaperBlockHeight = 212.0f;
+// 预览块上下各留 12 DIP 间距，展开诊断详情时同步扩展滚动内容高度。
+constexpr float kDebugWallpaperExtraHeight = 236.0f;
+#endif
 
 const std::array<int, 4> kRetentionDays{0, 7, 30, 90};
 
@@ -216,10 +227,18 @@ struct RuntimeLogDialog::Impl {
     D2D1_RECT_F coverToggleRect{};
     D2D1_RECT_F diagnosticsRect{};
     float frameDetailsHeight = 0;
+#if defined(_DEBUG)
+    card_style::DebugWallpaperSnapshot debugWallpaper;
+    uint64_t debugWallpaperAtMs = 0;
+#endif
 
     float contentHeight(float height) const {
-        return std::max(height,
-                        statusTop + (showDiagnostics ? 918.0f : 748.0f) + frameDetailsHeight);
+        float bottom = showDiagnostics ? 918.0f : 748.0f;
+#if defined(_DEBUG)
+        if (showDiagnostics)
+            bottom += kDebugWallpaperExtraHeight;
+#endif
+        return std::max(height, statusTop + bottom + frameDetailsHeight);
     }
 
     float scrollBarDirtyLeft() const {
@@ -484,6 +503,134 @@ struct RuntimeLogDialog::Impl {
                 p.textSecondary);
     }
 
+#if defined(_DEBUG)
+    void drawDebugWallpaperBlock(fluent::FluentDialogSurface::Painter& painter, float left,
+                                 float right, float top) {
+        const auto& p = painter.colors();
+        const D2D1_RECT_F block =
+            D2D1::RectF(left, top, right, top + kDebugWallpaperBlockHeight);
+        painter.fillRoundRect(p.cardFill, block, kCardRadius);
+        painter.strokeRoundRect(p.cardStroke, block, 1.0f, kCardRadius);
+
+        const float innerLeft = left + 14.0f;
+        const float innerRight = right - 14.0f;
+        painter.drawText(L"当前壁纸诊断（Debug）",
+                         painter.textFormat(fluent::font_sizes::caption, 600, false, true),
+                         D2D1::RectF(innerLeft, top + 8.0f, innerRight, top + 28.0f), p.text);
+
+        const auto& snap = debugWallpaper;
+        const float imageTop = top + 32.0f;
+        const float thumbW = 224.0f;
+        const float thumbH = 140.0f;
+        const D2D1_RECT_F thumbRect =
+            D2D1::RectF(innerLeft, imageTop, innerLeft + thumbW, imageTop + thumbH);
+        painter.fillRoundRect(p.windowBg, thumbRect, 4.0f);
+        ID2D1RenderTarget* target = painter.target();
+        if (target && snap.previewWidth > 0 && snap.previewHeight > 0 &&
+            snap.previewBgra.size() == static_cast<size_t>(snap.previewWidth) *
+                                             static_cast<size_t>(snap.previewHeight) * 4) {
+            Microsoft::WRL::ComPtr<ID2D1Bitmap> bitmap;
+            const D2D1_BITMAP_PROPERTIES bitmapProps = D2D1::BitmapProperties(
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+            if (SUCCEEDED(target->CreateBitmap(
+                    D2D1::SizeU(static_cast<UINT32>(snap.previewWidth),
+                                static_cast<UINT32>(snap.previewHeight)),
+                    snap.previewBgra.data(), static_cast<UINT32>(snap.previewWidth * 4),
+                    &bitmapProps, &bitmap)) &&
+                bitmap) {
+                target->DrawBitmap(bitmap.Get(), thumbRect, 1.0f,
+                                   D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            }
+        }
+        painter.strokeRoundRect(p.cardStroke, thumbRect, 1.0f, 4.0f);
+
+        const float fieldLeft = innerLeft + thumbW + 12.0f;
+        const float fieldW = 128.0f;
+        const float fieldH = 72.0f;
+        const D2D1_RECT_F fieldRect =
+            D2D1::RectF(fieldLeft, imageTop, fieldLeft + fieldW, imageTop + fieldH);
+        painter.fillRoundRect(p.windowBg, fieldRect, 4.0f);
+        if (target && snap.fieldAvailable && snap.field && snap.field->valid) {
+            if (ID2D1SolidColorBrush* brush =
+                    painter.brush(D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f))) {
+                constexpr int W = card_style::MicaFieldSnapshot::kWidth;
+                constexpr int H = card_style::MicaFieldSnapshot::kHeight;
+                const float cellW = fieldW / static_cast<float>(W);
+                const float cellH = fieldH / static_cast<float>(H);
+                for (int y = 0; y < H; ++y) {
+                    for (int x = 0; x < W; ++x) {
+                        brush->SetColor(snap.field->colors[static_cast<size_t>(y * W + x)]);
+                        target->FillRectangle(
+                            D2D1::RectF(fieldLeft + x * cellW, imageTop + y * cellH,
+                                        fieldLeft + (x + 1) * cellW,
+                                        imageTop + (y + 1) * cellH),
+                            brush);
+                    }
+                }
+            }
+        }
+        painter.strokeRoundRect(p.cardStroke, fieldRect, 1.0f, 4.0f);
+        painter.drawTrimmedText(
+            L"64×36 模糊取场",
+            painter.textFormat(fluent::font_sizes::caption, 400, false, true),
+            D2D1::RectF(fieldLeft, imageTop + fieldH + 4.0f, fieldLeft + fieldW + 32.0f,
+                        imageTop + fieldH + 22.0f),
+            p.textSecondary);
+
+        const float infoLeft = fieldLeft + fieldW + 16.0f;
+        const float lineH = 21.0f;
+        std::wstring sourceText = L"未解析到壁纸";
+        if (snap.source == card_style::DebugWallpaperSnapshot::Source::DesktopWallpaper) {
+            sourceText = L"IDesktopWallpaper";
+            sourceText += snap.monitorMatched ? L"（显示器已匹配）" : L"（显示器未匹配）";
+        } else if (snap.source == card_style::DebugWallpaperSnapshot::Source::SpiFallback) {
+            sourceText = L"SPI 回退";
+        }
+        const auto caption = [&](int weight = 400) {
+            return painter.textFormat(fluent::font_sizes::caption, weight, false, true);
+        };
+        painter.drawTrimmedText(L"来源：" + sourceText, caption(500),
+                                D2D1::RectF(infoLeft, imageTop, innerRight, imageTop + lineH),
+                                p.text);
+        const std::wstring monitorText =
+            L"显示器：" + std::to_wstring(snap.monitorRect.left) + L"," +
+            std::to_wstring(snap.monitorRect.top) + L" " +
+            std::to_wstring(snap.monitorRect.right - snap.monitorRect.left) + L"×" +
+            std::to_wstring(snap.monitorRect.bottom - snap.monitorRect.top);
+        painter.drawTrimmedText(
+            monitorText, caption(),
+            D2D1::RectF(infoLeft, imageTop + lineH, innerRight, imageTop + lineH * 2.0f),
+            p.textSecondary);
+        std::wstring styleText = L"样式：" + std::to_wstring(snap.style);
+        if (snap.position >= 0)
+            styleText = L"Position=" + std::to_wstring(snap.position) + L"  " + styleText;
+        styleText += fluent::isDarkMode(fluent::ThemeTarget::Window) ? L"  主题：深色"
+                                                                     : L"  主题：浅色";
+        painter.drawTrimmedText(
+            styleText, caption(),
+            D2D1::RectF(infoLeft, imageTop + lineH * 2.0f, innerRight, imageTop + lineH * 3.0f),
+            p.textSecondary);
+        painter.drawTrimmedText(
+            L"路径：" + snap.path, caption(),
+            D2D1::RectF(infoLeft, imageTop + lineH * 3.0f, innerRight, imageTop + lineH * 4.0f),
+            p.textSecondary);
+
+        wchar_t bottomText[256]{};
+        swprintf_s(bottomText,
+                   L"HRESULT：COM 0x%08lX  创建 0x%08lX  取图 0x%08lX    取场平均 RGB=(%.0f, %.0f, %.0f)  亮度=%.3f",
+                   static_cast<unsigned long>(snap.comHr),
+                   static_cast<unsigned long>(snap.desktopCreateHr),
+                   static_cast<unsigned long>(snap.desktopWallpaperHr),
+                   snap.averageColor.r * 255.0f, snap.averageColor.g * 255.0f,
+                   snap.averageColor.b * 255.0f, snap.averageLuminance);
+        painter.drawTrimmedText(
+            bottomText, caption(),
+            D2D1::RectF(innerLeft, top + kDebugWallpaperBlockHeight - 26.0f, innerRight,
+                        top + kDebugWallpaperBlockHeight - 8.0f),
+            p.textSecondary);
+    }
+#endif
+
     void paintContent(fluent::FluentDialogSurface::Painter& painter, float width, float height,
                       const runtime_log::RuntimeLogSnapshot& snapshot, float scrollOffset) {
         D2D1_MATRIX_3X2_F previousTransform{};
@@ -580,6 +727,18 @@ struct RuntimeLogDialog::Impl {
                 painter.drawTextLayout(text, D2D1::Point2F(rect.left, rect.top), p.textSecondary);
                 painter.target()->PopAxisAlignedClip();
             }
+#if defined(_DEBUG)
+            const uint64_t nowMs = GetTickCount64();
+            if (debugWallpaperAtMs == 0 || nowMs - debugWallpaperAtMs >= 1000) {
+                RECT windowRect{};
+                if (hwnd && GetWindowRect(hwnd, &windowRect)) {
+                    debugWallpaper = card_style::debugWallpaperSnapshotForRect(windowRect);
+                    debugWallpaperAtMs = nowMs;
+                }
+            }
+            drawDebugWallpaperBlock(painter, contentLeft, contentRight,
+                                    statusTop + 700.0f + frameDetailsHeight);
+#endif
         }
 
         const float settingsTop = std::max(0.0f, height - 218.0f);
