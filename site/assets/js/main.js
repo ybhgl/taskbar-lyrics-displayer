@@ -1,4 +1,4 @@
-// 主题三态切换：跟随系统 → 浅色 → 深色（初始主题由 <head> 内联脚本设置）
+// 主题三态切换：跟随系统 → 浅色 → 深色（首帧主题由 <head> 内联脚本同步设定）
 const themeToggle = document.getElementById('themeToggle');
 const root = document.documentElement;
 const systemLight = matchMedia('(prefers-color-scheme: light)');
@@ -12,23 +12,27 @@ function applyThemeMode(mode) {
   root.dataset.theme = resolved;
   if (mode === 'system') localStorage.removeItem('theme');
   else localStorage.setItem('theme', mode);
-  themeToggle.title = themeToggle.ariaLabel = `主题：${themeLabels[mode]}（点击切换）`;
+  if (themeToggle) {
+    themeToggle.title = themeToggle.ariaLabel = `主题：${themeLabels[mode]}（点击切换）`;
+  }
 }
 
-themeToggle.addEventListener('click', () => {
-  const current = root.dataset.themeMode || 'system';
-  applyThemeMode(themeOrder[(themeOrder.indexOf(current) + 1) % themeOrder.length]);
-});
+if (themeToggle) {
+  themeToggle.addEventListener('click', () => {
+    const current = root.dataset.themeMode || 'system';
+    applyThemeMode(themeOrder[(themeOrder.indexOf(current) + 1) % themeOrder.length]);
+  });
+}
 
-// 跟随系统模式下，系统主题变化时实时更新
 systemLight.addEventListener('change', () => {
-  if (root.dataset.themeMode === 'system')
+  if (root.dataset.themeMode === 'system') {
     root.dataset.theme = systemLight.matches ? 'light' : 'dark';
+  }
 });
 
 applyThemeMode(root.dataset.themeMode || 'system');
 
-// 移动端导航：汉堡按钮开合下拉面板，点链接/点外部自动收起
+// 移动端导航：汉堡按钮开合下拉面板，点链接或外部自动收起
 const navBurger = document.getElementById('navBurger');
 const navMenu = document.querySelector('.nav');
 if (navBurger && navMenu) {
@@ -51,9 +55,10 @@ if (navBurger && navMenu) {
   });
 }
 
-// 头部滚动态：下滑超过阈值后导航栏收缩为浮岛（仅移动端有视觉效果），滚动时收起菜单
+// 头部滚动态：下滑超过阈值后添加边界与移动端浮岛收缩态
 const header = document.getElementById('siteHeader');
 function updateHeaderState() {
+  if (!header) return;
   header.classList.toggle('scrolled', scrollY > 8);
   header.classList.toggle('shrunk', scrollY > 120);
   if (navMenu && navMenu.classList.contains('open')) {
@@ -64,12 +69,13 @@ function updateHeaderState() {
 addEventListener('scroll', updateHeaderState, { passive: true });
 updateHeaderState();
 
-// 返回顶部：滚动超过一屏出现，外圈圆环显示滚动进度
+// 返回顶部：滚动超过一定距离出现，外圈圆环指示进度
 const backToTop = document.getElementById('backToTop');
 const ringProgress = document.getElementById('ringProgress');
 const RING_LEN = 2 * Math.PI * 21;
 
 function updateBackToTop() {
+  if (!backToTop || !ringProgress) return;
   const max = document.documentElement.scrollHeight - innerHeight;
   const progress = max > 0 ? Math.min(scrollY / max, 1) : 0;
   ringProgress.style.strokeDashoffset = RING_LEN * (1 - progress);
@@ -79,74 +85,14 @@ function updateBackToTop() {
 addEventListener('scroll', updateBackToTop, { passive: true });
 updateBackToTop();
 
-backToTop.addEventListener('click', () => {
-  const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
-  scrollTo({ top: 0, behavior: smooth ? 'smooth' : 'auto' });
-});
-
-// 卡片鼠标追踪光斑（亮点卡片 + 更多功能卡片）
-const finePointer = matchMedia('(pointer: fine)').matches;
-if (finePointer) {
-  document.querySelectorAll('.hl, .explore-item').forEach(card => {
-    card.addEventListener('mousemove', e => {
-      const rect = card.getBoundingClientRect();
-      card.style.setProperty('--mx', `${e.clientX - rect.left}px`);
-      card.style.setProperty('--my', `${e.clientY - rect.top}px`);
-    });
+if (backToTop) {
+  backToTop.addEventListener('click', () => {
+    const smooth = !matchMedia('(prefers-reduced-motion: reduce)').matches;
+    scrollTo({ top: 0, behavior: smooth ? 'smooth' : 'auto' });
   });
 }
 
-// Hero 标题打字机：每次加载逐字打出；减少动态时跳过，标题直接完整显示
-const heroTitle = document.querySelector('.hero h1');
-if (heroTitle && !matchMedia('(prefers-reduced-motion: reduce)').matches) {
-  // 按 <br> 拆行，记录渐变行
-  const lines = [];
-  heroTitle.childNodes.forEach(node => {
-    if (node.nodeName === 'BR') { lines.push(null); return; }
-    const text = node.textContent.trim();
-    if (!text) return;
-    lines.push({ text, accent: node.nodeType === 1 && node.classList.contains('accent') });
-  });
-
-  heroTitle.textContent = '';
-  heroTitle.setAttribute('aria-label', lines.filter(Boolean).map(l => l.text).join(' '));
-
-  const queue = [];
-  for (const line of lines) {
-    if (!line) { heroTitle.appendChild(document.createElement('br')); continue; }
-    const wrap = document.createElement('span');
-    wrap.className = 'tw-line';
-    wrap.setAttribute('aria-hidden', 'true');
-    const ghost = document.createElement('span');
-    ghost.className = 'tw-ghost';
-    ghost.textContent = line.text;
-    const typed = document.createElement('span');
-    typed.className = 'tw-typed' + (line.accent ? ' accent' : '');
-    wrap.append(ghost, typed);
-    heroTitle.appendChild(wrap);
-    queue.push({ el: typed, chars: Array.from(line.text) });
-  }
-
-  const caret = document.createElement('span');
-  caret.className = 'tw-caret';
-
-  const TYPE_INTERVAL = 80; // 逐字间隔
-  const LINE_PAUSE = 350;   // 换行停顿
-  let li = 0, ci = 0;
-  function tick() {
-    const cur = queue[li];
-    if (!cur) { caret.classList.add('done'); return; }
-    if (ci === 0) cur.el.appendChild(caret);
-    cur.el.insertBefore(document.createTextNode(cur.chars[ci]), caret);
-    ci++;
-    let delay = TYPE_INTERVAL;
-    if (ci >= cur.chars.length) { li++; ci = 0; delay = LINE_PAUSE; }
-    setTimeout(tick, delay);
-  }
-  setTimeout(tick, 250);
-}
-
-// GitHub API 响应缓存（30 分钟），避免刷新/重复访问消耗未认证限流额度（60 次/小时/IP）
+// GitHub API 响应缓存（30 分钟），避免频繁刷新触发未认证限流
 function ghCacheGet(key) {
   try {
     const raw = localStorage.getItem(key);
@@ -156,17 +102,15 @@ function ghCacheGet(key) {
   } catch { return null; }
 }
 function ghCacheSet(key, data) {
-  try { localStorage.setItem(key, JSON.stringify({ time: Date.now(), data })); } catch { /* 隐私模式等场景忽略 */ }
+  try { localStorage.setItem(key, JSON.stringify({ time: Date.now(), data })); } catch { /* 隐私模式忽略 */ }
 }
 
-// 动态获取最新 Release 版本号（失败则保持隐藏，不影响页面）
+// 动态获取最新 Release 版本号（首页存在对应占位元素时填充）
 {
   const cacheKey = 'gh-latest-release-ybhgl';
   const showVersion = data => {
     const span = document.getElementById('latestVersion');
     const wrap = document.getElementById('heroVersion');
-    // 这两个元素只在首页存在，其他页面（如更新日志）直接跳过，
-    // 避免缓存命中时同步抛异常阻断本文件后续逻辑
     if (!data.tag_name || !span || !wrap) return;
     span.textContent = data.tag_name;
     wrap.hidden = false;
@@ -174,7 +118,7 @@ function ghCacheSet(key, data) {
   const cached = ghCacheGet(cacheKey);
   if (cached) {
     showVersion(cached);
-  } else {
+  } else if (document.getElementById('heroVersion')) {
     fetch('https://api.github.com/repos/ybhgl/taskbar-lyrics-displayer/releases/latest')
       .then(r => (r.ok ? r.json() : Promise.reject(r.status)))
       .then(data => { ghCacheSet(cacheKey, data); showVersion(data); })
@@ -182,7 +126,7 @@ function ghCacheSet(key, data) {
   }
 }
 
-// 入场动画
+// 入场观察器（保留顶层 io 供 releases.js 等子页面复用）
 const io = new IntersectionObserver(entries => {
   for (const e of entries) {
     if (e.isIntersecting) {
@@ -190,6 +134,6 @@ const io = new IntersectionObserver(entries => {
       io.unobserve(e.target);
     }
   }
-}, { threshold: 0.12 });
+}, { threshold: 0.1 });
 
 document.querySelectorAll('.reveal').forEach(el => io.observe(el));

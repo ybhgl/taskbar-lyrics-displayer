@@ -2,6 +2,7 @@
 #include "media/player_source.h"
 #include "ui/fluent_theme.h"
 #include "ui/platform_icon.h"
+#include "ui/taskbar/marquee.h"
 #include "util/com_release.h"
 #include <algorithm>
 #include <cmath>
@@ -64,40 +65,64 @@ void drawText(ID2D1DeviceContext* rt, const std::wstring& text, IDWriteTextForma
 
     if (text.empty() || !format || !brush)
         return;
+    // 与滚动标题及转场层保持一致的连续基线，避免默认垂直像素吸附引起交接跳位。
     rt->DrawTextW(text.c_str(), static_cast<UINT32>(text.size()), format, rect, brush,
-                  D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                  D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
 }
 
 void drawScrollingText(const PagePaintContext& context, ID2D1DeviceContext* rt,
                        IDWriteTextLayout* layout, float textWidth, float textHeight,
-                       const D2D1_RECT_F& rect, float offset, ID2D1Brush* brush,
-                       ID2D1Brush* edgeFadeBrush) {
-    auto& textEdgeFadeLayer = context.resources.textEdgeFadeLayer;
+                       const D2D1_RECT_F& rect, float offset, bool dualCopy, ID2D1Brush* brush,
+                       bool antialiasClip) {
+    auto* startBrush = context.resources.brushTextEdgeFadeStart;
+    auto* endBrush = context.resources.brushTextEdgeFadeEnd;
 
     if (!rt || !layout || !brush)
         return;
     const float areaWidth = std::max(0.0f, rect.right - rect.left);
+    if (areaWidth <= 0.0f)
+        return;
     const float y = rect.top + std::max(0.0f, (rect.bottom - rect.top - textHeight) * 0.5f);
-    const bool scrolling = textWidth > areaWidth;
+    const bool overflow = textWidth > areaWidth;
+    const bool drawDual = overflow && dualCopy;
     const float loopWidth = textWidth + kPopupTextPaddingDip * 2.0f;
-    const float bases[2] = {rect.left - offset, rect.left - offset + loopWidth};
-    const int count = scrolling ? 2 : 1;
+    const float bases[2] = {overflow ? rect.left - offset : rect.left,
+                            rect.left - offset + loopWidth};
+    const int count = drawDual ? 2 : 1;
 
-    const bool useEdgeFade = scrolling && edgeFadeBrush && textEdgeFadeLayer;
-    if (useEdgeFade) {
-        rt->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), nullptr,
-                                             D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                             D2D1::Matrix3x2F::Identity(), 1.0f, edgeFadeBrush),
-                      textEdgeFadeLayer);
+    const auto edgeFade = taskbar_detail::computeMarqueeEdgeFade(
+        textWidth, areaWidth, offset, drawDual, kPopupTextEdgeFadeDip, kPopupTextEdgeFadeDip);
+    const bool useStartFade = edgeFade.startBand > 0.0f && startBrush;
+    const bool useEndFade = edgeFade.endBand > 0.0f && endBrush;
+
+    if (useEndFade) {
+        endBrush->SetStartPoint(D2D1::Point2F(rect.right - edgeFade.endBand, 0.0f));
+        endBrush->SetEndPoint(D2D1::Point2F(rect.right, 0.0f));
+        rt->PushLayer(D2D1::LayerParameters1(rect, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                             D2D1::Matrix3x2F::Identity(), 1.0f, endBrush),
+                      nullptr);
     }
-    rt->PushAxisAlignedClip(rect, D2D1_ANTIALIAS_MODE_ALIASED);
+    if (useStartFade) {
+        startBrush->SetStartPoint(D2D1::Point2F(rect.left, 0.0f));
+        startBrush->SetEndPoint(D2D1::Point2F(rect.left + edgeFade.startBand, 0.0f));
+        rt->PushLayer(D2D1::LayerParameters1(rect, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                             D2D1::Matrix3x2F::Identity(), 1.0f, startBrush),
+                      nullptr);
+    }
+    if (!useStartFade && !useEndFade) {
+        rt->PushAxisAlignedClip(rect, antialiasClip ? D2D1_ANTIALIAS_MODE_PER_PRIMITIVE
+                                                    : D2D1_ANTIALIAS_MODE_ALIASED);
+    }
     for (int i = 0; i < count; ++i) {
-        const float x = scrolling ? bases[i] : rect.left;
-        // 活页与转场表面共用连续基线，避免默认垂直像素吸附在交接时改变文字位置。
-        rt->DrawTextLayout(D2D1::Point2F(x, y), layout, brush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+        // 活页、转场表面与柔和加减速统一采用连续亚像素坐标，避免低速段整像素跳动。
+        rt->DrawTextLayout(D2D1::Point2F(bases[i], y), layout, brush,
+                           D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
     }
-    rt->PopAxisAlignedClip();
-    if (useEdgeFade)
+    if (!useStartFade && !useEndFade)
+        rt->PopAxisAlignedClip();
+    if (useStartFade)
+        rt->PopLayer();
+    if (useEndFade)
         rt->PopLayer();
 }
 

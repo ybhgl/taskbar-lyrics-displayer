@@ -38,12 +38,12 @@ void drawIdleQuickHeader(const PagePaintContext& context, ID2D1DeviceContext* rt
 void drawIdleQuoteText(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
                        const IdlePresentation& content, float quoteHeight,
                        IDWriteTextLayout* layout, float textWidth, float textHeight,
-                       float scrollOffset, IDWriteTextLayout* sourceLayout, float sourceWidth,
-                       float sourceHeight, float sourceScrollOffset) {
+                       float scrollOffset, bool scrollDualCopy, IDWriteTextLayout* sourceLayout,
+                       float sourceWidth, float sourceHeight, float sourceScrollOffset,
+                       bool sourceScrollDualCopy) {
     auto& brushText = context.resources.brushText;
     auto& brushSecondary = context.resources.brushSecondary;
     auto& brushDisabled = context.resources.brushDisabled;
-    auto& brushIdleTextEdgeFade = context.resources.brushIdleTextEdgeFade;
     auto& fmtIdleQuote = context.resources.fmtIdleQuote;
     auto& fmtIdleSource = context.resources.fmtIdleSource;
 
@@ -53,7 +53,7 @@ void drawIdleQuoteText(const PagePaintContext& context, ID2D1DeviceContext* rt, 
     const D2D1_RECT_F quoteRect = D2D1::RectF(20.0f, quoteTop, w - 20.0f, quoteTop + quoteHeight);
     if (layout && !content.sentence.empty()) {
         drawScrollingText(context, rt, layout, textWidth, textHeight, quoteRect, scrollOffset,
-                          brushText, brushIdleTextEdgeFade);
+                          scrollDualCopy, brushText);
     } else if (!content.sentence.empty()) {
         drawText(rt, content.sentence, fmtIdleQuote, quoteRect,
                  content.loading ? brushSecondary : brushText);
@@ -64,10 +64,11 @@ void drawIdleQuoteText(const PagePaintContext& context, ID2D1DeviceContext* rt, 
     }
 
     const float sourceTop = quoteTop + quoteHeight + kIdleQuoteSourceGapDip;
-    const D2D1_RECT_F sourceRect = D2D1::RectF(20.0f, sourceTop, w - 20.0f, sourceTop + 18.0f);
+    const D2D1_RECT_F sourceRect =
+        D2D1::RectF(20.0f, sourceTop, w - 20.0f, sourceTop + kIdleQuoteSourceHeightDip);
     if (sourceLayout && !content.source.empty()) {
         drawScrollingText(context, rt, sourceLayout, sourceWidth, sourceHeight, sourceRect,
-                          sourceScrollOffset, brushSecondary, brushIdleTextEdgeFade);
+                          sourceScrollOffset, sourceScrollDualCopy, brushSecondary);
     } else if (!content.source.empty()) {
         drawText(rt, content.source, fmtIdleSource, sourceRect, brushSecondary);
     }
@@ -97,10 +98,12 @@ void drawIdleQuoteUnit(const PagePaintContext& context, ID2D1DeviceContext* rt, 
                       useCurrentQuoteLayout ? idleQuoteWidth : 0.0f,
                       useCurrentQuoteLayout ? idleQuoteHeight : 0.0f,
                       useCurrentQuoteLayout ? idleQuoteScrollOffset : 0.0f,
+                      useCurrentQuoteLayout && context.idle.idleQuoteScrollDualCopy,
                       useCurrentSourceLayout ? idleQuoteSourceLayout : nullptr,
                       useCurrentSourceLayout ? idleQuoteSourceWidth : 0.0f,
                       useCurrentSourceLayout ? idleQuoteSourceHeight : 0.0f,
-                      useCurrentSourceLayout ? idleQuoteSourceScrollOffset : 0.0f);
+                      useCurrentSourceLayout ? idleQuoteSourceScrollOffset : 0.0f,
+                      useCurrentSourceLayout && context.idle.idleQuoteSourceScrollDualCopy);
 }
 
 void drawIdleCopyButton(const PagePaintContext& context, ID2D1DeviceContext* rt, float w,
@@ -353,8 +356,11 @@ void drawIdleTodayTasks(const PagePaintContext& context, ID2D1DeviceContext* rt,
             priorityBrush->SetOpacity(previousOpacity);
         }
 
+        const float checkboxSize = 14.0f;
+        const float checkboxTop = row.top + (kIdleTaskRowHeightDip - checkboxSize) * 0.5f;
         const D2D1_RECT_F checkbox =
-            D2D1::RectF(row.left + 12.0f, row.top + 7.0f, row.left + 26.0f, row.top + 21.0f);
+            D2D1::RectF(row.left + 12.0f, checkboxTop, row.left + 12.0f + checkboxSize,
+                        checkboxTop + checkboxSize);
         if ((checkboxHovered || checkboxPressed) && !task.completed)
             drawAdaptiveControlSurface(context, rt, checkbox, 4.0f, checkboxPressed,
                                        PopupPage::Idle);
@@ -379,14 +385,47 @@ void drawIdleTodayTasks(const PagePaintContext& context, ID2D1DeviceContext* rt,
         ID2D1Brush* dueBrush = task.completed ? brushDisabled
                                : task.overdue ? brushAccent
                                               : brushSecondary;
-        drawText(
-            rt, task.title, fmtSource,
-            D2D1::RectF(row.left + 38.0f, row.top + 3.0f, row.right - 96.0f, row.bottom - 3.0f),
-            titleBrush);
-        drawText(
-            rt, task.dueText, fmtTimeRight,
-            D2D1::RectF(row.right - 92.0f, row.top + 3.0f, row.right - 8.0f, row.bottom - 3.0f),
-            dueBrush);
+        float dueWidth = 0.0f;
+        float dueHeight = 0.0f;
+        IDWriteTextLayout* dueLayout = nullptr;
+        if (!task.dueText.empty()) {
+            media_popup_paint::createMeasuredTextLayout(
+                context.factory, task.dueText, fmtTimeRight, row.bottom - row.top, &dueLayout,
+                dueWidth, dueHeight);
+            dueWidth += kIdleTaskDueSlackDip;
+        }
+        // 日期按实际文字宽度靠右，标题用到日期左侧，不再固定空出一大段。
+        const float dueReserve = task.dueText.empty() ? 8.0f : dueWidth + 16.0f;
+        const D2D1_RECT_F titleRect =
+            D2D1::RectF(row.left + 38.0f, row.top, row.right - dueReserve, row.bottom);
+        // 静止和滚动都用同一套文字布局，避免悬停开始滚动时从 DrawText 换成
+        // DrawTextLayout，看起来闪一下。
+        IDWriteTextLayout* titleLayout = nullptr;
+        float titleWidth = 0.0f;
+        float titleHeight = 0.0f;
+        if (media_popup_paint::createMeasuredTextLayout(
+                context.factory, task.title, fmtSource, titleRect.bottom - titleRect.top,
+                &titleLayout, titleWidth, titleHeight)) {
+            const bool overflow = titleWidth > titleRect.right - titleRect.left;
+            const float offset =
+                overflow && hovered ? context.idle.idleTaskTitleScrollOffset : 0.0f;
+            const bool dualCopy =
+                overflow && hovered && context.idle.idleTaskTitleScrollDualCopy;
+            drawScrollingText(context, rt, titleLayout, titleWidth, titleHeight, titleRect, offset,
+                              dualCopy, titleBrush, true);
+            titleLayout->Release();
+        } else {
+            drawText(rt, task.title, fmtSource, titleRect, titleBrush);
+        }
+        if (dueLayout) {
+            const float textWidth = std::max(0.0f, dueWidth - kIdleTaskDueSlackDip);
+            const float dueY =
+                row.top + std::max(0.0f, (kIdleTaskRowHeightDip - dueHeight) * 0.5f);
+            rt->DrawTextLayout(D2D1::Point2F(row.right - 8.0f - textWidth, dueY), dueLayout,
+                               dueBrush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
+            dueLayout->Release();
+            dueLayout = nullptr;
+        }
     }
 }
 

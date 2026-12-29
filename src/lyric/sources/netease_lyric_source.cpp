@@ -148,7 +148,8 @@ std::vector<LyricLine> parseYrc(std::string content) {
 }
 
 bool searchNeteaseSongs(CURL* curl, const std::wstring& query, int maxN,
-                        std::vector<NeteaseSong>& out, const LyricRequest* request) {
+                        std::vector<NeteaseSong>& out, const LyricRequest* request,
+                        const std::atomic<bool>* cancel, long timeoutMs) {
     out.clear();
     const std::string keyword = toUtf8(query);
     char* esc = curl_easy_escape(curl, keyword.c_str(), static_cast<int>(keyword.size()));
@@ -159,7 +160,8 @@ bool searchNeteaseSongs(CURL* curl, const std::wstring& query, int maxN,
         curl_free(esc);
 
     std::string body;
-    if (!httpGet(curl, url, "https://music.163.com/", body, request))
+    if (!httpGet(curl, url, "https://music.163.com/", body, request, nullptr, nullptr, cancel,
+                 timeoutMs))
         return false;
     try {
         auto root = nlohmann::json::parse(body, nullptr, false);
@@ -211,7 +213,8 @@ bool searchNeteaseSongs(CURL* curl, const std::wstring& query, int maxN,
 }
 
 bool downloadNeteaseLyric(CURL* curl, const std::wstring& songId,
-                          std::vector<LyricLine>& out, const LyricRequest* request) {
+                          std::vector<LyricLine>& out, const LyricRequest* request,
+                          const std::atomic<bool>* cancel, long timeoutMs) {
     if (songId.empty())
         return false;
 
@@ -219,7 +222,8 @@ bool downloadNeteaseLyric(CURL* curl, const std::wstring& songId,
     const std::string id = toUtf8(songId);
     const std::string url = "https://music.163.com/api/song/lyric?id=" + id +
                             "&lv=1&kv=1&tv=1&yv=1&ytv=1&rv=1&yrv=1";
-    if (!httpGet(curl, url, "https://music.163.com/", body, request))
+    if (!httpGet(curl, url, "https://music.163.com/", body, request, nullptr, nullptr, cancel,
+                 timeoutMs))
         return false;
 
     auto root = nlohmann::json::parse(body, nullptr, false);
@@ -266,38 +270,43 @@ bool downloadNeteaseLyric(CURL* curl, const std::wstring& songId,
 
 bool fetchNeteaseByMetadata(CURL* curl, const MatchQuery& query,
                             std::vector<LyricLine>& out, const LyricRequest& request,
-                            SongInfo& info) {
+                            SongInfo& info, const std::atomic<bool>* cancel, long timeoutMs,
+                            int* matchedScoreOut) {
+    if (matchedScoreOut)
+        *matchedScoreOut = 0;
+    const PreparedMatchQuery prepared = prepareMatchQuery(query);
     std::unordered_set<std::wstring> searched;
     std::unordered_set<std::string> attempted;
     for (const auto& variant : buildSearchVariants(query)) {
-        if (request.cancelled())
+        if (request.cancelled() || (cancel && cancel->load()))
             return false;
         const auto keyword = makeSearchQuery(variant);
         if (!searched.insert(keyword).second)
             continue;
         std::vector<NeteaseSong> songs;
-        if (!searchNeteaseSongs(curl, keyword, 5, songs, &request))
+        if (!searchNeteaseSongs(curl, keyword, 5, songs, &request, cancel, timeoutMs))
             return false;
         std::vector<std::pair<int, const NeteaseSong*>> ranked;
         for (const auto& song : songs) {
-            const int score = scoreCandidate(query, song.name, song.singer, song.durationMs);
+            const int score = scoreCandidate(prepared, song.name, song.singer, song.durationMs);
             if (score >= kScoreThreshold && !attempted.contains(song.id))
                 ranked.emplace_back(score, &song);
         }
         std::stable_sort(ranked.begin(), ranked.end(),
                          [](const auto& left, const auto& right) { return left.first > right.first; });
         for (const auto& [score, song] : ranked) {
-            (void)score;
-            if (request.cancelled())
+            if (request.cancelled() || (cancel && cancel->load()))
                 return false;
             if (!attempted.insert(song->id).second)
                 continue;
-            if (downloadNeteaseLyric(curl, toWide(song->id), out, &request)) {
+            if (downloadNeteaseLyric(curl, toWide(song->id), out, &request, cancel, timeoutMs)) {
                 info.matchedTitle = song->name;
                 info.matchedArtist = song->singer;
                 info.matchedDurationMs = song->durationMs;
-                runtime_log::writef(L"[lyric][source=netease] matched songid=%S lines=%zu",
-                                    song->id.c_str(), out.size());
+                if (matchedScoreOut)
+                    *matchedScoreOut = score;
+                runtime_log::writef(L"[lyric][source=netease] matched songid=%S score=%d lines=%zu",
+                                    song->id.c_str(), score, out.size());
                 return true;
             }
         }

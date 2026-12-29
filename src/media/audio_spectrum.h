@@ -2,11 +2,26 @@
 
 #include "media/audio_target.h"
 
+#include <windows.h>
+
 #include <array>
 #include <atomic>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
+
+struct AudioSpectrumDiagnostics {
+    std::wstring targetDescription;
+    DWORD attachedPid = 0;
+    std::wstring attachedExe;
+    std::wstring attachSource;
+    bool audioActive = false;
+    std::wstring lastErrorStage;
+    HRESULT lastErrorHr = S_OK;
+    uint64_t noDataRebuildCount = 0;
+};
 
 // 播放器音频频谱：WASAPI 进程级回环捕获（目标进程树）+ FFT 分频段。
 // start() 后捕获线程自动寻找目标播放器进程；播放器未运行 / 暂停 / 退出时频段自动回落为零。
@@ -32,14 +47,15 @@ public:
     void requestReconnect();
 
     std::array<float, kBandCount> bands() const;
+    AudioSpectrumDiagnostics diagnostics() const;
 
 private:
-    void run(); // 捕获线程主循环：找进程 -> 捕获 -> 出错/退出后重试
+    struct SessionState;
+    static void runSession(const std::shared_ptr<SessionState>& state); // 捕获线程主循环：找进程 -> 捕获 -> 出错/退出后重试
 
     std::thread thread_;
-    std::atomic<bool> stop_{false};
-    std::atomic<bool> reconnectRequested_{false};
-    std::array<std::atomic<float>, kBandCount> bands_{};
-    mutable std::mutex targetMutex_;
+    mutable std::mutex stateMutex_;
+    std::shared_ptr<SessionState> state_;
     AudioSessionTarget target_{{L"QQMusic.exe"}, {}};
+    AudioSpectrumDiagnostics lastDiag_;
 };

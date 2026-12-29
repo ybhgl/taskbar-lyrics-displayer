@@ -1,5 +1,6 @@
 #pragma once
 
+#include "lyric/ai_request_scheduler.h"
 #include "lyric/ai_secondary_types.h"
 #include "lyric/lyric_types.h"
 
@@ -65,20 +66,21 @@ bool saveApiKey(const std::wstring& apiKey);
 
 } // namespace ai_secondary
 
-// 每个请求独立线程执行；结果在工作线程回调，调用方负责投递回拥有线程。
+// 通过共享或内置调度器异步执行；结果在工作线程回调，调用方负责投递回拥有线程。
 class AiSecondaryLyricProvider {
 public:
     using ResultCallback = std::function<void(AiSecondaryResult)>;
     using ConnectionCallback = std::function<void(AiConnectionResult)>;
     using ModelListCallback = std::function<void(AiModelListResult)>;
 
-    AiSecondaryLyricProvider();
+    explicit AiSecondaryLyricProvider(AiRequestScheduler* scheduler = nullptr);
     ~AiSecondaryLyricProvider();
 
     AiSecondaryLyricProvider(const AiSecondaryLyricProvider&) = delete;
     AiSecondaryLyricProvider& operator=(const AiSecondaryLyricProvider&) = delete;
 
-    uint64_t requestAsync(AiSecondaryRequest request, ResultCallback cb);
+    uint64_t requestAsync(AiSecondaryRequest request, ResultCallback cb,
+                          AiRequestPriority priority = AiRequestPriority::Normal);
     void cancelRequest(uint64_t id);
     void testConnectionAsync(AiServiceConfig service, ConnectionCallback cb);
     void listModelsAsync(AiServiceConfig service, ModelListCallback cb);

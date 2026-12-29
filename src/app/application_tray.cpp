@@ -3,7 +3,14 @@
 #include "settings/display_rules.h"
 #include "ui/settings/ids.h"
 #include "ui/taskbar/placement.h"
+#include <cstring>
 namespace lyrics_app {
+namespace {
+constexpr GUID kGuidConsoleDisplayState{
+    0x6fe69556, 0x704a, 0x47a0, {0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}};
+constexpr GUID kGuidPowerSavingStatus{
+    0xe00958c0, 0xc213, 0x4ace, {0xac, 0x77, 0xfe, 0xcc, 0xed, 0x2e, 0xee, 0xa5}};
+} // namespace
 
 // 辅助歌词菜单：翻译、罗马音各自分为「接口提供」与「AI 生成」两组，勾选项为正在生成或当前显示的版本；
 // 选择任一版本即显示该类辅助歌词。接口未提供且正文没有外文时不显示该类入口。
@@ -132,16 +139,147 @@ bool App::createTrayWindow(HINSTANCE inst) {
     idle_.setTimerWindow(trayHwnd);
     playback_.setTimerWindow(trayHwnd);
     taskbarCreatedMsg_ = RegisterWindowMessageW(L"TaskbarCreated");
+    registerPowerAndSessionNotifications(trayHwnd);
     updateTrayIcon();
     SetTimer(trayHwnd, kTimerIdleQuote, kIdleQuoteCheckMs, nullptr);
     updateFullscreenCheckTimer();
     return true;
 }
 
+void App::registerPowerAndSessionNotifications(HWND hwnd) {
+    if (!hwnd)
+        return;
+    SYSTEM_POWER_STATUS powerStatus{};
+    if (GetSystemPowerStatus(&powerStatus))
+        powerSavingActive_ = powerStatus.SystemStatusFlag == 1;
+    displayStatePowerNotify_ = RegisterPowerSettingNotification(
+        hwnd, &kGuidConsoleDisplayState, DEVICE_NOTIFY_WINDOW_HANDLE);
+    powerSavingNotify_ = RegisterPowerSettingNotification(
+        hwnd, &kGuidPowerSavingStatus, DEVICE_NOTIFY_WINDOW_HANDLE);
+    sessionNotificationRegistered_ =
+        WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) != FALSE;
+}
+
+void App::unregisterPowerAndSessionNotifications(HWND hwnd) {
+    if (displayStatePowerNotify_) {
+        UnregisterPowerSettingNotification(displayStatePowerNotify_);
+        displayStatePowerNotify_ = nullptr;
+    }
+    if (powerSavingNotify_) {
+        UnregisterPowerSettingNotification(powerSavingNotify_);
+        powerSavingNotify_ = nullptr;
+    }
+    if (sessionNotificationRegistered_ && hwnd)
+        WTSUnRegisterSessionNotification(hwnd);
+    sessionNotificationRegistered_ = false;
+}
+
+void App::syncDisplaySuspensionState(const wchar_t* reason) {
+    if (shutdownRequested_)
+        return;
+    const bool nextSuspended =
+        sessionLocked_ || sessionDisconnected_ || monitorOff_ || systemSuspended_;
+    if (displaySuspended_ == nextSuspended)
+        return;
+    displaySuspended_ = nextSuspended;
+    runtime_log::writef(
+        L"[power] display-suspend=%s reason=%s (lock=%d disconnect=%d monitorOff=%d suspend=%d)",
+        displaySuspended_ ? L"on" : L"off", reason ? reason : L"unknown", sessionLocked_ ? 1 : 0,
+        sessionDisconnected_ ? 1 : 0, monitorOff_ ? 1 : 0, systemSuspended_ ? 1 : 0);
+    if (displaySuspended_) {
+        cancelSongToastCoverWait();
+        if (songToast_)
+            songToast_->hideImmediate();
+        updateFullscreenCheckTimer();
+        syncSpectrumWithMode();
+        forEachHost([](TaskbarHost* host) { host->setDisplaySuspended(true); });
+        uiHangWatchdog_.setPaused(true);
+        return;
+    }
+    uiHangWatchdog_.setPaused(false);
+    updateFullscreenCheckTimer();
+    syncFullscreenRenderMode();
+    const SmtcSnapshot resumeSnap = monitor.snapshot();
+    forEachHost([&](TaskbarHost* host) {
+        host->setDisplaySuspended(false);
+        if (effectiveRenderModeForHost(host) != RenderMode::Stopped)
+            applyPresentationFrameToHost(host, resumeSnap);
+    });
+    syncSpectrumWithMode();
+}
+
+void App::applyPowerSavingState(bool active, const wchar_t* reason) {
+    if (shutdownRequested_ || powerSavingActive_ == active)
+        return;
+    powerSavingActive_ = active;
+    runtime_log::writef(L"[power] energy-saver=%s reason=%s",
+                        powerSavingActive_ ? L"on" : L"off", reason ? reason : L"unknown");
+    forEachHost([active](TaskbarHost* host) { host->setPowerSaving(active); });
+}
+
+void App::handlePowerBroadcast(WPARAM wp, LPARAM lp) {
+    if (wp == PBT_APMSUSPEND) {
+        systemSuspended_ = true;
+        syncDisplaySuspensionState(L"system-suspend");
+        return;
+    }
+    if (wp == PBT_APMRESUMEAUTOMATIC || wp == PBT_APMRESUMESUSPEND) {
+        if (wp == PBT_APMRESUMEAUTOMATIC && startupUpdateCheck_)
+            startupUpdateCheck_->onSystemResume();
+        systemSuspended_ = false;
+        syncDisplaySuspensionState(wp == PBT_APMRESUMESUSPEND ? L"system-resume-user"
+                                                              : L"system-resume");
+        return;
+    }
+    if (wp != PBT_POWERSETTINGCHANGE || !lp)
+        return;
+    const auto* setting = reinterpret_cast<const POWERBROADCAST_SETTING*>(lp);
+    if (setting->DataLength < sizeof(DWORD))
+        return;
+    DWORD value = 0;
+    std::memcpy(&value, setting->Data, sizeof(value));
+    if (IsEqualGUID(setting->PowerSetting, kGuidConsoleDisplayState)) {
+        // PowerMonitorOff(0) 时挂起；PowerMonitorOn(1) 与 PowerMonitorDim(2) 仍可见，不挂起。
+        const bool off = value == 0;
+        if (monitorOff_ != off) {
+            monitorOff_ = off;
+            syncDisplaySuspensionState(off ? L"monitor-off" : L"monitor-on");
+        }
+    } else if (IsEqualGUID(setting->PowerSetting, kGuidPowerSavingStatus)) {
+        applyPowerSavingState(value != 0, L"power-setting");
+    }
+}
+
+void App::handleSessionChange(WPARAM wp) {
+    switch (wp) {
+    case WTS_SESSION_LOCK:
+        sessionLocked_ = true;
+        syncDisplaySuspensionState(L"session-lock");
+        break;
+    case WTS_SESSION_UNLOCK:
+        sessionLocked_ = false;
+        syncDisplaySuspensionState(L"session-unlock");
+        break;
+    case WTS_CONSOLE_DISCONNECT:
+    case WTS_REMOTE_DISCONNECT:
+        sessionDisconnected_ = true;
+        syncDisplaySuspensionState(L"session-disconnect");
+        break;
+    case WTS_CONSOLE_CONNECT:
+    case WTS_REMOTE_CONNECT:
+        sessionDisconnected_ = false;
+        syncDisplaySuspensionState(L"session-connect");
+        break;
+    default:
+        break;
+    }
+}
+
 void App::destroyTray() {
     if (trayHwnd) {
         HWND hwnd = trayHwnd;
         trayHwnd = nullptr;
+        unregisterPowerAndSessionNotifications(hwnd);
         KillTimer(hwnd, kTimerIdleQuote);
         KillTimer(hwnd, kTimerTickTickStartupRetry);
         KillTimer(hwnd, kTimerTaskbarAutoRestore);
@@ -150,6 +288,7 @@ void App::destroyTray() {
         KillTimer(hwnd, kTimerFullscreenCheck);
         KillTimer(hwnd, kTimerAutoUpdateCheck);
         KillTimer(hwnd, kTimerKugouPluginRemove);
+        KillTimer(hwnd, kTimerCacheStartupEvict);
         taskbarAutoRestorePending_ = false;
         idle_.resetTickTickStartupRetry();
         idle_.setTimerWindow(nullptr);
@@ -168,7 +307,7 @@ void App::destroyTray() {
 }
 
 void App::updateTrayIcon() {
-    if (!trayHwnd)
+    if (!trayHwnd || shutdownRequested_)
         return;
     NOTIFYICONDATAW nid{};
     nid.cbSize = sizeof(nid);
@@ -909,10 +1048,17 @@ LRESULT CALLBACK App::trayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         app->onKugouTimelinePluginRemoveTimer();
         return 0;
     }
-    if (msg == WM_POWERBROADCAST && wp == PBT_APMRESUMEAUTOMATIC) {
-        if (app->startupUpdateCheck_)
-            app->startupUpdateCheck_->onSystemResume();
+    if (msg == WM_TIMER && wp == kTimerCacheStartupEvict) {
+        app->onCacheStartupEvictTimer();
+        return 0;
+    }
+    if (msg == WM_POWERBROADCAST) {
+        app->handlePowerBroadcast(wp, lp);
         return TRUE;
+    }
+    if (msg == WM_WTSSESSION_CHANGE) {
+        app->handleSessionChange(wp);
+        return 0;
     }
     if (msg == kMsgDialogClosed) {
         app->onDialogClosed(static_cast<DialogKind>(wp));

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <windows.h>
+#include <chrono>
 #include <condition_variable>
 #include <functional>
 #include <mutex>
@@ -30,6 +31,10 @@ public:
     UiHangWatchdog& operator=(const UiHangWatchdog&) = delete;
 
     bool start(std::function<void(const UiHangInfo&)> onHang);
+    void setPaused(bool paused);
+    // 退出流程启动后设置总超时：若主线程清理阻塞超过 timeout，则在看门狗线程触发回调兜底终止。
+    void armShutdownTimeout(std::chrono::milliseconds timeout,
+                            std::function<void(ULONGLONG)> onTimeout);
     void stop();
 
 private:
@@ -38,8 +43,13 @@ private:
     std::mutex mutex_;
     std::condition_variable wake_;
     bool stopping_ = false;
+    bool paused_ = false;
+    bool shutdownArmed_ = false;
+    ULONGLONG shutdownStartedMs_ = 0;
+    ULONGLONG shutdownTimeoutMs_ = 0;
     std::thread worker_;
     std::function<void(const UiHangInfo&)> onHang_;
+    std::function<void(ULONGLONG)> onShutdownTimeout_;
 };
 
 } // namespace ui_watchdog

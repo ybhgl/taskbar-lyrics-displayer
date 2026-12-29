@@ -12,7 +12,7 @@
   <link rel="icon" type="image/png" href="assets/img/logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="assets/css/style.css">
   <link rel="stylesheet" href="assets/css/showcase.css">
   <link rel="stylesheet" href="assets/css/pet.css">
@@ -34,20 +34,19 @@
   <header class="site-header" id="siteHeader">
     <div class="container header-inner">
       <a class="brand" href="index.html">
-        <img src="assets/img/logo.png" alt="logo" width="28" height="28">
+        <img src="assets/img/logo.png" alt="logo" width="26" height="26">
         <span>Windows 任务栏歌词</span>
       </a>
-      <nav class="nav">
+      <nav class="nav" aria-label="网站导航">
         <a href="index.html">首页</a>
         <a href="showcase.html" aria-current="page">截图与示例</a>
-        <a href="index.html#quickstart">快速开始</a>
         <a href="docs.html">文档中心</a>
         <a href="releases.html">更新日志</a>
         <a href="feedback.html">意见反馈</a>
+        <span class="nav-sep" aria-hidden="true"></span>
         <a class="nav-github" href="https://github.com/ybhgl/taskbar-lyrics-displayer" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
-
       </nav>
-<button class="theme-toggle" id="themeToggle" type="button" aria-label="切换主题模式" title="切换主题模式">
+      <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换主题模式" title="切换主题模式">
         <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
         </svg>
@@ -69,105 +68,387 @@
   </header>
 
   <main id="top">
-    <!-- 实际软件截图与按需播放的录屏；发布素材独立于视频制作工程。 -->
-    <section class="showcase" id="showcase" aria-labelledby="showcaseTitle">
+    <!-- 顶部导览页头 -->
+    <section class="showcase-hero" aria-labelledby="showcaseTitle">
       <div class="container">
-        <div class="showcase-heading">
+        <div class="showcase-hero-copy">
           <h1 id="showcaseTitle">软件截图与动态示例</h1>
-          <p>从任务栏的一句歌词，到顺手展开的控制卡片，看看软件的实际界面与操作。</p>
-        </div>
-
-        <div class="showcase-subheading">
-          <h2>软件截图</h2>
-          <span>选择场景，点击图片放大</span>
-        </div>
-        <div class="showcase-options" role="group" aria-label="选择软件截图">
-          <button type="button" aria-pressed="true" data-screen="desktop.png" data-detail="taskbar.png" data-title="日常桌面" data-description="QQ 音乐窗口是正在使用的播放器，底部任务栏中的封面、歌词与频谱才是任务栏歌词。">日常桌面</button>
-          <button type="button" aria-pressed="false" data-screen="immersive.png" data-title="沉浸模式" data-description="歌词与控制区域融入任务栏，让桌面保持完整。">沉浸模式</button>
-          <button type="button" aria-pressed="false" data-screen="dock-top.png" data-title="顶部 Dock" data-description="在屏幕顶部独立放置歌词、频谱与资源监视。">顶部 Dock</button>
-          <button type="button" aria-pressed="false" data-screen="dock-bottom.png" data-title="底部 Dock" data-description="把独立的音乐工作区放在屏幕底部。">底部 Dock</button>
-          <button type="button" aria-pressed="false" data-screen="media-card.png" data-title="媒体卡片" data-description="展开卡片查看封面、点击进度条跳转进度与使用播放控制，还有伴听宠物陪伴。">媒体卡片</button>
-          <button type="button" aria-pressed="false" data-screen="idle.png" data-title="每日一言与今日任务" data-description="没有播放音乐时，展开每日一言与滴答清单今日任务。">空闲卡片</button>
-          <button type="button" aria-pressed="false" data-screen="settings-display.png" data-title="显示设置" data-description="分别设置任务栏与悬浮窗口的主题，选择字体和封面样式。">显示设置</button>
-          <button type="button" aria-pressed="false" data-screen="settings-spectrum.png" data-title="频谱设置" data-description="选择频谱样式、颜色与特效，搭配自己的桌面。">频谱设置</button>
-          <button type="button" aria-pressed="false" data-screen="settings-lyrics.png" data-title="歌词设置" data-description="调整双行歌词、辅助歌词与逐字特效。">歌词设置</button>
-        </div>
-        <figure class="showcase-gallery">
-          <a class="showcase-screen" id="screenshotLink" href="assets/media/desktop.png" target="_blank" rel="noopener" aria-label="放大查看日常桌面截图">
-            <img id="screenshotImage" src="assets/media/desktop.png" alt="日常桌面：QQ 音乐播放器下方的 Windows 任务栏显示歌词与频谱" width="2560" height="1440" loading="lazy" decoding="async">
-            <span class="showcase-enlarge" aria-hidden="true">放大查看</span>
-          </a>
-          <div class="showcase-detail" id="taskbarDetail">
-            <span>任务栏细节</span>
-            <img src="assets/media/taskbar.png" alt="任务栏歌词特写：专辑封面、歌曲信息、双行歌词、音频频谱与资源监视" width="744" height="52" loading="lazy" decoding="async">
+          <p>从任务栏的一句歌词，到顺手展开的控制卡片与设置面板，全部采用真实软件截图与实机录屏。</p>
+          <div class="showcase-jump" role="navigation" aria-label="页面区块跳转">
+            <a class="jump-pill" href="#screenshots">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><circle cx="9" cy="10" r="1.5"/><path d="m21 16-5-5-6 6-2-2-5 5"/></svg>
+              <span>软件截图</span>
+              <span class="jump-count">9</span>
+            </a>
+            <a class="jump-pill" href="#demos">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="6 4 20 12 6 20 6 4"/></svg>
+              <span>动态示例</span>
+              <span class="jump-count">9</span>
+            </a>
           </div>
-          <figcaption class="showcase-caption" aria-live="polite" aria-atomic="true">
-            <strong id="screenshotTitle">日常桌面</strong>
-            <p id="screenshotDescription">QQ 音乐窗口是正在使用的播放器，底部任务栏中的封面、歌词与频谱才是任务栏歌词。</p>
-          </figcaption>
-        </figure>
-
-        <div class="showcase-subheading showcase-demo-heading">
-          <h2>动态示例</h2>
-          <span>手动播放，视频均为静音</span>
         </div>
-        <div class="showcase-options" role="group" aria-label="选择功能录屏">
-          <button type="button" data-demo="lyrics" aria-pressed="true">逐字与双行歌词</button>
-          <button type="button" data-demo="translation" aria-pressed="false">翻译</button>
-          <button type="button" data-demo="romanization" aria-pressed="false">罗马音</button>
-          <button type="button" data-demo="stardust" aria-pressed="false">星尘跟唱</button>
-          <button type="button" data-demo="underline" aria-pressed="false">笔触下划线</button>
-          <button type="button" data-demo="media" aria-pressed="false">媒体控制</button>
-          <button type="button" data-demo="search" aria-pressed="false">手动搜索</button>
-          <button type="button" data-demo="positioning" aria-pressed="false">拖动与避让</button>
-          <button type="button" data-demo="immersive" aria-pressed="false">沉浸模式交互</button>
-        </div>
-        <figure class="showcase-player">
-          <div class="showcase-video-stage">
-            <video id="demoVideo" muted playsinline preload="metadata" src="assets/media/lyrics.mp4" aria-label="逐字与双行歌词功能录屏" aria-describedby="demoDescription"></video>
-          </div>
-          <div class="showcase-controls">
-            <button type="button" id="demoPlay" aria-controls="demoVideo" aria-label="播放示例" title="播放示例" data-state="paused">
-              <svg class="demo-icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9 5.5a1 1 0 0 1 1.5-.86l9 5.5a1 1 0 0 1 0 1.72l-9 5.5A1 1 0 0 1 9 16.5z"/></svg>
-              <svg class="demo-icon-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
-              <svg class="demo-icon-replay" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 6M4 4v6h6"/></svg>
-            </button>
-            <label class="sr-only" for="demoProgress">录屏播放进度</label>
-            <input id="demoProgress" type="range" min="0" max="100" step="0.1" value="0" disabled aria-valuetext="尚未播放">
-            <span id="demoTime">0:00</span>
-          </div>
-          <figcaption class="showcase-caption">
-            <strong id="demoTitle">逐字与双行歌词</strong>
-            <p id="demoDescription">看唱词逐字亮起，长句自然滚动，下一句提前出现在熟悉的位置。</p>
-          </figcaption>
-          <p class="showcase-status" id="demoStatus" role="status"></p>
-        </figure>
-        <p class="showcase-note">截图与录屏效果仅供参考，请以实际产品效果为准。字体、颜色与特效可在设置中调整。</p>
-        <noscript><p class="showcase-note">启用 JavaScript 可切换截图与录屏。也可以直接<a href="assets/media/desktop.png">查看桌面截图</a>或<a href="assets/media/lyrics.mp4">打开歌词演示</a>。</p></noscript>
       </div>
     </section>
 
+    <!-- 第一部分：分层软件截图画廊 -->
+    <section class="showcase-section" id="screenshots" aria-labelledby="screenshotsHeading">
+      <div class="container">
+        <div class="showcase-section-head">
+          <div>
+            <h2 id="screenshotsHeading">软件截图</h2>
+            <p>按使用场景分组展示，点击任意画面即可放大查看原图并连续翻页。</p>
+          </div>
+          <span class="showcase-hint">支持键盘 ← / → 翻页</span>
+        </div>
+
+        <!-- 分组一：桌面与任务栏形态 -->
+        <div class="gallery-group">
+          <div class="gallery-group-head">
+            <h3>桌面与任务栏形态</h3>
+            <span>内嵌任务栏、沉浸控制中心与独立 Dock 工作区</span>
+          </div>
+
+          <!-- 主视觉大卡：日常桌面 + 任务栏特写 -->
+          <figure class="gallery-card gallery-card-featured">
+            <a class="gallery-media gallery-media-16x9" href="assets/media/desktop.png" data-lightbox-item data-title="日常桌面" data-description="QQ 音乐窗口是正在使用的播放器，底部任务栏中的封面、歌词与频谱才是任务栏歌词。" aria-label="放大查看日常桌面截图">
+              <img src="assets/media/desktop.png" alt="日常桌面：QQ 音乐播放器下方的 Windows 任务栏显示歌词与频谱" width="2560" height="1440" decoding="async">
+              <span class="gallery-zoom" aria-hidden="true">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                <span>放大查看</span>
+              </span>
+            </a>
+            <div class="gallery-detail">
+              <div class="gallery-detail-meta">
+                <span class="gallery-detail-label">任务栏局部特写</span>
+                <span class="gallery-detail-tip">专辑封面 · 歌曲信息 · 双行逐字歌词 · 音频频谱 · 资源监视</span>
+              </div>
+              <a class="gallery-detail-strip" href="assets/media/taskbar.png" data-lightbox-solo data-title="任务栏局部特写" data-description="清晰查看内嵌任务栏中的专辑封面、歌曲信息、双行歌词、音频频谱与系统资源监视。" aria-label="放大查看任务栏局部特写">
+                <img src="assets/media/taskbar.png" alt="任务栏歌词特写：专辑封面、歌曲信息、双行歌词、音频频谱与资源监视" width="745" height="52" loading="lazy" decoding="async">
+              </a>
+            </div>
+            <figcaption class="gallery-caption">
+              <strong>日常桌面（内嵌任务栏模式）</strong>
+              <p>QQ 音乐窗口是正在使用的播放器，底部任务栏中的封面、歌词与频谱才是任务栏歌词。</p>
+            </figcaption>
+          </figure>
+
+          <!-- 三列形态卡片 -->
+          <div class="gallery-grid gallery-grid-3">
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-16x9" href="assets/media/immersive.png" data-lightbox-item data-title="沉浸模式" data-description="歌词与控制区域融入任务栏，鼠标移开后淡出控件，让桌面保持完整。" aria-label="放大查看沉浸模式截图">
+                <img src="assets/media/immersive.png" alt="沉浸模式：歌词与控制区域融入整条任务栏" width="2560" height="1440" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>沉浸模式</strong>
+                <p>歌词与控制区域融入任务栏，让桌面保持完整。</p>
+              </figcaption>
+            </figure>
+
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-16x9" href="assets/media/dock-top.png" data-lightbox-item data-title="顶部 Dock" data-description="通过 Windows AppBar 在屏幕顶部独立放置歌词、频谱与资源监视，不被最大化窗口遮挡。" aria-label="放大查看顶部 Dock 截图">
+                <img src="assets/media/dock-top.png" alt="顶部 Dock 模式：屏幕顶部的独立歌词、频谱与资源监视栏" width="2560" height="1440" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>顶部 Dock</strong>
+                <p>在屏幕顶部独立放置歌词、频谱与资源监视。</p>
+              </figcaption>
+            </figure>
+
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-16x9" href="assets/media/dock-bottom.png" data-lightbox-item data-title="底部 Dock" data-description="把独立的音乐工作区停靠在屏幕底部，支持多显示器各自独立选择形态。" aria-label="放大查看底部 Dock 截图">
+                <img src="assets/media/dock-bottom.png" alt="底部 Dock 模式：屏幕底部的独立歌词与资源监视栏" width="2560" height="1440" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>底部 Dock</strong>
+                <p>把独立的音乐工作区放在屏幕底部。</p>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <!-- 分组二：交互浮窗 -->
+        <div class="gallery-group">
+          <div class="gallery-group-head">
+            <h3>交互浮窗</h3>
+            <span>磨砂玻璃媒体控制卡片与空闲日常入口</span>
+          </div>
+
+          <div class="gallery-grid gallery-grid-2">
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-float" href="assets/media/media-card.png" data-lightbox-item data-title="媒体卡片" data-description="展开卡片查看封面、歌词列表、点击进度条跳转进度与使用播放控制。" aria-label="放大查看媒体卡片截图">
+                <img src="assets/media/media-card.png" alt="媒体卡片：专辑封面、播放进度条、伴听宠物与播放控制按钮" width="479" height="258" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>媒体卡片</strong>
+                <p>展开卡片查看封面、歌词列表、点击进度条跳转进度与使用播放控制。</p>
+              </figcaption>
+            </figure>
+
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-float" href="assets/media/idle.png" data-lightbox-item data-title="每日一言与今日任务" data-description="没有播放音乐时，展开每日一言、常用应用快捷启动与滴答清单今日任务。" aria-label="放大查看空闲卡片截图">
+                <img src="assets/media/idle.png" alt="空闲卡片：每日一言文案与滴答清单今日任务勾选列表" width="480" height="261" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>每日一言与今日任务</strong>
+                <p>没有播放音乐时，展开每日一言与滴答清单今日任务。</p>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+
+        <!-- 分组三：设置界面 -->
+        <div class="gallery-group">
+          <div class="gallery-group-head">
+            <h3>设置界面</h3>
+            <span>原生 Windows 11 Mica 材质设置窗口，调整即时生效</span>
+          </div>
+
+          <div class="gallery-grid gallery-grid-3">
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-window" href="assets/media/settings-display.png" data-lightbox-item data-title="显示设置" data-description="分别设置任务栏与悬浮窗口的主题，选择字体和封面样式。" aria-label="放大查看显示设置截图">
+                <img src="assets/media/settings-display.png" alt="显示设置页面：主题、字体、歌曲信息与专辑封面样式配置" width="1237" height="937" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>显示设置</strong>
+                <p>分别设置任务栏与悬浮窗口的主题，选择字体和封面样式。</p>
+              </figcaption>
+            </figure>
+
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-window" href="assets/media/settings-spectrum.png" data-lightbox-item data-title="频谱设置" data-description="选择频谱样式、颜色与特效，搭配自己的桌面。" aria-label="放大查看频谱设置截图">
+                <img src="assets/media/settings-spectrum.png" alt="频谱设置页面：样式、色彩模式与梦幻波浪特效配置" width="1237" height="937" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>频谱设置</strong>
+                <p>选择频谱样式、颜色与特效，搭配自己的桌面。</p>
+              </figcaption>
+            </figure>
+
+            <figure class="gallery-card">
+              <a class="gallery-media gallery-media-window" href="assets/media/settings-lyrics.png" data-lightbox-item data-title="歌词设置" data-description="调整双行歌词、辅助歌词、长间奏指示器与逐字特效。" aria-label="放大查看歌词设置截图">
+                <img src="assets/media/settings-lyrics.png" alt="歌词设置页面：双行显示、翻译罗马音、间奏指示与逐字特效配置" width="1237" height="937" loading="lazy" decoding="async">
+                <span class="gallery-zoom" aria-hidden="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m21 21-4.35-4.35M11 8v6M8 11h6"/></svg>
+                  <span>放大查看</span>
+                </span>
+              </a>
+              <figcaption class="gallery-caption">
+                <strong>歌词设置</strong>
+                <p>调整双行歌词、辅助歌词、长间奏指示器与逐字特效。</p>
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第二部分：影院式动态示例 -->
+    <section class="showcase-section showcase-section-demos" id="demos" aria-labelledby="demosHeading">
+      <div class="container">
+        <div class="showcase-section-head">
+          <div>
+            <h2 id="demosHeading">动态示例</h2>
+            <p>所有录屏均为静音且按需加载，点击画面或播放按钮即可观看，切出视口自动暂停。</p>
+          </div>
+          <span class="showcase-hint">静音实机录屏 · 手动播放</span>
+        </div>
+
+        <div class="cinema-shell">
+          <!-- 左侧：固定比例视频舞台与控制条 -->
+          <figure class="cinema-main">
+            <div class="cinema-stage" id="demoStage" data-strip="true" data-state="paused">
+              <span class="cinema-stage-tag" id="demoStageTag" aria-hidden="true">任务栏局部录屏</span>
+              <div class="cinema-video-frame">
+                <video id="demoVideo" muted playsinline preload="metadata" src="assets/media/lyrics.mp4" aria-label="逐字与双行歌词功能录屏" aria-describedby="demoDescription"></video>
+              </div>
+              <button class="cinema-stage-overlay" id="demoOverlayPlay" type="button" aria-label="播放当前示例">
+                <span class="cinema-overlay-btn" aria-hidden="true">
+                  <svg class="demo-icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8.5 5.5a1 1 0 0 1 1.5-.86l9.5 6a1 1 0 0 1 0 1.72l-9.5 6A1 1 0 0 1 8.5 17.5z"/></svg>
+                  <svg class="demo-icon-replay" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10a8 8 0 1 1 1 6M4 4v6h6"/></svg>
+                </span>
+              </button>
+            </div>
+
+            <div class="cinema-controls">
+              <button type="button" id="demoPlay" aria-controls="demoVideo" aria-label="播放示例" title="播放示例" data-state="paused">
+                <svg class="demo-icon-play" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M9 5.5a1 1 0 0 1 1.5-.86l9.5 5.5a1 1 0 0 1 0 1.72l-9.5 5.5A1 1 0 0 1 9 16.5z"/></svg>
+                <svg class="demo-icon-pause" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>
+                <svg class="demo-icon-replay" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 10a8 8 0 1 1 1 6M4 4v6h6"/></svg>
+              </button>
+              <label class="sr-only" for="demoProgress">录屏播放进度</label>
+              <input id="demoProgress" type="range" min="0" max="100" step="0.1" value="0" disabled aria-valuetext="尚未播放">
+              <span id="demoTime">0:00</span>
+            </div>
+
+            <figcaption class="cinema-info">
+              <div class="cinema-info-top">
+                <strong id="demoTitle">逐字与双行歌词</strong>
+                <span class="cinema-badge" id="demoCategory">歌词与特效</span>
+              </div>
+              <p id="demoDescription">看唱词逐字亮起，长句自然滚动，下一句提前出现在熟悉的位置。</p>
+              <p class="cinema-status" id="demoStatus" role="status"></p>
+            </figcaption>
+          </figure>
+
+          <!-- 右侧：分组播放列表 -->
+          <aside class="cinema-playlist" aria-label="功能录屏列表">
+            <div class="playlist-group">
+              <div class="playlist-group-title">歌词与特效</div>
+              <div class="playlist-items" role="group" aria-label="歌词与特效录屏">
+                <button class="playlist-item" type="button" data-demo="lyrics" aria-pressed="true">
+                  <span class="playlist-index">01</span>
+                  <span class="playlist-text">
+                    <strong>逐字与双行歌词</strong>
+                    <span>平滑逐字推进与下句预览</span>
+                  </span>
+                </button>
+                <button class="playlist-item" type="button" data-demo="translation" aria-pressed="false">
+                  <span class="playlist-index">02</span>
+                  <span class="playlist-text">
+                    <strong>原文与翻译</strong>
+                    <span>外文原文同步显示中文释义</span>
+                  </span>
+                </button>
+                <button class="playlist-item" type="button" data-demo="romanization" aria-pressed="false">
+                  <span class="playlist-index">03</span>
+                  <span class="playlist-text">
+                    <strong>原文与罗马音</strong>
+                    <span>辅助读音标注跟唱更轻松</span>
+                  </span>
+                </button>
+                <button class="playlist-item" type="button" data-demo="stardust" aria-pressed="false">
+                  <span class="playlist-index">04</span>
+                  <span class="playlist-text">
+                    <strong>星尘跟唱</strong>
+                    <span>粒子沿唱词进度轻盈拖尾</span>
+                  </span>
+                </button>
+                <button class="playlist-item" type="button" data-demo="underline" aria-pressed="false">
+                  <span class="playlist-index">05</span>
+                  <span class="playlist-text">
+                    <strong>笔触下划线</strong>
+                    <span>跟随唱词推进的动态底线</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+
+            <div class="playlist-group">
+              <div class="playlist-group-title">交互与模式</div>
+              <div class="playlist-items" role="group" aria-label="交互与模式录屏">
+                <button class="playlist-item" type="button" data-demo="media" aria-pressed="false">
+                  <span class="playlist-index">06</span>
+                  <span class="playlist-text">
+                    <strong>媒体控制</strong>
+                    <span>卡片进度跳转与播放操作</span>
+                  </span>
+                </button>
+                <button class="playlist-item" type="button" data-demo="search" aria-pressed="false">
+                  <span class="playlist-index">07</span>
+                  <span class="playlist-text">
+                    <strong>手动搜索歌词</strong>
+                    <span>跨源候选预览并一键应用</span>
+                  </span>
+                </button>
+                <button class="playlist-item" type="button" data-demo="positioning" aria-pressed="false">
+                  <span class="playlist-index">08</span>
+                  <span class="playlist-text">
+                    <strong>拖动与自动避让</strong>
+                    <span>随任务栏可用空间动态避让</span>
+                  </span>
+                </button>
+                <button class="playlist-item" type="button" data-demo="immersive" aria-pressed="false">
+                  <span class="playlist-index">09</span>
+                  <span class="playlist-text">
+                    <strong>沉浸模式交互</strong>
+                    <span>操控面板与自动淡出让位</span>
+                  </span>
+                </button>
+              </div>
+            </div>
+          </aside>
+        </div>
+
+        <p class="showcase-note">截图与录屏效果仅供参考，请以实际产品效果为准。字体、颜色与特效均可在设置中自由调整。</p>
+        <noscript><p class="showcase-note">启用 JavaScript 可使用灯箱翻页与在线切换录屏。也可以直接<a href="assets/media/desktop.png">查看桌面截图</a>或<a href="assets/media/lyrics.mp4">打开歌词演示</a>。</p></noscript>
+      </div>
+    </section>
+
+    <!-- 截图放大灯箱（支持连续翻页与键盘导航） -->
     <dialog class="showcase-dialog" id="screenshotDialog" aria-labelledby="screenshotDialogTitle">
       <div class="showcase-dialog-bar">
-        <h2 id="screenshotDialogTitle">日常桌面</h2>
-        <form method="dialog"><button type="submit" aria-label="关闭截图">关闭</button></form>
+        <div class="showcase-dialog-heading">
+          <h2 id="screenshotDialogTitle">日常桌面</h2>
+          <span class="showcase-dialog-counter" id="screenshotDialogCounter">1 / 9</span>
+        </div>
+        <div class="showcase-dialog-actions">
+          <a class="dialog-btn" id="screenshotOriginal" href="assets/media/desktop.png" target="_blank" rel="noopener">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><polyline points="15 3 21 3 21 9"/><line x1="10" y1="14" x2="21" y2="3"/></svg>
+            <span>打开原图</span>
+          </a>
+          <form method="dialog">
+            <button class="dialog-btn dialog-btn-icon" type="submit" aria-label="关闭截图" title="关闭（Esc）">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><path d="M18 6 6 18M6 6l12 12"/></svg>
+            </button>
+          </form>
+        </div>
       </div>
-      <img id="screenshotFullImage" alt="">
-      <a id="screenshotOriginal" href="assets/media/desktop.png" target="_blank" rel="noopener">打开原图</a>
-    </dialog>
 
+      <div class="showcase-dialog-stage">
+        <button class="dialog-nav dialog-nav-prev" id="screenshotPrev" type="button" aria-label="上一张截图" title="上一张（←）">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg>
+        </button>
+        <img id="screenshotFullImage" alt="">
+        <button class="dialog-nav dialog-nav-next" id="screenshotNext" type="button" aria-label="下一张截图" title="下一张（→）">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>
+        </button>
+      </div>
+
+      <p class="showcase-dialog-desc" id="screenshotDialogDesc"></p>
+    </dialog>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p>Windows 任务栏歌词 · Apache-2.0</p>
+      <p class="footer-brand">Windows 任务栏歌词 <span>Apache-2.0</span></p>
       <p class="footer-links">
+        <a href="index.html">首页</a>
+        <a href="docs.html">文档中心</a>
+        <a href="releases.html">更新日志</a>
+        <a href="feedback.html">意见反馈</a>
         <a href="https://github.com/ybhgl/taskbar-lyrics-displayer" target="_blank" rel="noopener">GitHub</a>
-        <a href="feedback.html">问题反馈</a>
       </p>
     </div>
     <div class="container footer-disclaimer">
-      <p>本页所有界面截图均为效果示意，实际显示效果可能因系统版本、主题设置与软件更新而有所不同，请以软件实际运行界面为准。</p>
+      <p>本页所有界面截图与演示录屏均为效果示意，实际显示效果可能因系统版本、主题设置与软件更新而有所不同，请以软件实际运行界面为准。</p>
       <p>Apache-2.0 仅适用于本项目自研源码；第三方接口、歌词、封面、字体及图标版权归原权利方所有，使用者与再分发者须自行确保合法合规。详见 <a href="docs.html#disclaimer">免责声明</a>。</p>
     </div>
   </footer>
@@ -187,4 +468,3 @@
   <script src="assets/js/pet.js"></script>
 </body>
 </html>
-

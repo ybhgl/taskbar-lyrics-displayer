@@ -39,12 +39,14 @@ bool parseResponse(const std::string& content, bool& found, std::wstring& title,
 
 } // namespace ai_track_match
 
-// 每个请求独立线程执行；结果在工作线程回调，调用方负责投递回拥有线程。
+class AiRequestScheduler;
+
+// 通过共享或内置调度器异步执行；结果在工作线程回调，调用方负责投递回拥有线程。
 class AiTrackMatchProvider {
 public:
     using ResultCallback = std::function<void(AiTrackMatchResult)>;
 
-    AiTrackMatchProvider();
+    explicit AiTrackMatchProvider(AiRequestScheduler* scheduler = nullptr);
     ~AiTrackMatchProvider();
 
     AiTrackMatchProvider(const AiTrackMatchProvider&) = delete;

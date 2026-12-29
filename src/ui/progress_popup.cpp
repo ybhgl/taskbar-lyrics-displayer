@@ -19,7 +19,9 @@ namespace {
 
 constexpr wchar_t kWndClassName[] = L"QQMusicLyricProgressPopup";
 constexpr UINT_PTR kHideTimer = 1;
+constexpr UINT_PTR kIdleReleaseTimer = 2;
 constexpr UINT kHideDelayMs = 260;
+constexpr UINT kIdleReleaseMs = 15000;
 
 constexpr float kWidthDip = 256.0f;
 constexpr float kHeightDip = 44.0f;
@@ -80,8 +82,36 @@ struct ProgressPopup::Impl {
     IDWriteTextFormat* fmtCurrent = nullptr;
     IDWriteTextFormat* fmtDuration = nullptr;
     uint64_t fontRevision = 0;
+    ULONGLONG resourceReleaseAt = 0;
 
     float dip(int px) const { return surface.dip(px); }
+
+    void cancelIdleRelease() {
+        if (hwnd)
+            KillTimer(hwnd, kIdleReleaseTimer);
+        resourceReleaseAt = 0;
+    }
+
+    void scheduleIdleRelease() {
+        if (!hwnd || visible || !surface.hasResources() || resourceReleaseAt != 0)
+            return;
+        resourceReleaseAt = GetTickCount64() + kIdleReleaseMs;
+        if (!SetTimer(hwnd, kIdleReleaseTimer, kIdleReleaseMs, nullptr)) {
+            resourceReleaseAt = 0;
+            releaseResources();
+        }
+    }
+
+    void releaseResources() {
+        cancelIdleRelease();
+        surface.releaseResources();
+    }
+
+    void resetRenderDevice() {
+        releaseResources();
+        if (visible)
+            render();
+    }
 
     void releaseFormats() {
         releaseCom(fmtCurrent);
@@ -200,6 +230,7 @@ struct ProgressPopup::Impl {
     void showNear(const RECT& anchorRect, bool verticalTaskbar, bool popupOnRight) {
         if (!hwnd || !available || durationMs <= 0)
             return;
+        cancelIdleRelease();
         if (!visible)
             surface.syncBackdrop(hwnd);
         KillTimer(hwnd, kHideTimer);
@@ -231,6 +262,7 @@ struct ProgressPopup::Impl {
         }
         if (GetCapture() == hwnd)
             ReleaseCapture();
+        scheduleIdleRelease();
     }
 
     void trackMouseLeave() {
@@ -331,11 +363,16 @@ struct ProgressPopup::Impl {
                 KillTimer(hwnd, kHideTimer);
                 if (!anchorHover && !popupHover && !dragging)
                     hide();
+            } else if (wp == kIdleReleaseTimer) {
+                if (!visible && resourceReleaseAt != 0 && GetTickCount64() >= resourceReleaseAt) {
+                    releaseResources();
+                    runtime_log::writef(L"[ui][progress-popup] idle resources released");
+                }
             }
             return 0;
         case WM_DPICHANGED: {
             surface.setDpi(GetDpiForWindow(hwnd));
-            surface.releaseResources();
+            releaseResources();
             const auto* suggested = reinterpret_cast<const RECT*>(lp);
             const float s = surface.scale();
             SetWindowPos(hwnd, nullptr, suggested->left, suggested->top,
@@ -370,6 +407,8 @@ struct ProgressPopup::Impl {
             return 0;
         case WM_DESTROY:
             KillTimer(h, kHideTimer);
+            KillTimer(h, kIdleReleaseTimer);
+            resourceReleaseAt = 0;
             releaseFormats();
             surface.releaseAll();
             hwnd = nullptr;
@@ -503,4 +542,9 @@ void ProgressPopup::onAnchorLeave() {
         return;
     impl_->anchorHover = false;
     impl_->scheduleHide();
+}
+
+void ProgressPopup::resetRenderDevice() {
+    if (impl_)
+        impl_->resetRenderDevice();
 }

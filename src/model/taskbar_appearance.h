@@ -3,6 +3,15 @@
 #include "model/display_types.h"
 #include <cstdint>
 
+// 暂停时隐藏的内容；只在内嵌模式生效，是否处于收起状态由宿主运行期判定。
+struct PauseHiddenContent {
+    bool lyrics = false;
+    bool cover = false;
+    bool songInfo = false;
+    bool any() const { return lyrics || cover || songInfo; }
+    bool operator==(const PauseHiddenContent&) const = default;
+};
+
 // 每次提交包含完整的低频外观；播放进度、频谱采样与窗口生命周期独立更新。
 struct TaskbarAppearance {
     int frameRate = 1;
@@ -17,9 +26,15 @@ struct TaskbarAppearance {
     LyricEggFestival lyricEggFestival{}; // 当天所在法定节假日，仅改变彩蛋外观
     bool lyricPlayedGradient{};
     bool simulateWordByWordLyrics{};
+    bool interludeIndicator{};
+    InterludeIndicatorStyle interludeIndicatorStyle = InterludeIndicatorStyle::Dots;
     LyricAlignment lyricAlignment{};
     LyricAlignment idleQuoteAlignment{};
     bool songInfoVisible{};
+    SongInfoContent songInfoContent{};
+    // 悬浮窗口固定为分栏；小任务栏与竖向宽度不足由宿主在运行期退回分栏。
+    SongInfoPosition songInfoPosition{};
+    SongInfoAlignment songInfoAlignment{};
     bool controlsOnHover{};
     HoverControlStyle hoverControlStyle{};
     InlineControlDisplayMode inlineControlDisplayMode{};
@@ -70,14 +85,20 @@ struct TaskbarAppearance {
     bool songTransitionEnabled = true;
     SongTransitionStyle songTransitionStyle = SongTransitionStyle::Slide;
     bool platformIconVisible{};
+    PauseHiddenContent pauseHiddenContent;
     bool contextMenuEnabled{};
     bool petVisible = false;
+    bool petEmbeddedVisible = false;
+    int petRemarkFrequency = 1; // 0 少、1 适中、2 多
     struct FontColors {
         COLORREF played{};
         COLORREF unplayed{};
         int unplayedAlphaPct{};
         COLORREF secondary{};
         bool secondaryCustomized{};
+        bool followAlbum{};
+        COLORREF albumColor{};
+        bool albumColorAvailable{};
         bool operator==(const FontColors&) const = default;
     } fontColors;
     bool fontGlow{};
@@ -100,6 +121,7 @@ struct AppearanceContext {
     COLORREF playedColor = RGB(49, 194, 124);
     COLORREF albumColor = RGB(49, 194, 124);
     bool albumColorAvailable = false;
+    bool lyricAlbumColorAvailable = false;
     COLORREF floatingCardBackground = RGB(255, 255, 255);
     LyricEggFestival festival = LyricEggFestival::None;
 };

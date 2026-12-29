@@ -2,22 +2,24 @@
 #include "logging/runtime_logger.h"
 using namespace taskbar_detail;
 
-void SpectrumRenderer::createBrushes() {
-    auto* rt = drawTarget();
-    if (!rt)
-        return;
-    brushSpectrum_.Reset();
-    brushSpectrumBarGradient_.Reset();
+D2D1_COLOR_F SpectrumRenderer::resolveBaseColor() const {
     const auto rgb = [](COLORREF c, float a) {
         return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f, a);
     };
-    const COLORREF spectrumBaseColor = context_.customColor ? context_.color
-                                       : context_.followAlbum && context_.hasAlbumColor
-                                           ? context_.albumColor
-                                           : context_.playedColor;
-    const D2D1_COLOR_F spectrumBase = rgb(spectrumBaseColor, 0.60f);
-    rt->CreateSolidColorBrush(spectrumBase, brushSpectrum_.ReleaseAndGetAddressOf());
+    if (context_.customColor)
+        return rgb(context_.color, 0.60f);
+    if (context_.followAlbum && context_.hasAlbumColor)
+        return rgb(context_.albumColor, 0.60f);
+    return D2D1::ColorF(context_.playedColor.r, context_.playedColor.g, context_.playedColor.b,
+                        0.60f);
+}
 
+void SpectrumRenderer::rebuildBarGradientBrush(ID2D1RenderTarget* rt,
+                                               const D2D1_COLOR_F& spectrumBase) {
+    brushSpectrumBarGradient_.Reset();
+    barGradientBrushDirty_ = false;
+    if (!rt)
+        return;
     // 每根柱子由底部深色连续过渡到顶部浅色，不插入分层色带。
     const D2D1_COLOR_F spectrumDark =
         D2D1::ColorF(spectrumBase.r * kSpectrumBarGradientDarkFactor,
@@ -42,10 +44,32 @@ void SpectrumRenderer::createBrushes() {
         barGradientStopCollection->Release();
     }
 }
+
+void SpectrumRenderer::createBrushes() {
+    auto* rt = drawTarget();
+    if (!rt)
+        return;
+    brushSpectrum_.Reset();
+    const D2D1_COLOR_F spectrumBase = resolveBaseColor();
+    rt->CreateSolidColorBrush(spectrumBase, brushSpectrum_.ReleaseAndGetAddressOf());
+    rebuildBarGradientBrush(rt, spectrumBase);
+}
+
+void SpectrumRenderer::updatePlayedColor(const D2D1_COLOR_F& color) {
+    context_.playedColor = color;
+    if (context_.customColor || (context_.followAlbum && context_.hasAlbumColor))
+        return;
+    const D2D1_COLOR_F spectrumBase = D2D1::ColorF(color.r, color.g, color.b, 0.60f);
+    if (brushSpectrum_)
+        brushSpectrum_->SetColor(spectrumBase);
+    barGradientBrushDirty_ = true;
+}
+
 void SpectrumRenderer::discardDeviceResources() {
     releaseSpectrumEffectResources();
     brushSpectrum_.Reset();
     brushSpectrumBarGradient_.Reset();
+    barGradientBrushDirty_ = false;
     context_ = {};
     drawTargetOverride_ = nullptr;
 }
@@ -232,12 +256,16 @@ float SpectrumRenderer::spectrumLevel(int index) const {
 void SpectrumRenderer::fillSpectrumBar(ID2D1RenderTarget* rt, const D2D1_ROUNDED_RECT& bar) {
     if (!rt || !brushSpectrum_.Get())
         return;
-    if (context_.gradient && brushSpectrumBarGradient_.Get()) {
-        const float centerX = (bar.rect.left + bar.rect.right) * 0.5f;
-        brushSpectrumBarGradient_->SetStartPoint(D2D1::Point2F(centerX, bar.rect.bottom));
-        brushSpectrumBarGradient_->SetEndPoint(D2D1::Point2F(centerX, bar.rect.top));
-        rt->FillRoundedRectangle(bar, brushSpectrumBarGradient_.Get());
-        return;
+    if (context_.gradient) {
+        if (barGradientBrushDirty_)
+            rebuildBarGradientBrush(rt, brushSpectrum_->GetColor());
+        if (brushSpectrumBarGradient_.Get()) {
+            const float centerX = (bar.rect.left + bar.rect.right) * 0.5f;
+            brushSpectrumBarGradient_->SetStartPoint(D2D1::Point2F(centerX, bar.rect.bottom));
+            brushSpectrumBarGradient_->SetEndPoint(D2D1::Point2F(centerX, bar.rect.top));
+            rt->FillRoundedRectangle(bar, brushSpectrumBarGradient_.Get());
+            return;
+        }
     }
     rt->FillRoundedRectangle(bar, brushSpectrum_.Get());
 }

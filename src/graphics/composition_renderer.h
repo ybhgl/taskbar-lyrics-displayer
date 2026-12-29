@@ -11,6 +11,7 @@
 
 #include <memory>
 #include <cstdint>
+#include <string>
 
 struct CompositionSharedDevice;
 
@@ -25,15 +26,32 @@ struct Selection {
     RenderBackend backend = RenderBackend::Hardware;
     uint64_t generation = 0;
 };
+struct Diagnostics {
+    RenderBackend preferredBackend = RenderBackend::Hardware;
+    uint64_t backendGeneration = 0;
+    unsigned liveSharedDevices = 0;
+    uint64_t totalDevicesCreated = 0;
+    uint64_t totalDeviceLost = 0;
+    uint64_t totalCreateFailures = 0;
+    uint64_t throttleCount = 0;
+    HRESULT lastDeviceLostHr = S_OK;
+    HRESULT lastCreateFailHr = S_OK;
+    std::wstring adapterDescription;
+    uint32_t adapterVendorId = 0;
+    uint32_t adapterDeviceId = 0;
+    uint64_t adapterDedicatedVideoMemoryMB = 0;
+    std::wstring adapterDriverVersion;
+};
 void setPreferred(RenderBackend backend);
 Selection current();
+Diagnostics diagnostics();
 } // namespace render_backend
 
 // 窗口的 GPU 渲染与合成基础设施：D2D 画到 DXGI 组合交换链或合成表面，
 // 由 DirectComposition 提交到 DWM，并管理合成图层、动画与设备资源。
 class CompositionRenderer {
 public:
-    explicit CompositionRenderer(bool contentAboveChildren = true);
+    explicit CompositionRenderer(bool contentAboveChildren = true, bool surfaceStaging = false);
     ~CompositionRenderer();
 
     bool initialize();
@@ -265,6 +283,14 @@ private:
     // 交换链自创建或改尺寸后至少成功 Present 过一次，最近上屏的缓冲才有完整内容。
     bool framePresented_ = false;
     ID2D1Bitmap1* backBmp_ = nullptr;
+    // 固定原点离屏暂存位图（仅 surfaceStaging_ 启用且整面绘制时使用），
+    // 避免 IDCompositionSurface::BeginDraw 每帧跳变的图集偏移直接进入文字和特效变换。
+    ID2D1Bitmap1* surfaceStagingBmp_ = nullptr;
+    int surfaceStagingWidth_ = 0;
+    int surfaceStagingHeight_ = 0;
+    UINT surfaceStagingDpi_ = 0;
+    bool surfaceStaging_ = false;
+    bool surfaceDrawStaged_ = false;
     HWND hwnd_ = nullptr;
     int width_ = 0;
     int height_ = 0;

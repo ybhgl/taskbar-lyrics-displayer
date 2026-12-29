@@ -3,6 +3,7 @@
 #include "ui/fluent_theme.h"
 #include "ui/media_control_icons.h"
 #include <algorithm>
+#include <array>
 #include <cmath>
 void SettingsArtwork::drawSpectrumStyleArtwork(fluent::FluentDialogSurface::Painter& painter,
                                                const D2D1_RECT_F& bounds, int style, bool enabled) {
@@ -350,6 +351,43 @@ void SettingsArtwork::drawLyricEffectArtwork(fluent::FluentDialogSurface::Painte
                             textRect.bottom + offset), tone(p.accent, 0.82f));
             if (popped)
                 rt->SetTransform(previous);
+        }
+    } else if (effect == LyricEffect::LiquidFill) {
+        painter.drawText(L"听见音乐", format, textRect, tone(p.textSecondary, 0.42f));
+        const D2D1_GRADIENT_STOP stops[] = {
+            {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)},
+            {0.45f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.85f)},
+            {0.72f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.25f)},
+            {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
+        };
+        ID2D1GradientStopCollection* collection = nullptr;
+        ID2D1LinearGradientBrush* mask = nullptr;
+        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, _countof(stops), &collection)) &&
+            collection) {
+            rt->CreateLinearGradientBrush(
+                D2D1::LinearGradientBrushProperties(D2D1::Point2F(cx - 10.0f, cy + 6.0f),
+                                                    D2D1::Point2F(cx + 12.0f, cy - 6.0f)),
+                collection, &mask);
+            collection->Release();
+        }
+        ID2D1Layer* layer = nullptr;
+        if (mask && SUCCEEDED(rt->CreateLayer(&layer)) && layer) {
+            rt->PushLayer(D2D1::LayerParameters(panel, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                D2D1::Matrix3x2F::Identity(), 1.0f, mask),
+                          layer);
+            painter.drawText(L"听见音乐", format, textRect, tone(p.accent, 0.92f));
+            rt->PopLayer();
+            layer->Release();
+            mask->Release();
+        } else {
+            if (layer)
+                layer->Release();
+            if (mask)
+                mask->Release();
+            rt->PushAxisAlignedClip(D2D1::RectF(panel.left, panel.top, cx + 2.0f, panel.bottom),
+                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+            painter.drawText(L"听见音乐", format, textRect, tone(p.accent, 0.92f));
+            rt->PopAxisAlignedClip();
         }
     } else {
         painter.drawText(L"听见音乐", format, textRect, tone(p.accent, 0.82f));
@@ -702,8 +740,8 @@ void SettingsArtwork::drawCoverEffectArtwork(fluent::FluentDialogSurface::Painte
 }
 
 void SettingsArtwork::drawSongToastPositionArtwork(fluent::FluentDialogSurface::Painter& painter,
-                                                   const D2D1_RECT_F& bounds, bool top,
-                                                   bool enabled) {
+                                                   const D2D1_RECT_F& bounds,
+                                                   SongToastPosition position, bool enabled) {
     const auto& p = painter.colors();
     const auto tone = [enabled](D2D1_COLOR_F color) {
         if (!enabled)
@@ -716,36 +754,52 @@ void SettingsArtwork::drawSongToastPositionArtwork(fluent::FluentDialogSurface::
             painter.target()->DrawLine(from, to, brush, stroke);
     };
 
-    // 用一个简化的屏幕框表示位置参照，弹窗本身保留封面和文字两块信息。
+    // 用简化的屏幕框表示位置参照，按 6 个停靠方位摆放带微光边和进度条的示意弹窗。
     const D2D1_RECT_F screen = D2D1::RectF(bounds.left + 1.0f, bounds.top + 1.0f,
                                            bounds.right - 1.0f, bounds.bottom - 1.0f);
     painter.fillRoundRect(tone(p.controlFill), screen, 7.0f);
     painter.strokeRoundRect(tone(p.cardStroke), screen, 1.0f, 7.0f);
 
+    const float screenW = screen.right - screen.left;
     const float centerY = (screen.top + screen.bottom) * 0.5f;
-    drawLine(p.separator, D2D1::Point2F(screen.left + 12.0f, centerY),
-             D2D1::Point2F(screen.right - 12.0f, centerY), 1.0f);
+    drawLine(p.separator, D2D1::Point2F(screen.left + 10.0f, centerY),
+             D2D1::Point2F(screen.right - 10.0f, centerY), 1.0f);
 
-    const float toastW = std::min(72.0f, screen.right - screen.left - 18.0f);
-    const float toastH = 20.0f;
-    const float toastLeft = (screen.left + screen.right - toastW) * 0.5f;
-    const float toastTop = top ? screen.top + 7.0f : screen.bottom - toastH - 7.0f;
+    const bool top = position == SongToastPosition::TopLeft ||
+                     position == SongToastPosition::TopCenter ||
+                     position == SongToastPosition::TopRight;
+    const bool left = position == SongToastPosition::TopLeft ||
+                      position == SongToastPosition::BottomLeft;
+    const bool right = position == SongToastPosition::TopRight ||
+                       position == SongToastPosition::BottomRight;
+
+    const float toastW = std::min(48.0f, std::max(32.0f, screenW * 0.56f));
+    const float toastH = 18.0f;
+    const float insetX = 6.0f;
+    const float insetY = 6.0f;
+    float toastLeft = (screen.left + screen.right - toastW) * 0.5f;
+    if (left)
+        toastLeft = screen.left + insetX;
+    else if (right)
+        toastLeft = screen.right - insetX - toastW;
+    const float toastTop = top ? screen.top + insetY : screen.bottom - toastH - insetY;
     const D2D1_RECT_F toast =
         D2D1::RectF(toastLeft, toastTop, toastLeft + toastW, toastTop + toastH);
-    const float toastRadius = 4.5f;
+    const float toastRadius = 4.0f;
     painter.fillRoundRect(tone(p.listSelected), toast, toastRadius);
     painter.strokeRoundRect(tone(p.accent), toast, 1.0f, toastRadius);
 
     const float coverSize = toastH - 6.0f;
-    const D2D1_RECT_F cover = D2D1::RectF(toast.left + 3.0f, toast.top + 3.0f,
-                                          toast.left + 3.0f + coverSize, toast.bottom - 3.0f);
-    painter.fillRoundRect(tone(p.accent), cover, 2.5f);
-    drawLine(p.textOnAccent, D2D1::Point2F(cover.left + 2.0f, cover.top + 4.0f),
-             D2D1::Point2F(cover.right - 2.0f, cover.top + 4.0f), 0.8f);
-    drawLine(p.text, D2D1::Point2F(cover.right + 4.0f, toast.top + 7.0f),
-             D2D1::Point2F(toast.right - 5.0f, toast.top + 7.0f), 1.2f);
-    drawLine(p.textSecondary, D2D1::Point2F(cover.right + 4.0f, toast.top + 13.0f),
-             D2D1::Point2F(toast.right - 17.0f, toast.top + 13.0f), 1.0f);
+    const D2D1_RECT_F cover = D2D1::RectF(toast.left + 3.0f, toast.top + 2.5f,
+                                          toast.left + 3.0f + coverSize, toast.top + 2.5f + coverSize);
+    painter.fillRoundRect(tone(p.accent), cover, 2.0f);
+    drawLine(p.text, D2D1::Point2F(cover.right + 3.5f, toast.top + 6.0f),
+             D2D1::Point2F(toast.right - 4.0f, toast.top + 6.0f), 1.2f);
+    drawLine(p.textSecondary, D2D1::Point2F(cover.right + 3.5f, toast.top + 11.0f),
+             D2D1::Point2F(toast.right - 11.0f, toast.top + 11.0f), 1.0f);
+    // 底边示意倒计时条
+    drawLine(p.accent, D2D1::Point2F(toast.left + 3.0f, toast.bottom - 1.5f),
+             D2D1::Point2F(toast.left + toastW * 0.68f, toast.bottom - 1.5f), 1.4f);
 }
 
 void SettingsArtwork::drawHoverControlStyleArtwork(fluent::FluentDialogSurface::Painter& painter,
@@ -1110,5 +1164,193 @@ void SettingsArtwork::drawIdleQuoteBackgroundArtwork(fluent::FluentDialogSurface
     default:
         break;
     }
+    rt->PopAxisAlignedClip();
+}
+
+void SettingsArtwork::drawInterludeStyleArtwork(fluent::FluentDialogSurface::Painter& painter,
+                                                const D2D1_RECT_F& bounds,
+                                                InterludeIndicatorStyle style, bool enabled) {
+    auto* rt = painter.target();
+    if (!rt)
+        return;
+
+    const auto& p = painter.colors();
+    const auto tone = [enabled](D2D1_COLOR_F color) {
+        if (!enabled)
+            color.a *= 0.42f;
+        return color;
+    };
+    const auto withOpacity = [](D2D1_COLOR_F color, float opacity) {
+        color.a *= opacity;
+        return color;
+    };
+
+    const D2D1_RECT_F panel = D2D1::RectF(bounds.left + 1.0f, bounds.top + 1.0f,
+                                          bounds.right - 1.0f, bounds.bottom - 1.0f);
+    painter.fillRoundRect(tone(p.controlFill), panel, 7.0f);
+    painter.strokeRoundRect(tone(p.cardStroke), panel, 1.0f, 7.0f);
+
+    const float width = std::max(0.0f, (panel.right - panel.left) - 16.0f);
+    const float height = std::max(0.0f, (panel.bottom - panel.top) - 12.0f);
+    if (width <= 0.0f || height <= 0.0f)
+        return;
+
+    const float centerX = (panel.left + panel.right) * 0.5f;
+    const float centerY = (panel.top + panel.bottom) * 0.5f;
+
+    rt->PushAxisAlignedClip(panel, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+
+    switch (style) {
+    case InterludeIndicatorStyle::Dots: {
+        const float baseR = std::clamp(height * 0.14f, 3.0f, 4.4f);
+        const float step = std::min(width * 0.24f, baseR * 4.0f);
+        const std::array<float, 3> scales = {0.98f, 1.18f, 0.88f};
+        const std::array<float, 3> alphas = {0.92f, 0.78f, 0.0f};
+        for (int i = 0; i < 3; ++i) {
+            const float x = centerX + (static_cast<float>(i) - 1.0f) * step;
+            const float r = baseR * scales[static_cast<size_t>(i)];
+            const D2D1_POINT_2F pt = D2D1::Point2F(x, centerY);
+            if (i == 1) {
+                if (auto* halo = painter.brush(tone(withOpacity(p.accent, 0.18f))))
+                    rt->FillEllipse(D2D1::Ellipse(pt, r * 1.75f, r * 1.75f), halo);
+            }
+            if (auto* dim = painter.brush(tone(withOpacity(p.textSecondary, 0.38f))))
+                rt->FillEllipse(D2D1::Ellipse(pt, r, r), dim);
+            const float lit = alphas[static_cast<size_t>(i)];
+            if (lit > 0.0f) {
+                if (auto* accent = painter.brush(tone(withOpacity(p.accent, lit))))
+                    rt->FillEllipse(D2D1::Ellipse(pt, r, r), accent);
+            }
+        }
+        break;
+    }
+    case InterludeIndicatorStyle::CountdownBar: {
+        const float trackW = std::min(width * 0.80f, 84.0f);
+        const float thickness = std::clamp(height * 0.11f, 3.0f, 4.0f);
+        const float radius = thickness * 0.5f;
+        const float halfH = thickness * 0.5f;
+        const float trackLeft = centerX - trackW * 0.5f;
+        const D2D1_RECT_F track = D2D1::RectF(trackLeft, centerY - halfH,
+                                              trackLeft + trackW, centerY + halfH);
+        painter.fillRoundRect(tone(withOpacity(p.textSecondary, 0.28f)), track, radius);
+
+        // 单向从右往左倒计时收束：剩余亮条锚定在左端，右前沿带单颗微光焦点。
+        const float activeW = trackW * 0.62f;
+        const D2D1_RECT_F active = D2D1::RectF(trackLeft, centerY - halfH,
+                                               trackLeft + activeW, centerY + halfH);
+        const float outerPad = thickness * 0.85f;
+        painter.fillRoundRect(
+            tone(withOpacity(p.accent, 0.16f)),
+            D2D1::RectF(active.left - outerPad, active.top - outerPad, active.right + outerPad,
+                        active.bottom + outerPad),
+            radius + outerPad);
+        const float innerPad = thickness * 0.38f;
+        painter.fillRoundRect(
+            tone(withOpacity(p.accent, 0.28f)),
+            D2D1::RectF(active.left - innerPad, active.top - innerPad, active.right + innerPad,
+                        active.bottom + innerPad),
+            radius + innerPad);
+        painter.fillRoundRect(tone(withOpacity(p.accent, 0.94f)), active, radius);
+
+        const D2D1_POINT_2F tip = D2D1::Point2F(active.right, centerY);
+        if (auto* halo = painter.brush(tone(withOpacity(p.accent, 0.30f))))
+            rt->FillEllipse(D2D1::Ellipse(tip, thickness * 1.15f, thickness * 1.15f), halo);
+        if (auto* dot = painter.brush(tone(withOpacity(p.accent, 1.0f))))
+            rt->FillEllipse(D2D1::Ellipse(tip, thickness * 0.58f, thickness * 0.58f), dot);
+        break;
+    }
+    case InterludeIndicatorStyle::FloatingNotes: {
+        const float noteH = std::clamp(height * 0.54f, 12.0f, 17.5f);
+        const float step = std::min(width * 0.28f, noteH * 1.65f);
+
+        auto drawNote = [&](D2D1_POINT_2F pos, float h, float tiltDeg, bool beamed,
+                            D2D1_COLOR_F color) {
+            auto* brush = painter.brush(tone(color));
+            if (!brush)
+                return;
+            D2D1_MATRIX_3X2_F prevTransform{};
+            rt->GetTransform(&prevTransform);
+            const D2D1_MATRIX_3X2_F noteTransform =
+                D2D1::Matrix3x2F::Rotation(tiltDeg, pos) * prevTransform;
+            rt->SetTransform(noteTransform);
+
+            const float stroke = std::clamp(h * 0.125f, 1.2f, 1.8f);
+            const float headRx = h * 0.22f;
+            const float headRy = h * 0.155f;
+            auto drawHead = [&](D2D1_POINT_2F headCenter) {
+                rt->SetTransform(D2D1::Matrix3x2F::Rotation(-22.0f, headCenter) * noteTransform);
+                rt->FillEllipse(D2D1::Ellipse(headCenter, headRx, headRy), brush);
+                rt->SetTransform(noteTransform);
+            };
+
+            if (!beamed) {
+                const D2D1_POINT_2F head =
+                    D2D1::Point2F(pos.x - h * 0.10f, pos.y + h * 0.30f);
+                drawHead(head);
+                const float stemX = head.x + headRx * 0.80f;
+                const float stemTop = pos.y - h * 0.44f;
+                rt->DrawLine(D2D1::Point2F(stemX, head.y - headRy * 0.15f),
+                             D2D1::Point2F(stemX, stemTop), brush, stroke);
+                const D2D1_POINT_2F f0 = D2D1::Point2F(stemX, stemTop + stroke * 0.25f);
+                const D2D1_POINT_2F f1 = D2D1::Point2F(stemX + h * 0.22f, stemTop + h * 0.12f);
+                const D2D1_POINT_2F f2 = D2D1::Point2F(stemX + h * 0.32f, stemTop + h * 0.30f);
+                const D2D1_POINT_2F f3 = D2D1::Point2F(stemX + h * 0.24f, stemTop + h * 0.47f);
+                rt->DrawLine(f0, f1, brush, stroke * 1.10f);
+                rt->DrawLine(f1, f2, brush, stroke * 0.95f);
+                rt->DrawLine(f2, f3, brush, stroke * 0.78f);
+            } else {
+                const float halfGap = h * 0.25f;
+                const D2D1_POINT_2F leftHead = D2D1::Point2F(pos.x - halfGap, pos.y + h * 0.32f);
+                const D2D1_POINT_2F rightHead =
+                    D2D1::Point2F(pos.x + halfGap * 0.92f, pos.y + h * 0.22f);
+                drawHead(leftHead);
+                drawHead(rightHead);
+                const float leftStemX = leftHead.x + headRx * 0.78f;
+                const float rightStemX = rightHead.x + headRx * 0.78f;
+                const float leftTop = pos.y - h * 0.34f;
+                const float rightTop = pos.y - h * 0.44f;
+                rt->DrawLine(D2D1::Point2F(leftStemX, leftHead.y - headRy * 0.15f),
+                             D2D1::Point2F(leftStemX, leftTop), brush, stroke);
+                rt->DrawLine(D2D1::Point2F(rightStemX, rightHead.y - headRy * 0.15f),
+                             D2D1::Point2F(rightStemX, rightTop), brush, stroke);
+                rt->DrawLine(D2D1::Point2F(leftStemX - stroke * 0.25f, leftTop),
+                             D2D1::Point2F(rightStemX + stroke * 0.25f, rightTop), brush,
+                             stroke * 1.35f);
+            }
+            rt->SetTransform(prevTransform);
+        };
+
+        drawNote(D2D1::Point2F(centerX - step, centerY + height * 0.12f), noteH * 0.88f, -6.5f,
+                 false, withOpacity(p.accent, 0.78f));
+        drawNote(D2D1::Point2F(centerX, centerY - height * 0.08f), noteH * 1.04f, 4.5f, true,
+                 withOpacity(p.accent, 0.96f));
+        drawNote(D2D1::Point2F(centerX + step, centerY + height * 0.06f), noteH * 0.84f, -4.0f,
+                 false, withOpacity(p.textSecondary, 0.56f));
+        break;
+    }
+    case InterludeIndicatorStyle::AudioPulse: {
+        const float pillR = std::clamp(height * 0.095f, 2.2f, 3.0f);
+        const float step = std::min(width * 0.17f, pillR * 3.6f);
+        const float maxStretch = std::min(height * 0.58f, pillR * 5.2f);
+        const std::array<float, 5> energies = {0.38f, 0.86f, 0.62f, 1.0f, 0.34f};
+        const std::array<float, 5> fills = {1.0f, 1.0f, 0.78f, 0.24f, 0.0f};
+        for (int i = 0; i < 5; ++i) {
+            const float x = centerX + (static_cast<float>(i) - 2.0f) * step;
+            const float e = energies[static_cast<size_t>(i)];
+            const float halfH = pillR + e * maxStretch * 0.5f;
+            const D2D1_RECT_F pill =
+                D2D1::RectF(x - pillR, centerY - halfH, x + pillR, centerY + halfH);
+            painter.fillRoundRect(tone(withOpacity(p.textSecondary, 0.34f + 0.14f * e)), pill,
+                                  pillR);
+            const float fill = fills[static_cast<size_t>(i)];
+            if (fill > 0.0f) {
+                painter.fillRoundRect(tone(withOpacity(p.accent, 0.35f + 0.62f * fill)), pill,
+                                      pillR);
+            }
+        }
+        break;
+    }
+    }
+
     rt->PopAxisAlignedClip();
 }

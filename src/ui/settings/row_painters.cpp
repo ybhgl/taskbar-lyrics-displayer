@@ -129,6 +129,57 @@ void drawSpectrumStyleRadio(fluent::FluentDialogSurface::Painter& painter,
     }
 }
 
+void drawInterludeStyleRadio(fluent::FluentDialogSurface::Painter& painter,
+                             const RowPaintContext& ctx, Row& row) {
+    const auto& p = painter.colors();
+    auto* titleFormat = painter.textFormat(fluent::font_sizes::label, 500, true, true);
+    if (!titleFormat)
+        return;
+
+    const float gridW = row.controlRect.right - row.controlRect.left;
+    row.optionRects.clear();
+    const size_t count = std::min<size_t>(
+        row.options.size(), static_cast<size_t>(InterludeIndicatorStyle::AudioPulse) + 1);
+    if (count == 0)
+        return;
+    const size_t columns = std::min<size_t>(count, 4);
+    const float cardW = (gridW - kInterludeStyleCardGap * static_cast<float>(columns - 1)) /
+                        static_cast<float>(columns);
+    for (size_t i = 0; i < count; ++i) {
+        const float left = row.controlRect.left + static_cast<float>(i % columns) *
+                           (cardW + kInterludeStyleCardGap);
+        const float top = row.controlRect.top + static_cast<float>(i / columns) *
+                          (kInterludeStyleCardH + kInterludeStyleCardGap);
+        const D2D1_RECT_F card = D2D1::RectF(left, top, left + cardW,
+                                             top + kInterludeStyleCardH);
+        row.optionRects.push_back(card);
+
+        const bool selected = static_cast<int>(i) == row.selected;
+        const bool hovered = row.enabled && ctx.hoverId == row.id &&
+                             ctx.hoverOption == static_cast<int>(i);
+        const bool pressed = row.enabled && ctx.pressedId == row.id &&
+                             ctx.pressedOption == static_cast<int>(i);
+        drawRadioCardBackground(painter, ctx, row, card, selected,
+                                row.enabled ? hoverWeight(ctx, row.id, static_cast<int>(i)) : 0.0f,
+                                pressed);
+
+        const D2D1_RECT_F artwork =
+            D2D1::RectF(card.left + 8.0f, card.top + 8.0f, card.right - 8.0f,
+                        card.bottom - 28.0f);
+        ctx.artwork.drawInterludeStyleArtwork(painter, artwork,
+                                              static_cast<InterludeIndicatorStyle>(i),
+                                              row.enabled);
+
+        painter.drawText(row.options[i], titleFormat,
+                         D2D1::RectF(card.left + 6.0f, card.bottom - 24.0f,
+                                     card.right - 6.0f, card.bottom - 5.0f),
+                         row.enabled ? p.text : p.disabled);
+
+        // 示意图和标题先画，单选圆点最后画，确保始终位于最上层。
+        drawRadioIndicator(painter, row, card, selected, hovered, pressed, 14.0f, 14.0f);
+    }
+}
+
 void drawCoverEffectRadio(fluent::FluentDialogSurface::Painter& painter,
                           const RowPaintContext& ctx, Row& row) {
     const auto& p = painter.colors();
@@ -186,22 +237,24 @@ void drawSongToastPositionRadio(fluent::FluentDialogSurface::Painter& painter,
         return;
 
     const float gridW = row.controlRect.right - row.controlRect.left;
+    const float gridH = row.controlRect.bottom - row.controlRect.top;
     row.optionRects.clear();
-    const size_t count = std::min<size_t>(row.options.size(), 2);
+    const size_t count = std::min<size_t>(
+        row.options.size(), static_cast<size_t>(SongToastPosition::BottomRight) + 1);
     if (count == 0)
         return;
-    const float cardW = std::min(
-        kSongToastPositionCardW,
-        (gridW - kSongToastPositionCardGap * static_cast<float>(count - 1)) /
-            static_cast<float>(count));
-    const float cardsW = cardW * static_cast<float>(count) +
-                         kSongToastPositionCardGap * static_cast<float>(count - 1);
-    const float cardsLeft = row.controlRect.left + (gridW - cardsW) * 0.5f;
+    const size_t columns = std::min<size_t>(count, 3);
+    const size_t rowsCount = (count + columns - 1) / columns;
+    const float cardW = (gridW - kSongToastPositionCardGap * static_cast<float>(columns - 1)) /
+                        static_cast<float>(columns);
+    const float cardH = (gridH - kSongToastPositionCardGap * static_cast<float>(rowsCount - 1)) /
+                        static_cast<float>(rowsCount);
     for (size_t i = 0; i < count; ++i) {
-        const float left = cardsLeft + static_cast<float>(i) *
+        const float left = row.controlRect.left + static_cast<float>(i % columns) *
                            (cardW + kSongToastPositionCardGap);
-        const D2D1_RECT_F card = D2D1::RectF(left, row.controlRect.top, left + cardW,
-                                             row.controlRect.bottom);
+        const float top = row.controlRect.top + static_cast<float>(i / columns) *
+                          (cardH + kSongToastPositionCardGap);
+        const D2D1_RECT_F card = D2D1::RectF(left, top, left + cardW, top + cardH);
         row.optionRects.push_back(card);
 
         const bool selected = static_cast<int>(i) == row.selected;
@@ -213,18 +266,19 @@ void drawSongToastPositionRadio(fluent::FluentDialogSurface::Painter& painter,
                                 row.enabled ? hoverWeight(ctx, row.id, static_cast<int>(i)) : 0.0f,
                                 pressed);
 
-        const float artworkW = std::min(100.0f, cardW - 20.0f);
+        const float artworkW = std::min(92.0f, cardW - 22.0f);
         const D2D1_RECT_F artwork = D2D1::RectF(
             card.left + (cardW - artworkW) * 0.5f, card.top + 8.0f,
             card.left + (cardW + artworkW) * 0.5f, card.top + 58.0f);
-        ctx.artwork.drawSongToastPositionArtwork(painter, artwork, i == 0, row.enabled);
+        ctx.artwork.drawSongToastPositionArtwork(painter, artwork,
+                                                 static_cast<SongToastPosition>(i), row.enabled);
 
         // 示意图先画，单选框最后画，避免位置指示被单选框遮住。
-        drawRadioIndicator(painter, row, card, selected, hovered, pressed, 16.0f, 16.0f);
+        drawRadioIndicator(painter, row, card, selected, hovered, pressed, 14.0f, 14.0f);
 
         painter.drawText(row.options[i], titleFormat,
-                         D2D1::RectF(card.left + 10.0f, card.top + 65.0f,
-                                     card.right - 10.0f, card.bottom - 8.0f),
+                         D2D1::RectF(card.left + 8.0f, card.top + 65.0f,
+                                     card.right - 8.0f, card.bottom - 8.0f),
                          row.enabled ? p.text : p.disabled);
     }
 }
@@ -519,6 +573,10 @@ void drawRadio(fluent::FluentDialogSurface::Painter& painter, const RowPaintCont
                Row& row) {
     if (row.id == kIdSpectrumStyle) {
         drawSpectrumStyleRadio(painter, ctx, row);
+        return;
+    }
+    if (row.id == kIdInterludeIndicatorStyle) {
+        drawInterludeStyleRadio(painter, ctx, row);
         return;
     }
     if (row.id == kIdCoverEffect) {
@@ -959,6 +1017,65 @@ void drawPluginList(fluent::FluentDialogSurface::Painter& painter, const RowPain
     if (ctx.plugins.empty()) {
         const float listTop = row.cardRect.top + kIdleAppsListTop;
         painter.drawText(L"暂无可用插件", detailFormat,
+                         D2D1::RectF(row.cardRect.left + 24.0f, listTop + 10.0f,
+                                     row.cardRect.right - 24.0f, listTop + 34.0f),
+                         p.textSecondary);
+    }
+}
+
+// 分类缓存列表：每项左侧名称与占用/配额说明，右侧独立清理按钮；受保护资产上方画细分隔线。
+void drawCacheList(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
+                   const Row& row) {
+    const auto& p = painter.colors();
+    auto* nameFormat = painter.textFormat(fluent::font_sizes::label, 600, false, true);
+    auto* detailFormat = painter.textFormat(fluent::font_sizes::smallText, 400, false, true);
+    auto* actionFormat = painter.textFormat(fluent::font_sizes::smallText, 600, true, true);
+    if (!nameFormat || !detailFormat || !actionFormat)
+        return;
+    const int hoverOption = ctx.hoverId == row.id ? ctx.hoverOption : -1;
+    const int pressedOption = ctx.pressedId == row.id ? ctx.pressedOption : -1;
+
+    const size_t count =
+        std::min({ctx.cacheItems.size(), row.appItemRects.size(), row.appDeleteRects.size()});
+    for (size_t i = 0; i < count; ++i) {
+        const auto& item = ctx.cacheItems[i];
+        const D2D1_RECT_F card = row.appItemRects[i];
+        if (i > 0 && item.protectedAsset && !ctx.cacheItems[i - 1].protectedAsset) {
+            const float sepY = card.top - kCacheProtectedGap * 0.5f;
+            if (auto* sepBrush = painter.brush(p.separator)) {
+                painter.target()->DrawLine(D2D1::Point2F(card.left + 4.0f, sepY),
+                                           D2D1::Point2F(card.right - 4.0f, sepY), sepBrush, 1.0f);
+            }
+        }
+        painter.fillRoundRect(p.controlFill, card, 7.0f);
+
+        const D2D1_RECT_F actionRect = row.appDeleteRects[i];
+        const float textRight = actionRect.left - 12.0f;
+        painter.drawTrimmedText(
+            item.name, nameFormat,
+            D2D1::RectF(card.left + 12.0f, card.top + 3.0f, textRight, card.top + 23.0f), p.text);
+        painter.drawTrimmedText(
+            item.detail, detailFormat,
+            D2D1::RectF(card.left + 12.0f, card.top + 22.0f, textRight, card.bottom - 3.0f),
+            p.textSecondary);
+
+        const bool actionEnabled = cacheItemActionEnabled(item);
+        const bool actionHovered = actionEnabled && hoverOption == static_cast<int>(i);
+        const bool actionPressed = actionEnabled && pressedOption == static_cast<int>(i);
+        const D2D1_COLOR_F fill = !actionEnabled ? p.listHover
+                                  : actionPressed ? p.controlPressed
+                                  : actionHovered ? p.controlHover
+                                                  : p.controlFill;
+        painter.fillRoundRect(fill, actionRect, 6.0f);
+        painter.strokeRoundRect(actionEnabled ? p.cardStroke : p.disabled, actionRect, 1.0f, 6.0f);
+        const wchar_t* actionText = item.busy ? L"清理中…" : L"清理";
+        painter.drawText(actionText, actionFormat, actionRect,
+                         actionEnabled ? p.text : p.disabled);
+    }
+
+    if (ctx.cacheItems.empty()) {
+        const float listTop = row.cardRect.top + kIdleAppsListTop;
+        painter.drawText(L"暂无缓存类别", detailFormat,
                          D2D1::RectF(row.cardRect.left + 24.0f, listTop + 10.0f,
                                      row.cardRect.right - 24.0f, listTop + 34.0f),
                          p.textSecondary);

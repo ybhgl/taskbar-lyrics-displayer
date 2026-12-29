@@ -1,6 +1,8 @@
 #include "app/application_internal.h"
+#include "diagnostics/self_healing.h"
 #include "plugins/kugou/kugou_timeline_protocol.h"
 #include "ui/settings/ids.h"
+#include "util/text_encoding.h"
 
 #include <winver.h>
 
@@ -290,6 +292,15 @@ void App::onKugouTimelineStatusChanged() {
     if (state == kugouTimelineState_)
         return;
     kugouTimelineState_ = state;
+    if (state == KugouTimelineState::Unsupported || state == KugouTimelineState::Failed) {
+        diagnostics::self_healing::record(
+            diagnostics::HealingCategory::PluginRetry,
+            state == KugouTimelineState::Unsupported ? diagnostics::HealingOutcome::Degraded
+                                                     : diagnostics::HealingOutcome::Failed,
+            state == KugouTimelineState::Unsupported ? "kugou_plugin_unsupported"
+                                                     : "kugou_plugin_failed",
+            "version=" + text_encoding::toUtf8(kugouPluginVersion_));
+    }
     refreshSettingsDialog(true);
 }
 

@@ -82,7 +82,46 @@ enum class SongTransitionStyle {
     CoverFlip,
 };
 
+// 长前奏与长间奏指示器表现样式；默认保持原有三点呼吸脉动。
+enum class InterludeIndicatorStyle {
+    Dots,
+    CountdownBar,
+    FloatingNotes,
+    AudioPulse,
+};
+
+// 切歌弹窗停靠位置（按设置页 2 行 × 3 列顺序排列；默认中下）。
+enum class SongToastPosition {
+    TopLeft = 0,
+    TopCenter = 1,
+    TopRight = 2,
+    BottomLeft = 3,
+    BottomCenter = 4,
+    BottomRight = 5,
+};
+
 enum class LyricAlignment {
+    Left,
+    Center,
+    Right,
+};
+
+// 歌曲信息显示的字段；默认显示歌名、歌手与专辑。
+enum class SongInfoContent {
+    Title,
+    TitleArtist,
+    TitleArtistAlbum,
+};
+
+// 歌曲信息位置：封面右侧的独立分栏，或叠放在歌词上方（竖向任务栏为歌词旁的一列）。
+enum class SongInfoPosition {
+    Column,
+    AboveLyrics,
+};
+
+// 歌曲信息对齐：跟随歌词对齐，或单独选择左、中、右。
+enum class SongInfoAlignment {
+    FollowLyric,
     Left,
     Center,
     Right,
@@ -180,6 +219,13 @@ struct TaskbarAnchorOption {
 enum class ResourcePlacement {
     Start,
     End,
+};
+
+// 资源监视标签显示方式：文字名称、矢量图标，或常态隐藏（翻页或悬停时短暂提示名称）。
+enum class ResourceLabelStyle {
+    Text = 0,
+    Icon = 1,
+    Hidden = 2,
 };
 
 // 资源监视项标识与显示顺序。数组保存的是标识排列，而非各指标的开关状态。
@@ -357,13 +403,15 @@ struct DockResourceVisibility {
     bool diskUsage = false;    // 磁盘利用率，默认关闭
     bool batteryUsage = false; // 电池电量，默认关闭
     bool smallFont = false; // 性能监测用小一号字，块与块之间更紧凑
-    bool hideLabels = false; // 隐藏指标标签，常态仅显示数值，翻页或悬停时短暂提示
+    ResourceLabelStyle labelStyle = ResourceLabelStyle::Text;
     ResourcePlacement placement = ResourcePlacement::End; // 仅内嵌模式生效，Dock 固定在右侧
     DockResourceOrder order = defaultDockResourceOrder(); // 指标标识的显示顺序
     constexpr bool hasAnyMetric() const noexcept {
         return cpuUsage || memoryUsage || download || upload || gpuUsage || cpuFrequency ||
                diskUsage || batteryUsage;
     }
+    constexpr bool hideLabels() const noexcept { return labelStyle == ResourceLabelStyle::Hidden; }
+    constexpr bool iconLabels() const noexcept { return labelStyle == ResourceLabelStyle::Icon; }
     bool operator==(const DockResourceVisibility&) const = default;
 };
 
@@ -450,6 +498,9 @@ struct FloatingLayout {
     FloatingPanelArrangement panelArrangement = FloatingPanelArrangement::Parallel;
     // 扇形弯曲程度（百分比）：越大圆心越近，相邻行转角越大。
     int panelFanCurvature = 50;
+    // 歌词面板景深模糊：远离焦点行的上下歌词随距离递增模糊；强度为百分比（10~100）。
+    bool panelDepthBlur = false;
+    int panelDepthBlurStrength = 50;
     bool operator==(const FloatingLayout&) const = default;
 };
 
@@ -464,6 +515,8 @@ inline constexpr int kFloatingPanelLinesMax = 9;
 inline constexpr int kFloatingPanelTiltMax = 30;
 inline constexpr int kFloatingPanelFanCurvatureMin = 10;
 inline constexpr int kFloatingPanelFanCurvatureMax = 100;
+inline constexpr int kFloatingPanelDepthBlurMin = 10;
+inline constexpr int kFloatingPanelDepthBlurMax = 100;
 
 // 歌词面板倾斜预设：正视、左侧斜放、右侧斜放、仰视、俯视，设置页按此顺序展示。
 struct FloatingPanelTiltPreset {

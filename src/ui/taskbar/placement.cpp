@@ -583,11 +583,16 @@ WindowPlacement interpolateWindowPlacement(const WindowPlacement& from,
     auto lerp = [clamped](int a, int b) {
         return static_cast<int>(std::lround(a + (b - a) * clamped));
     };
+    // 按四条边界插值，避免 x 与 width 独立取整导致固定右/下边缘在帧间 ±1px 抖动。
+    const int left = lerp(from.x, to.x);
+    const int top = lerp(from.y, to.y);
+    const int right = lerp(from.x + from.width, to.x + to.width);
+    const int bottom = lerp(from.y + from.height, to.y + to.height);
     WindowPlacement result = to;
-    result.x = lerp(from.x, to.x);
-    result.y = lerp(from.y, to.y);
-    result.width = lerp(from.width, to.width);
-    result.height = lerp(from.height, to.height);
+    result.x = left;
+    result.y = top;
+    result.width = std::max(1, right - left);
+    result.height = std::max(1, bottom - top);
     return result;
 }
 } // namespace taskbar_detail

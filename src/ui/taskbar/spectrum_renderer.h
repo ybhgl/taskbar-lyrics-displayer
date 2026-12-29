@@ -38,7 +38,7 @@ struct SpectrumContext {
     uint32_t effects{};
     bool background{};
     int opacity{};
-    COLORREF playedColor{};
+    D2D1_COLOR_F playedColor{49.0f / 255.0f, 194.0f / 255.0f, 124.0f / 255.0f, 1.0f};
     float compactHeight{};
     bool playing = false;
     bool minimal = false;
@@ -60,6 +60,7 @@ public:
     const auto& bands() const { return spectrumBands_; }
     bool consumeRedraw() { return std::exchange(redraw_, false); }
     void createBrushes();
+    void updatePlayedColor(const D2D1_COLOR_F& color);
     void discardDeviceResources();
     void drawCluster(float x, float height, float width, int count);
     bool backgroundWaveEnabled() const;
@@ -103,7 +104,10 @@ private:
     }
     void requestFrame() { redraw_ = true; }
     static ULONGLONG monotonicNowMs() { return taskbar_detail::monotonicNowMs(); }
+    D2D1_COLOR_F resolveBaseColor() const;
+    void rebuildBarGradientBrush(ID2D1RenderTarget* rt, const D2D1_COLOR_F& spectrumBase);
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brushSpectrumBarGradient_;
+    bool barGradientBrushDirty_ = false;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushSpectrum_;
     std::array<float, kPresentationSpectrumBands> spectrumBands_{};
     std::array<float, kPresentationSpectrumBands> spectrumPeaks_{};

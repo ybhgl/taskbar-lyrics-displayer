@@ -94,6 +94,15 @@ struct SmtcSelectionConfig {
     std::vector<std::wstring> highPrioritySources; // 按优先级由高到低排列。
 };
 
+struct SmtcHostDiagnostics {
+    bool running = false;
+    uint32_t pid = 0;
+    unsigned restartCount = 0;
+    uint32_t lastExitCode = 0;
+    uint64_t lastUptimeMs = 0;
+    uint64_t commandOverflowCount = 0;
+};
+
 // 监听受支持的系统媒体会话。WinRT 会话访问在独立的 SMTC 子进程中完成，
 // 系统组件异常只结束子进程；子进程重启期间保留最后一份快照。
 class SmtcMonitor {
@@ -118,6 +127,7 @@ public:
     // 返回运行期间检测到的所有非内置 SMTC 会话来源标识（去重、按最近活跃优先）。
     std::vector<std::wstring> observedGenericSources() const;
     SmtcSourceSelection sourceSelection() const;
+    SmtcHostDiagnostics hostDiagnostics() const;
     void selectSource(std::wstring appUserModelId); // 传空值恢复自动选择
     void cycleSource(int steps);
     SmtcSnapshot snapshot() const; // 当前快照（Playing 时进度已插值）

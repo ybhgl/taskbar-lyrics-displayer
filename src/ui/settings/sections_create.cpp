@@ -77,9 +77,15 @@ void SettingsSections::createDisplayRows() {
     addHeader(0, L"伴听宠物");
     Row& petVisible = addRow(
         0, kIdPetVisible, ControlKind::Toggle, L"显示伴听宠物",
-        L"在沉浸、Dock 模式的任务栏和媒体卡片中显示；关闭后不再为宠物预留空间。", 40.0f,
+        L"在沉浸和 Dock 模式的任务栏中显示；关闭后不再为宠物预留空间。", 40.0f,
         kRowTallH);
     petVisible.checked = state.petVisible;
+    Row& petEmbedded = addRow(
+        0, kIdPetEmbeddedVisible, ControlKind::Toggle, L"在内嵌模式显示",
+        L"宠物位于内嵌歌词最右侧，只做原地动作；任务栏空间不足时自动隐藏，竖向和小任务栏下不显示。",
+        40.0f, kRowTallH);
+    petEmbedded.checked = state.petEmbeddedVisible;
+    updatePetRowsEnabled();
     addHeader(0, L"开机启动");
     addRadio(0, kIdAutoStartMode, L"开机自启动方式",
              L"管理员权限方式会在登录时静默以管理员身份启动（不弹 UAC），用于完整显示按进程网络流量；切换时可能请求管理员授权。",
@@ -197,6 +203,21 @@ void SettingsSections::createTaskbarModeRows() {
     panelFanCurvature.value = std::clamp(state.floatingPanelFanCurvature,
                                          kFloatingPanelFanCurvatureMin,
                                          kFloatingPanelFanCurvatureMax);
+    const bool panelBlurAllowed = panelActive && !minimalModeActive();
+    Row& panelDepthBlur = addRow(
+        kTaskbarModePage, kIdFloatingPanelDepthBlur, ControlKind::Toggle, L"景深模糊",
+        L"远离焦点行的上下歌词随距离递增高斯模糊，突出当前句；极简模式下暂停。", 40.0f, kRowTallH);
+    panelDepthBlur.checked = state.floatingPanelDepthBlur;
+    panelDepthBlur.enabled = panelBlurAllowed;
+    Row& panelDepthBlurStrength = addSlider(
+        kTaskbarModePage, kIdFloatingPanelDepthBlurStrength, L"模糊强度",
+        state.floatingPanelDepthBlurStrength, panelBlurAllowed && state.floatingPanelDepthBlur,
+        nullptr, kRowH);
+    panelDepthBlurStrength.minValue = kFloatingPanelDepthBlurMin;
+    panelDepthBlurStrength.maxValue = kFloatingPanelDepthBlurMax;
+    panelDepthBlurStrength.value = std::clamp(state.floatingPanelDepthBlurStrength,
+                                              kFloatingPanelDepthBlurMin,
+                                              kFloatingPanelDepthBlurMax);
     // 预设只做一次性套用，不保留选中态；实际角度以下方两个滑块为准。
     addRadio(kTaskbarModePage, kIdFloatingPanelTiltPreset, L"倾斜预设",
              L"一键套用常用角度，可再用下方两个滑块微调。",
@@ -296,6 +317,9 @@ void SettingsSections::createResourceMonitorRows() {
     resourceMetrics.options = {L"CPU 使用率", L"内存使用率", L"上行速度",
                                L"下行速度",   L"GPU 使用率", L"CPU 频率",
                                L"磁盘使用率", L"电池电量"};
+    const bool resourceExtrasEnabled =
+        state.taskbarViewMode == 2 ||
+        (state.taskbarViewMode == 0 && state.embeddedResourceMonitor);
     addButton(kResourceMonitorPage, kIdResourceHardwareGpu, L"监视的 GPU",
               L"自动优先当前占用最高的 GPU；手动选择后固定监视，缺失时自动回退。", L"自动",
               kRowTallH);
@@ -321,12 +345,10 @@ void SettingsSections::createResourceMonitorRows() {
         addRow(kResourceMonitorPage, kIdDockResourceSmallFont, ControlKind::Toggle, L"紧凑显示",
                L"缩小资源监视字号，收紧双行布局的行距。", 40.0f, kRowTallH);
     dockResourceSmallFont.checked = state.dockResourceSmallFont;
-    Row& dockResourceHideLabels =
-        addRow(kResourceMonitorPage, kIdDockResourceHideLabels, ControlKind::Toggle,
-               L"隐藏监控标签",
-               L"只显示数值，翻页或悬停时短暂显示指标名称。",
-               40.0f, kRowTallH);
-    dockResourceHideLabels.checked = state.dockResourceHideLabels;
+    addRadio(kResourceMonitorPage, kIdDockResourceLabelStyle, L"监控标签",
+             L"选择显示文字或图标；隐藏时仅显示数值，翻页或悬停时短暂提示名称。",
+             {L"文字", L"图标", L"隐藏"}, std::clamp(state.dockResourceLabelStyle, 0, 2),
+             resourceExtrasEnabled, kRowTallH);
 
     addHeader(kResourceMonitorPage, L"低电量提醒");
     Row& batteryAlert = addRow(
@@ -365,14 +387,8 @@ void SettingsSections::createResourceMonitorRows() {
         kResourceMonitorPage, kIdBatteryAlertPreview, L"预览低电量提醒",
         L"按现有设置预览提醒弹窗，使用当前电池或示例设备。", L"预览弹窗", kRowTallH);
     batteryAlertPreview.enabled = !minimal && state.batteryAlertEnabled;
-
-    const bool resourceExtrasEnabled =
-        state.taskbarViewMode == 2 ||
-        (state.taskbarViewMode == 0 && state.embeddedResourceMonitor);
     resourceMetrics.enabled = resourceExtrasEnabled;
     if (auto* row = findRow(kIdDockResourceSmallFont))
-        row->enabled = resourceExtrasEnabled;
-    if (auto* row = findRow(kIdDockResourceHideLabels))
         row->enabled = resourceExtrasEnabled;
 }
 
@@ -450,6 +466,17 @@ void SettingsSections::createCoverBackgroundRows() {
     const bool minimal = minimalModeActive();
     addHeader(kCoverBackgroundPage, L"歌曲信息与封面");
     addToggle(kCoverBackgroundPage, kIdSongInfo, L"显示歌曲信息", state.songInfoVisible);
+    addRadio(kCoverBackgroundPage, kIdSongInfoContent, L"歌曲信息内容", nullptr,
+             {L"仅歌名", L"歌名与歌手", L"歌名、歌手与专辑"},
+             std::clamp(state.songInfoContent, 0, 2), true, kRowTallH);
+    addRadio(kCoverBackgroundPage, kIdSongInfoPosition, L"歌曲信息位置",
+             L"「歌词区域显示」在横向任务栏中位于歌词上方，竖向任务栏中为歌词旁的一列；此时暂不"
+             L"显示双行歌词、翻译、罗马音与星尘跟唱，小任务栏或宽度不足时按独立区域显示。",
+             {L"独立区域显示", L"歌词区域显示"}, std::clamp(state.songInfoPosition, 0, 1), true,
+             kRowTallH);
+    addRadio(kCoverBackgroundPage, kIdSongInfoAlignment, L"歌曲信息对齐", nullptr,
+             {L"跟随歌词", L"左对齐", L"居中", L"右对齐"},
+             std::clamp(state.songInfoAlignment, 0, 3), true, kRowTallH);
     Row& albumCover = addRow(kCoverBackgroundPage, kIdAlbumCover, ControlKind::Toggle,
                              L"显示专辑封面",
                              L"点击专辑封面可以打开当前音乐播放器；播放器最小化到托盘后无法唤醒时，"
@@ -462,6 +489,17 @@ void SettingsSections::createCoverBackgroundRows() {
     addRadio(kCoverBackgroundPage, kIdCoverEffect, L"专辑封面效果", nullptr,
              {L"默认", L"黑胶唱片", L"呼吸光晕", L"叠放卡片", L"进度环"},
              minimal ? 0 : static_cast<int>(state.coverEffect), true, kCoverEffectRowH);
+    addHeader(kCoverBackgroundPage, L"暂停时隐藏");
+    Row& pauseHideLyrics = addRow(
+        kCoverBackgroundPage, kIdPauseHideLyrics, ControlKind::Toggle, L"暂停时隐藏歌词",
+        L"歌词与频谱一并隐藏，窗口按剩余内容收窄；封面和歌曲信息也不显示时改为音乐图标，"
+        L"内嵌控件为悬浮显示时，鼠标停在窗口上展开播放控件。",
+        40.0f, kRowTallH);
+    pauseHideLyrics.checked = state.pauseHideLyrics;
+    addToggle(kCoverBackgroundPage, kIdPauseHideCover, L"暂停时隐藏专辑封面",
+              state.pauseHideCover);
+    addToggle(kCoverBackgroundPage, kIdPauseHideSongInfo, L"暂停时隐藏歌曲信息",
+              state.pauseHideSongInfo);
     addHeader(kCoverBackgroundPage, L"背景效果");
     Row& progressBackground = addRow(
         kCoverBackgroundPage, kIdProgressBackground, ControlKind::Toggle, L"播放进度背景",
@@ -621,7 +659,7 @@ void SettingsSections::createSongToastRows() {
     addHeader(kSongToastPage, L"切歌弹窗");
     Row& songToast =
         addRow(kSongToastPage, kIdSongToast, ControlKind::Toggle, L"切歌时弹出歌曲信息",
-               L"在所选显示器短暂显示封面、标题和艺术家，不响应鼠标。",
+               L"在所选显示器短暂显示封面、标题和艺术家，附带底边倒计时与主色微光边框。",
                40.0f, kRowTallH);
     songToast.checked = minimal ? false : state.songToastEnabled;
     songToast.enabled = !minimal;
@@ -634,13 +672,22 @@ void SettingsSections::createSongToastRows() {
     Row& songToastSkipFullscreen = addToggle(kSongToastPage, kIdSongToastSkipFullscreen,
                                              L"全屏应用时关闭弹窗", state.songToastSkipFullscreen);
     songToastSkipFullscreen.enabled = !minimal && state.songToastEnabled;
+    Row& songToastInteractive = addRow(
+        kSongToastPage, kIdSongToastInteractive, ControlKind::Toggle,
+        L"允许悬停交互与切歌控制",
+        L"关闭时保持鼠标穿透；开启后悬停暂停倒计时，并在右侧显示上一首、播放/暂停与下一首按钮。",
+        40.0f, kRowTallH);
+    songToastInteractive.checked = state.songToastInteractive;
+    songToastInteractive.enabled = !minimal && state.songToastEnabled;
     addHeader(kSongToastPage, L"弹出位置");
     addRadio(kSongToastPage, kIdSongToastMonitor, L"显示器选择",
              L"弹窗出现时确定，之后不随鼠标移动。", {L"主显示器", L"当前鼠标所在显示器"},
              state.songToastFollowMouseMonitor ? 1 : 0, !minimal && state.songToastEnabled,
              kRowTallH);
-    addRadio(kSongToastPage, kIdSongToastPosition, L"切歌弹窗位置", nullptr, {L"中上", L"中下"},
-             state.songToastPosition, !minimal && state.songToastEnabled, kSongToastPositionRowH);
+    addRadio(kSongToastPage, kIdSongToastPosition, L"切歌弹窗位置", nullptr,
+             {L"左上", L"中上", L"右上", L"左下", L"中下", L"右下"},
+             std::clamp(state.songToastPosition, 0, 5), !minimal && state.songToastEnabled,
+             kSongToastPositionRowH);
     addHeader(kSongToastPage, L"效果预览");
     Row& songToastPreview =
         addButton(kSongToastPage, kIdSongToastPreview, L"预览切歌弹窗",
@@ -684,7 +731,18 @@ void SettingsSections::createPerformanceRows() {
              {L"低渲染", L"完全停止", L"极简"}, std::clamp(state.fullscreenRenderMode, 0, 2),
              state.fullscreenRenderModeEnabled, kRowH);
     addHeader(kPerformancePage, L"存储");
-    addButton(kPerformancePage, kIdCacheCleanup, L"清除缓存", L"", L"选择内容…", kRowTallH);
+    addRadio(kPerformancePage, kIdMediaCacheLimit, L"媒体缓存上限",
+             L"在线歌词与专辑封面按最近使用自动淘汰，总上限按比例分配给封面与歌词。",
+             {L"50 MB", L"100 MB", L"200 MB", L"500 MB", L"不限制"},
+             mediaCacheLimitOptionIndex(state.mediaCacheLimitMb), true, kRowTallH);
+    addRadio(kPerformancePage, kIdAiCacheLimit, L"AI 缓存上限",
+             L"翻译、彩蛋、宠物与识别等 AI 缓存按最近使用自动淘汰，并限制单类小文件总数。",
+             {L"20 MB", L"50 MB", L"100 MB", L"200 MB", L"不限制"},
+             aiCacheLimitOptionIndex(state.aiCacheLimitMb), true, kRowTallH);
+    addButton(kPerformancePage, kIdCacheCleanup, L"一键清理缓存", L"", L"一键清理", kRowTallH);
+    addRow(kPerformancePage, kIdCacheList, ControlKind::AppList, L"分类缓存管理",
+           L"按类别查看占用并单独清理，当前正在显示的歌词、封面与空闲内容不受影响。", 0.0f,
+           kRowTallH);
     updateCacheCleanupRow();
 }
 
@@ -704,13 +762,15 @@ void SettingsSections::create() {
     rows[kLyricsPage] = settings_ui::createLyricRows(state);
     rows[kAiPage] = settings_ui::createAiRows(state);
     // 子设置须紧跟其父项或同组的其他子设置，绘制时据此省略父子之间的分隔线。
-    for (const int id : {kIdPickUiFont, kIdPlatformIcon, kIdCoverEffect,
+    for (const int id : {kIdPickUiFont, kIdPetEmbeddedVisible, kIdSongInfoContent,
+                         kIdSongInfoPosition, kIdSongInfoAlignment, kIdPlatformIcon, kIdCoverEffect,
                          kIdProgressBackgroundOpacity, kIdCoverBackgroundOpacity,
                          kIdIdleQuoteBackgroundScope, kIdAppBarEdge, kIdFloatingBarScale,
                          kIdFloatingBarSecondaryScale, kIdFloatingBarSecondaryEffects,
                          kIdFloatingPanelScale, kIdFloatingPanelLines,
                          kIdFloatingPanelControls,
                          kIdFloatingPanelArrangement, kIdFloatingPanelFanCurvature,
+                         kIdFloatingPanelDepthBlur, kIdFloatingPanelDepthBlurStrength,
                          kIdFloatingPanelTiltPreset, kIdFloatingPanelYaw, kIdFloatingPanelPitch,
                          kIdDockResourcePlacement, kIdBatteryAlertDevices, kIdBatteryAlertDuration,
                          kIdBatteryAlertSkipFullscreen, kIdIdleQuote, kIdIdleCustomWelcome,
@@ -719,8 +779,10 @@ void SettingsSections::create() {
                          kIdFloatingCardLyricPanel,
                          kIdGenericSmtcFilterMode, kIdFloatingCardBackgroundColor,
                          kIdFloatingCardFollowAlbum, kIdSongToastDuration,
-                         kIdSongToastSkipFullscreen, kIdFullscreenRenderModeMonitor,
+                         kIdSongToastSkipFullscreen, kIdSongToastInteractive,
+                         kIdFullscreenRenderModeMonitor,
                          kIdFullscreenRenderMode, kIdSpectrumColor, kIdSpectrumOpacity,
+                         kIdInterludeIndicatorStyle,
                          kIdSecondaryType, kIdCustomLocalLyricsPath, kIdCustomLocalLyricsScope,
                          kIdQqLocalLyricsPath}) {
         if (auto* row = findRow(id))

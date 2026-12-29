@@ -2,9 +2,10 @@
 
 #include "logging/runtime_logger.h"
 #include "lyric/ai_chat_client.h"
+#include "lyric/ai_request_scheduler.h"
 #include "lyric/lyric_http.h"
 #include "lyric/lyric_matching.h"
-#include "util/background_threads.h"
+#include "util/cache_cleanup.h"
 
 #include <atomic>
 #include <chrono>
@@ -46,6 +47,7 @@ bool loadCache(const std::wstring& path, AiTrackMatchResult& result) {
         result.artist = lyric_detail::toWide(value.value("artist", std::string()));
         if (result.found && result.title.empty())
             return false;
+        cache_cleanup::touchFileMtimeIfStale(path);
         return true;
     } catch (...) {
         return false;
@@ -78,8 +80,8 @@ constexpr char kSystemPrompt[] =
     "只输出 JSON 对象，格式为 {\"found\":true,\"title\":\"歌曲名\",\"artist\":\"演唱者\"}，"
     "不要输出 Markdown 代码块或其他说明。";
 
-void fetchFromService(const AiTrackMatchRequest& request, std::atomic<bool>& shutdown,
-                      const std::atomic<bool>& cancel, AiTrackMatchResult& result) {
+int64_t fetchFromService(const AiTrackMatchRequest& request, std::atomic<bool>& shutdown,
+                         const std::atomic<bool>& cancel, AiTrackMatchResult& result) {
     json input;
     input["title"] = lyric_detail::toUtf8(request.title);
     input["artist"] = lyric_detail::toUtf8(request.artist);
@@ -107,12 +109,13 @@ void fetchFromService(const AiTrackMatchRequest& request, std::atomic<bool>& shu
     std::string content;
     result.error = ai_chat::responseContent(response, content);
     if (!result.error.empty())
-        return;
+        return response.retryAfterMs;
     if (!ai_track_match::parseResponse(content, result.found, result.title, result.artist)) {
         result.error = L"AI 返回的识别结果格式无法识别";
-        return;
+        return response.retryAfterMs;
     }
     result.ok = true;
+    return response.retryAfterMs;
 }
 
 // 结果与原始元数据相同时再检索也不会改变结果，按未识别处理。
@@ -161,61 +164,107 @@ bool parseResponse(const std::string& content, bool& found, std::wstring& title,
 } // namespace ai_track_match
 
 struct AiTrackMatchProvider::Impl {
-    std::atomic<bool> shutdown{false};
-    BackgroundThreads threads;
+    std::unique_ptr<AiRequestScheduler> ownedScheduler;
+    AiRequestScheduler* scheduler = nullptr;
 
-    ~Impl() {
-        shutdown.store(true);
-        threads.stopAndJoin();
+    explicit Impl(AiRequestScheduler* shared) {
+        if (shared) {
+            scheduler = shared;
+        } else {
+            ownedScheduler = std::make_unique<AiRequestScheduler>();
+            scheduler = ownedScheduler.get();
+        }
     }
 };
 
-AiTrackMatchProvider::AiTrackMatchProvider() : impl_(std::make_unique<Impl>()) {
+AiTrackMatchProvider::AiTrackMatchProvider(AiRequestScheduler* scheduler)
+    : impl_(std::make_unique<Impl>(scheduler)) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
 AiTrackMatchProvider::~AiTrackMatchProvider() = default;
 
 void AiTrackMatchProvider::cancelRequest(uint64_t id) {
-    if (impl_)
-        impl_->threads.cancel(id);
+    if (impl_ && impl_->scheduler)
+        impl_->scheduler->cancel(id);
 }
 
 uint64_t AiTrackMatchProvider::requestAsync(AiTrackMatchRequest request, ResultCallback cb) {
-    Impl* impl = impl_.get();
-    return impl->threads.start([impl, request = std::move(request), cb = std::move(cb)](
-                                   const std::atomic<bool>& cancel) mutable {
-        const auto started = std::chrono::steady_clock::now();
-        AiTrackMatchResult result;
+    AiRequestScheduler* scheduler = impl_->scheduler;
+    auto sharedReq = std::make_shared<AiTrackMatchRequest>(std::move(request));
+    auto sharedCb = std::make_shared<ResultCallback>(std::move(cb));
+    const auto started = std::chrono::steady_clock::now();
+    return scheduler->submit([scheduler, sharedReq, sharedCb, started](
+                                 uint64_t, const std::atomic<bool>& cancel)
+                                 -> std::optional<AiScheduledTask> {
+        auto emit = [&](AiTrackMatchResult result) {
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            runtime_log::writef(L"[lyric][ai-match] result=%ls source=%ls found=%d "
+                                L"input-title=\"%ls\" input-artist=\"%ls\" title=\"%ls\" "
+                                L"artist=\"%ls\" elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", result.found ? 1 : 0,
+                                sharedReq->title.c_str(), sharedReq->artist.c_str(),
+                                result.title.c_str(), result.artist.c_str(),
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            if (!scheduler->shutdownFlag().load() && !cancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+        };
+        const std::wstring path = cachePath(*sharedReq);
         try {
-            const std::wstring path = cachePath(request);
-            if (!path.empty() && loadCache(path, result)) {
-                result.ok = true;
-                result.fromCache = true;
-            } else {
-                result = {};
-                fetchFromService(request, impl->shutdown, cancel, result);
-                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel.load())
-                    saveCache(path, request, result);
+            AiTrackMatchResult cached;
+            if (!path.empty() && loadCache(path, cached)) {
+                cached.ok = true;
+                cached.fromCache = true;
+                dropUnchanged(*sharedReq, cached);
+                emit(std::move(cached));
+                return std::nullopt;
             }
-            if (result.ok)
-                dropUnchanged(request, result);
         } catch (...) {
-            result = {};
-            result.error = L"AI 识别歌曲失败";
         }
-        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now() - started)
-                               .count();
-        runtime_log::writef(L"[lyric][ai-match] result=%ls source=%ls found=%d "
-                            L"input-title=\"%ls\" input-artist=\"%ls\" title=\"%ls\" "
-                            L"artist=\"%ls\" elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
-                            result.ok ? L"success" : L"failed",
-                            result.fromCache ? L"cache" : L"service", result.found ? 1 : 0,
-                            request.title.c_str(), request.artist.c_str(), result.title.c_str(),
-                            result.artist.c_str(), static_cast<long long>(result.elapsedMs),
-                            result.httpStatus, result.networkError, result.error.c_str());
-        if (!impl->shutdown.load() && !cancel.load() && cb)
-            cb(std::move(result));
+        AiScheduledTask task;
+        task.priority = AiRequestPriority::High;
+        task.serviceKey = ai_chat::normalizeServiceKey(sharedReq->service.baseUrl);
+        task.maxRateLimitRetries = 1;
+        task.run = [scheduler, sharedReq, sharedCb, path,
+                    started](const std::atomic<bool>& taskCancel,
+                             bool isFinalAttempt) -> AiScheduledOutcome {
+            AiTrackMatchResult result;
+            int64_t retryAfterMs = 0;
+            try {
+                retryAfterMs = fetchFromService(*sharedReq, scheduler->shutdownFlag(), taskCancel,
+                                                result);
+                if (result.ok && !path.empty() && !scheduler->shutdownFlag().load() &&
+                    !taskCancel.load())
+                    saveCache(path, *sharedReq, result);
+                if (result.ok)
+                    dropUnchanged(*sharedReq, result);
+            } catch (...) {
+                result = {};
+                result.error = L"AI 识别歌曲失败";
+            }
+            const AiScheduledOutcome outcome{result.httpStatus, retryAfterMs};
+            if (result.httpStatus == 429 && !isFinalAttempt)
+                return outcome;
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            runtime_log::writef(L"[lyric][ai-match] result=%ls source=%ls found=%d "
+                                L"input-title=\"%ls\" input-artist=\"%ls\" title=\"%ls\" "
+                                L"artist=\"%ls\" elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", result.found ? 1 : 0,
+                                sharedReq->title.c_str(), sharedReq->artist.c_str(),
+                                result.title.c_str(), result.artist.c_str(),
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            if (!scheduler->shutdownFlag().load() && !taskCancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+            return outcome;
+        };
+        return task;
     });
 }

@@ -125,12 +125,12 @@ bool loadLocalLyricBundle(const LocalLyricBundle& bundle, std::vector<LyricLine>
     return !out.empty();
 }
 
-bool localLyricTitleMatches(const LocalLyricBundle& bundle, const std::wstring& title) {
-    const std::wstring query = normalizeTitle(title);
-    if (query.empty())
+bool localLyricTitleMatchesNormalized(const LocalLyricBundle& bundle,
+                                      const std::wstring& normalizedQuery) {
+    if (normalizedQuery.empty())
         return false;
-    for (const auto& candidate : bundle.titles) {
-        if (normalizeTitle(candidate) == query)
+    for (const auto& candidate : bundle.normalizedTitles) {
+        if (candidate == normalizedQuery)
             return true;
     }
     return false;
@@ -148,23 +148,25 @@ std::wstring joinLocalArtists(const std::vector<std::wstring>& artists) {
     return result;
 }
 
-bool localArtistSubsetMatches(const std::wstring& localKey, const std::wstring& queryKey) {
-    const auto localArtists = splitLocalField(localKey, L'\x1f');
-    const auto queryArtists = splitLocalField(queryKey, L'\x1f');
-    if (localArtists.empty() || queryArtists.empty())
+bool localArtistSubsetMatchesPrepared(const LocalLyricBundle& bundle,
+                                      const std::vector<std::wstring>& queryArtists,
+                                      const std::wstring& queryJoined) {
+    if (bundle.artistTokens.empty() || queryArtists.empty())
         return false;
 
     // 某些 QQ 文件会把歌手名中的句点/空格也编码成下划线，例如
     // “G.E.M. 邓紫棋”会保存为“G_E_M_邓紫棋”。先比较完整序列，
     // 同时不影响真正的多歌手“歌手A_歌手B”匹配。
-    if (joinLocalArtists(localArtists) == joinLocalArtists(queryArtists))
+    if (bundle.joinedArtists == queryJoined)
         return true;
 
-    if (localArtists.size() == queryArtists.size())
+    if (bundle.artistTokens.size() == queryArtists.size())
         return false;
 
-    const auto& subset = localArtists.size() < queryArtists.size() ? localArtists : queryArtists;
-    const auto& superset = localArtists.size() < queryArtists.size() ? queryArtists : localArtists;
+    const auto& subset =
+        bundle.artistTokens.size() < queryArtists.size() ? bundle.artistTokens : queryArtists;
+    const auto& superset =
+        bundle.artistTokens.size() < queryArtists.size() ? queryArtists : bundle.artistTokens;
     return std::all_of(subset.begin(), subset.end(), [&](const auto& artist) {
         return std::find(superset.begin(), superset.end(), artist) != superset.end();
     });
@@ -242,6 +244,12 @@ std::shared_ptr<LocalLyricIndex> buildLocalLyricIndex(const std::wstring& root,
         std::error_code ec;
         if (!std::filesystem::is_directory(rootPath, ec) || ec)
             return index;
+        std::error_code timeEc;
+        const auto writeTime = std::filesystem::last_write_time(rootPath, timeEc);
+        if (!timeEc) {
+            index->rootWriteTime = writeTime;
+            index->hasRootWriteTime = true;
+        }
 
         std::map<std::wstring, LocalLyricBundle> groups;
         const auto options = std::filesystem::directory_options::skip_permission_denied;
@@ -303,11 +311,28 @@ std::shared_ptr<LocalLyricIndex> buildLocalLyricIndex(const std::wstring& root,
         std::sort(index->bundles.begin(), index->bundles.end(), [](const auto& a, const auto& b) {
             return a.originalPath.wstring() < b.originalPath.wstring();
         });
-        for (size_t i = 0; i < index->bundles.size(); ++i)
-            index->byArtist[index->bundles[i].artistKey].push_back(i);
+        for (size_t i = 0; i < index->bundles.size(); ++i) {
+            auto& bundle = index->bundles[i];
+            bundle.artistTokens = splitLocalField(bundle.artistKey, L'\x1f');
+            bundle.joinedArtists = joinLocalArtists(bundle.artistTokens);
+            bundle.normalizedTitles.reserve(bundle.titles.size());
+            std::vector<std::wstring> uniqueTitles;
+            for (const auto& t : bundle.titles) {
+                std::wstring norm = normalizeTitle(t);
+                if (!norm.empty() &&
+                    std::find(uniqueTitles.begin(), uniqueTitles.end(), norm) == uniqueTitles.end()) {
+                    uniqueTitles.push_back(norm);
+                }
+                bundle.normalizedTitles.push_back(std::move(norm));
+            }
+            index->byArtist[bundle.artistKey].push_back(i);
+            for (const auto& norm : uniqueTitles)
+                index->byTitle[norm].push_back(i);
+        }
     } catch (...) {
         index->bundles.clear();
         index->byArtist.clear();
+        index->byTitle.clear();
     }
     return index;
 }
@@ -316,45 +341,61 @@ std::vector<size_t> findLocalLyricCandidates(const LocalLyricIndex& index,
                                              const std::wstring& title,
                                              const std::wstring& artist) {
     const std::wstring artistKey = normalizeLocalArtists(artist, L'/');
-    if (artistKey.empty())
+    const std::wstring queryTitle = normalizeTitle(title);
+    if (artistKey.empty() || queryTitle.empty())
         return {};
 
     std::vector<size_t> candidates;
     const auto exact = index.byArtist.find(artistKey);
     if (exact != index.byArtist.end()) {
         for (size_t bundleIndex : exact->second) {
-            if (localLyricTitleMatches(index.bundles[bundleIndex], title))
+            if (localLyricTitleMatchesNormalized(index.bundles[bundleIndex], queryTitle))
                 candidates.push_back(bundleIndex);
+        }
+        if (!candidates.empty()) {
+            std::sort(candidates.begin(), candidates.end(), [&index](size_t a, size_t b) {
+                return index.bundles[a].originalPath.wstring() <
+                       index.bundles[b].originalPath.wstring();
+            });
+            return candidates;
         }
     }
 
-    // QQ 文件和 SMTC 元数据有时各自只保存部分歌手，允许一方歌手列表作为另一方的子集。
-    for (size_t bundleIndex = 0; bundleIndex < index.bundles.size(); ++bundleIndex) {
-        const auto& bundle = index.bundles[bundleIndex];
-        if (localArtistSubsetMatches(bundle.artistKey, artistKey) &&
-            localLyricTitleMatches(bundle, title))
-            candidates.push_back(bundleIndex);
+    // QQ 文件和 SMTC 元数据有时各自只保存部分歌手，通过标题倒排表缩小范围后允许子集匹配。
+    const auto byTitleIt = index.byTitle.find(queryTitle);
+    if (byTitleIt != index.byTitle.end()) {
+        const auto queryArtists = splitLocalField(artistKey, L'\x1f');
+        const std::wstring queryJoined = joinLocalArtists(queryArtists);
+        for (size_t bundleIndex : byTitleIt->second) {
+            if (localArtistSubsetMatchesPrepared(index.bundles[bundleIndex], queryArtists,
+                                                 queryJoined)) {
+                candidates.push_back(bundleIndex);
+            }
+        }
     }
 
-    std::sort(candidates.begin(), candidates.end(), [&index](const auto& a, const auto& b) {
+    std::sort(candidates.begin(), candidates.end(), [&index](size_t a, size_t b) {
         return index.bundles[a].originalPath.wstring() < index.bundles[b].originalPath.wstring();
     });
+    candidates.erase(std::unique(candidates.begin(), candidates.end()), candidates.end());
     return candidates;
 }
 
 bool lookupLocalLyric(const LocalLyricIndex& index, const std::wstring& title,
                       const std::wstring& artist, std::vector<LyricLine>& out, SongInfo& info) {
+    const std::wstring queryTitle = normalizeTitle(title);
     for (size_t bundleIndex : findLocalLyricCandidates(index, title, artist)) {
         const auto& bundle = index.bundles[bundleIndex];
         if (loadLocalLyricBundle(bundle, out)) {
             info = {};
             info.lyricOrigin = LyricOrigin::QqMusic;
             info.matchedArtist = bundle.artist;
-            const auto query = normalizeTitle(title);
-            const auto matched = std::find_if(bundle.titles.begin(), bundle.titles.end(),
-                [&](const std::wstring& candidate) { return normalizeTitle(candidate) == query; });
-            if (matched != bundle.titles.end())
-                info.matchedTitle = *matched;
+            for (size_t i = 0; i < bundle.normalizedTitles.size() && i < bundle.titles.size(); ++i) {
+                if (bundle.normalizedTitles[i] == queryTitle) {
+                    info.matchedTitle = bundle.titles[i];
+                    break;
+                }
+            }
             return true;
         }
     }

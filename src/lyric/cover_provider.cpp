@@ -13,7 +13,11 @@
 #include <chrono>
 #include <cstdio>
 #include <cstring>
+#include <cwctype>
+#include <filesystem>
+#include <fstream>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <thread>
 #include <vector>
@@ -81,6 +85,66 @@ bool looksLikeImage(const std::vector<uint8_t>& data) {
     return data.size() >= 12 && data[0] == 'R' && data[1] == 'I' && data[2] == 'F' &&
            data[3] == 'F' && data[8] == 'W' && data[9] == 'E' && data[10] == 'B' &&
            data[11] == 'P';
+}
+
+constexpr size_t kMinCachedCoverBytes = 64;
+constexpr size_t kMaxCachedCoverBytes = 20 * 1024 * 1024;
+
+uint64_t fnv1a64(const std::string& text) {
+    uint64_t hash = 14695981039346656037ull;
+    for (unsigned char c : text) {
+        hash ^= c;
+        hash *= 1099511628211ull;
+    }
+    return hash;
+}
+
+std::wstring lowerWide(std::wstring text) {
+    std::transform(text.begin(), text.end(), text.begin(),
+                   [](wchar_t c) { return static_cast<wchar_t>(::towlower(c)); });
+    return text;
+}
+
+std::wstring coverCachePath(const std::wstring& dir, const wchar_t* prefix,
+                            const std::wstring& key) {
+    if (dir.empty() || key.empty())
+        return {};
+    wchar_t hex[17]{};
+    std::swprintf(hex, std::size(hex), L"%016llx",
+                  static_cast<unsigned long long>(fnv1a64(toUtf8(key))));
+    return dir + L"\\" + prefix + L"-" + hex + L".img";
+}
+
+std::shared_ptr<const std::vector<uint8_t>> loadCachedCover(const std::wstring& path) {
+    if (path.empty())
+        return nullptr;
+    try {
+        std::error_code ec;
+        const auto filePath = std::filesystem::path(path);
+        const uintmax_t size = std::filesystem::file_size(filePath, ec);
+        if (ec || size < kMinCachedCoverBytes || size > kMaxCachedCoverBytes)
+            return nullptr;
+        std::ifstream file(filePath, std::ios::binary);
+        if (!file)
+            return nullptr;
+        std::vector<uint8_t> data(static_cast<size_t>(size));
+        if (!file.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(size)))
+            return nullptr;
+        if (!looksLikeImage(data))
+            return nullptr;
+        cache_cleanup::touchFileMtimeIfStale(path);
+        return std::make_shared<const std::vector<uint8_t>>(std::move(data));
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void saveCachedCover(const std::wstring& path,
+                     const std::shared_ptr<const std::vector<uint8_t>>& cover) {
+    if (path.empty() || !cover || cover->size() < kMinCachedCoverBytes ||
+        cover->size() > kMaxCachedCoverBytes)
+        return;
+    cache_cleanup::writeFileAtomic(path, cover->data(), cover->size());
 }
 
 std::shared_ptr<const std::vector<uint8_t>> downloadImage(CURL* curl, const std::string& url,
@@ -212,7 +276,9 @@ std::string musicBrainzReleaseGroup(CURL* curl, const std::wstring& album,
 
 struct CoverProvider::Impl {
     std::atomic<uint64_t> generation{0};
-    std::mutex mtx;
+    std::atomic<uint64_t> cacheClearGeneration{0};
+    mutable std::mutex mtx;
+    std::wstring cacheDir;
     BackgroundThreads threads;
 
     using Fetch = std::function<std::shared_ptr<const std::vector<uint8_t>>()>;
@@ -223,17 +289,40 @@ struct CoverProvider::Impl {
         threads.stopAndJoin();
     }
 
-    void request(Fetch fetch, ReadyCallback cb) {
+    void request(const wchar_t* cachePrefix, std::wstring cacheKey, Fetch fetch, ReadyCallback cb) {
         const uint64_t gen = ++generation;
+        const uint64_t clearGen = cacheClearGeneration.load(std::memory_order_acquire);
+        std::wstring dir;
+        {
+            std::lock_guard<std::mutex> lk(mtx);
+            dir = cacheDir;
+        }
+        const std::wstring cachePath = coverCachePath(dir, cachePrefix, cacheKey);
         Impl* impl = this;
-        threads.start([impl, gen, fetch = std::move(fetch), cb = std::move(cb)](
-                          const std::atomic<bool>&) mutable {
-            auto cover = fetch ? fetch() : nullptr;
+        threads.start([impl, gen, clearGen, cachePath, cachePrefix, fetch = std::move(fetch),
+                       cb = std::move(cb)](const std::atomic<bool>&) mutable {
+            std::shared_ptr<const std::vector<uint8_t>> cover;
+            bool fromCache = false;
+            if (!cachePath.empty() &&
+                impl->cacheClearGeneration.load(std::memory_order_acquire) == clearGen) {
+                cover = loadCachedCover(cachePath);
+                if (cover) {
+                    fromCache = true;
+                    runtime_log::writef(L"[cover][%ls] cache hit: size=%zu", cachePrefix,
+                                        cover->size());
+                }
+            }
+            if (!cover && fetch)
+                cover = fetch();
             {
                 std::lock_guard<std::mutex> lk(impl->mtx);
                 // 被替换的请求已取消，不能把它当成下载失败继续查询下一来源。
                 if (impl->generation != gen)
                     return;
+            }
+            if (cover && !fromCache && !cachePath.empty() && !g_shutdown.load() &&
+                impl->cacheClearGeneration.load(std::memory_order_acquire) == clearGen) {
+                saveCachedCover(cachePath, cover);
             }
             if (cb) cb(std::move(cover));
         });
@@ -247,6 +336,20 @@ CoverProvider::CoverProvider() : impl_(std::make_unique<Impl>()) {
 
 CoverProvider::~CoverProvider() = default;
 
+void CoverProvider::setCacheDir(const std::wstring& dir) {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    impl_->cacheDir = dir;
+}
+
+cache_cleanup::FileRule CoverProvider::cacheFileRule() const {
+    std::lock_guard<std::mutex> lk(impl_->mtx);
+    return {impl_->cacheDir, L"", L".img", L""};
+}
+
+void CoverProvider::invalidateCacheWrites() {
+    impl_->cacheClearGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
 void CoverProvider::requestAsync(const std::wstring& albummid, ReadyCallback cb) {
     if (albummid.empty()) {
         if (cb) cb(nullptr);
@@ -255,7 +358,7 @@ void CoverProvider::requestAsync(const std::wstring& albummid, ReadyCallback cb)
 
     const std::string url = "https://y.gtimg.cn/music/photo_new/T002R300x300M000" +
                             toUtf8(albummid) + ".jpg";
-    impl_->request([url] {
+    impl_->request(L"qq", albummid, [url] {
         CURL* curl = curl_easy_init();
         if (!curl)
             return std::shared_ptr<const std::vector<uint8_t>>{};
@@ -272,7 +375,7 @@ void CoverProvider::requestNeteaseAsync(const std::wstring& songId, ReadyCallbac
     }
 
     const std::string id = toUtf8(songId);
-    impl_->request([id] {
+    impl_->request(L"netease", songId, [id] {
         CURL* curl = curl_easy_init();
         if (!curl)
             return std::shared_ptr<const std::vector<uint8_t>>{};
@@ -321,7 +424,8 @@ void CoverProvider::requestMusicBrainzAsync(const std::wstring& album,
                                           ReadyCallback cb) {
     if (album.empty() || albumArtist.empty())
         return;
-    impl_->request([album, albumArtist] {
+    const std::wstring cacheKey = lowerWide(album) + L"\n" + lowerWide(albumArtist);
+    impl_->request(L"mb", cacheKey, [album, albumArtist] {
         const std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(),
                                                                      curl_easy_cleanup);
         if (!curl)

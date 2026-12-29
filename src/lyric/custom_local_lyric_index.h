@@ -6,6 +6,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -16,6 +17,17 @@ enum class CustomLocalKind {
     AudioEmbedded,
 };
 
+struct CustomLocalSplitPair {
+    std::wstring partA;
+    std::wstring partB;
+    std::wstring normA;
+    std::wstring normB;
+    std::wstring matchTitleA;
+    std::wstring matchTitleB;
+    std::vector<std::wstring> sortedVersionTagsA;
+    std::vector<std::wstring> sortedVersionTagsB;
+};
+
 struct CustomLocalEntry {
     std::filesystem::path path;
     CustomLocalKind kind = CustomLocalKind::LrcFile;
@@ -23,13 +35,18 @@ struct CustomLocalEntry {
     std::wstring cleanedStem;
     std::wstring normalizedStem;
     std::wstring normalizedCleaned;
-    // 文件名按常见分隔符拆出的候选 (A, B) 对，供双向匹配（歌手 - 歌名 / 歌名 - 歌手）。
-    std::vector<std::pair<std::wstring, std::wstring>> splitPairs;
+    std::wstring matchCleanedTitle;
+    std::vector<std::wstring> cleanedSortedVersionTags;
+    // 文件名按常见分隔符拆出的预计算候选 (A, B) 对，供双向匹配（歌手 - 歌名 / 歌名 - 歌手）。
+    std::vector<CustomLocalSplitPair> preparedPairs;
 };
 
 struct CustomLocalLyricIndex {
     std::filesystem::path rootDir;
     std::vector<CustomLocalEntry> entries;
+    std::unordered_map<std::wstring, std::vector<size_t>> byStrictTitle;
+    std::filesystem::file_time_type rootWriteTime{};
+    bool hasRootWriteTime = false;
 };
 
 // 判断扩展名是否为支持内嵌歌词提取的音频格式（小写含点，如 L".flac"）。

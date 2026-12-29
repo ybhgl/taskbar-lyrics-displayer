@@ -313,7 +313,7 @@ void App::applyMonitorSettingsToAll() {
         profile.dockResourceDiskUsage = source.dockResourceDiskUsage;
         profile.dockResourceBatteryUsage = source.dockResourceBatteryUsage;
         profile.dockResourceSmallFont = source.dockResourceSmallFont;
-        profile.dockResourceHideLabels = source.dockResourceHideLabels;
+        profile.dockResourceLabelStyle = source.dockResourceLabelStyle;
         profile.dockResourcePlacement = source.dockResourcePlacement;
         profile.dockResourceOrder = source.dockResourceOrder;
         if (display.primary)
@@ -539,23 +539,33 @@ void App::syncTaskbarView(const SmtcSnapshot& snap) {
 }
 
 void App::syncSpectrumWithMode() {
+    // 息屏、锁屏或休眠挂起期间停掉 WASAPI 捕获线程，保留用户频谱开关，亮屏后再按原偏好恢复。
+    if (displaySuspended_) {
+        spectrum_.stop();
+        forEachHost([](TaskbarHost* host) { host->setSpectrumVisible(false); });
+        return;
+    }
     // 每个宿主只判定一次：判定需要同步查询宿主方向，避免对同一宿主重复等待宿主线程。
+    // 音频采集与频谱显示解耦：悬浮/竖排模式或未开频谱时仍不显示频谱，但若存在活跃宿主
+    // 启用了「音量律动」长间奏指示器，仍可按需启动 WASAPI 捕获。
     std::vector<std::pair<TaskbarHost*, bool>> requested;
-    bool anyHostActive = false;
+    bool anyAudioCaptureWanted = false;
     forEachHost([&](TaskbarHost* host) {
+        const RenderMode hostRenderMode = effectiveRenderModeForHost(host);
         const bool wanted =
             !taskbarSpectrumSuppressedForNoSpace_ &&
-            display_rules::spectrumRequested(settings_, effectiveRenderModeForHost(host),
-                                             host->isVerticalTaskbar(),
+            display_rules::spectrumRequested(settings_, hostRenderMode, host->isVerticalTaskbar(),
                                              monitorSettingsForHost(host).viewMode);
-        anyHostActive = anyHostActive || wanted;
+        const bool interludeAudio =
+            display_rules::interludeAudioRequested(settings_, hostRenderMode);
+        anyAudioCaptureWanted = anyAudioCaptureWanted || wanted || interludeAudio;
         requested.emplace_back(host, wanted);
     });
     const SmtcSnapshot snap = monitor.snapshot();
     const AudioSessionTarget audioTarget = audioTargetForSnapshot(snap);
-    // 播放中但确实解析不到音频进程/包族的未知来源临时抑制频谱显示，不覆盖用户开关偏好。
+    // 播放中但确实解析不到音频进程/包族的未知来源临时抑制音频采集与频谱显示，不覆盖用户开关偏好。
     const bool sourceBlocked = snap.sessionAlive && audioTarget.empty();
-    if (anyHostActive && !sourceBlocked) {
+    if (anyAudioCaptureWanted && !sourceBlocked) {
         if (!audioTarget.empty())
             spectrum_.setTarget(audioTarget);
         spectrum_.start();
@@ -616,7 +626,7 @@ void App::syncTaskbarOrientation() {
     });
     if (!verticalChanged) {
         if (compactChanged) {
-            syncAiEasterEggs();
+            syncAiSongAnalysis();
             refreshSettingsDialog(true);
         }
         return;
@@ -919,6 +929,8 @@ TaskbarCreateResult App::createTaskbar(HINSTANCE inst, bool allowOverlap) {
         configureTaskbarHostCallbacks(host.get(), primary);
         // 完全停止模式下新宿主从创建开始就保持隐藏，避免同步首帧后闪现。
         host->setRenderMode(effectiveRenderModeForHost(host.get()));
+        host->setPowerSaving(powerSavingActive_);
+        host->setDisplaySuspended(displaySuspended_);
         host->setAppBarEdge(profile.appBarEdge);
         // 悬浮窗口的位置来自外观中的位置偏好；先于首帧下发，避免在默认位置闪现。
         if (profile.viewMode == TaskbarViewMode::Floating)

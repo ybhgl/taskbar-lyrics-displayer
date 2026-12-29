@@ -2,8 +2,9 @@
 
 #include "logging/runtime_logger.h"
 #include "lyric/ai_chat_client.h"
+#include "lyric/ai_request_scheduler.h"
 #include "lyric/lyric_http.h"
-#include "util/background_threads.h"
+#include "util/cache_cleanup.h"
 
 #include <atomic>
 #include <chrono>
@@ -55,7 +56,10 @@ bool loadCache(const std::wstring& path, const AiSyllableRequest& request,
         if (value.is_discarded() || !value.is_object() ||
             value.value("version", 0) != kCacheVersion)
             return false;
-        return ai_syllable_timing::parseResponse(content, request.lines, result.counts);
+        if (!ai_syllable_timing::parseResponse(content, request.lines, result.counts))
+            return false;
+        cache_cleanup::touchFileMtimeIfStale(path);
+        return true;
     } catch (...) {
         return false;
     }
@@ -83,8 +87,8 @@ constexpr char kSystemPrompt[] =
     "其他单字各计 1；数字按读法计。只输出 JSON 对象，格式为 "
     "{\"lines\":[{\"i\":行号,\"counts\":[整数]}]}，不要输出 Markdown 代码块或其他说明。";
 
-void fetchFromService(const AiSyllableRequest& request, std::atomic<bool>& shutdown,
-                      const std::atomic<bool>& cancel, AiSyllableResult& result) {
+int64_t fetchFromService(const AiSyllableRequest& request, std::atomic<bool>& shutdown,
+                         const std::atomic<bool>& cancel, AiSyllableResult& result) {
     json lines = json::array();
     for (size_t i = 0; i < request.lines.size(); ++i) {
         if (request.lines[i].empty())
@@ -116,12 +120,13 @@ void fetchFromService(const AiSyllableRequest& request, std::atomic<bool>& shutd
     std::string content;
     result.error = ai_chat::responseContent(response, content);
     if (!result.error.empty())
-        return;
+        return response.retryAfterMs;
     if (!ai_syllable_timing::parseResponse(content, request.lines, result.counts)) {
         result.error = L"AI 返回的音节估算格式无法识别";
-        return;
+        return response.retryAfterMs;
     }
     result.ok = true;
+    return response.retryAfterMs;
 }
 
 } // namespace
@@ -170,63 +175,110 @@ bool parseResponse(const std::string& content,
 } // namespace ai_syllable_timing
 
 struct AiSyllableTimingProvider::Impl {
-    std::atomic<bool> shutdown{false};
-    BackgroundThreads threads;
+    std::unique_ptr<AiRequestScheduler> ownedScheduler;
+    AiRequestScheduler* scheduler = nullptr;
 
-    ~Impl() {
-        shutdown.store(true);
-        threads.stopAndJoin();
+    explicit Impl(AiRequestScheduler* shared) {
+        if (shared) {
+            scheduler = shared;
+        } else {
+            ownedScheduler = std::make_unique<AiRequestScheduler>();
+            scheduler = ownedScheduler.get();
+        }
     }
 };
 
-AiSyllableTimingProvider::AiSyllableTimingProvider() : impl_(std::make_unique<Impl>()) {
+AiSyllableTimingProvider::AiSyllableTimingProvider(AiRequestScheduler* scheduler)
+    : impl_(std::make_unique<Impl>(scheduler)) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
 AiSyllableTimingProvider::~AiSyllableTimingProvider() = default;
 
 void AiSyllableTimingProvider::cancelRequest(uint64_t id) {
-    if (impl_)
-        impl_->threads.cancel(id);
+    if (impl_ && impl_->scheduler)
+        impl_->scheduler->cancel(id);
 }
 
 uint64_t AiSyllableTimingProvider::requestAsync(AiSyllableRequest request, ResultCallback cb) {
-    Impl* impl = impl_.get();
-    return impl->threads.start([impl, request = std::move(request), cb = std::move(cb)](
-                                   const std::atomic<bool>& cancel) mutable {
-        const auto started = std::chrono::steady_clock::now();
-        AiSyllableResult result;
+    AiRequestScheduler* scheduler = impl_->scheduler;
+    auto sharedReq = std::make_shared<AiSyllableRequest>(std::move(request));
+    auto sharedCb = std::make_shared<ResultCallback>(std::move(cb));
+    const auto started = std::chrono::steady_clock::now();
+    return scheduler->submit([scheduler, sharedReq, sharedCb, started](
+                                 uint64_t, const std::atomic<bool>& cancel)
+                                 -> std::optional<AiScheduledTask> {
+        auto emit = [&](AiSyllableResult result) {
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            size_t requested = 0;
+            size_t filled = 0;
+            for (size_t i = 0; i < sharedReq->lines.size(); ++i) {
+                requested += sharedReq->lines[i].empty() ? 0 : 1;
+                filled += i < result.counts.size() && !result.counts[i].empty() ? 1 : 0;
+            }
+            runtime_log::writef(L"[lyric][ai-syllable] result=%ls source=%ls lines=%zu/%zu "
+                                L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", filled, requested,
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            if (!scheduler->shutdownFlag().load() && !cancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+        };
+        const std::wstring path = cachePath(*sharedReq);
         try {
-            const std::wstring path = cachePath(request);
-            if (!path.empty() && loadCache(path, request, result)) {
-                result.ok = true;
-                result.fromCache = true;
-            } else {
-                result = {};
-                fetchFromService(request, impl->shutdown, cancel, result);
-                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel.load())
-                    saveCache(path, request, result);
+            AiSyllableResult cached;
+            if (!path.empty() && loadCache(path, *sharedReq, cached)) {
+                cached.ok = true;
+                cached.fromCache = true;
+                emit(std::move(cached));
+                return std::nullopt;
             }
         } catch (...) {
-            result = {};
-            result.error = L"AI 音节估算失败";
         }
-        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now() - started)
-                               .count();
-        size_t requested = 0;
-        size_t filled = 0;
-        for (size_t i = 0; i < request.lines.size(); ++i) {
-            requested += request.lines[i].empty() ? 0 : 1;
-            filled += i < result.counts.size() && !result.counts[i].empty() ? 1 : 0;
-        }
-        runtime_log::writef(L"[lyric][ai-syllable] result=%ls source=%ls lines=%zu/%zu "
-                            L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
-                            result.ok ? L"success" : L"failed",
-                            result.fromCache ? L"cache" : L"service", filled, requested,
-                            static_cast<long long>(result.elapsedMs), result.httpStatus,
-                            result.networkError, result.error.c_str());
-        if (!impl->shutdown.load() && !cancel.load() && cb)
-            cb(std::move(result));
+        AiScheduledTask task;
+        task.priority = AiRequestPriority::Normal;
+        task.serviceKey = ai_chat::normalizeServiceKey(sharedReq->service.baseUrl);
+        task.maxRateLimitRetries = 1;
+        task.run = [scheduler, sharedReq, sharedCb, path,
+                    started](const std::atomic<bool>& taskCancel,
+                             bool isFinalAttempt) -> AiScheduledOutcome {
+            AiSyllableResult result;
+            int64_t retryAfterMs = 0;
+            try {
+                retryAfterMs = fetchFromService(*sharedReq, scheduler->shutdownFlag(), taskCancel,
+                                                result);
+                if (result.ok && !path.empty() && !scheduler->shutdownFlag().load() &&
+                    !taskCancel.load())
+                    saveCache(path, *sharedReq, result);
+            } catch (...) {
+                result = {};
+                result.error = L"AI 音节估算失败";
+            }
+            const AiScheduledOutcome outcome{result.httpStatus, retryAfterMs};
+            if (result.httpStatus == 429 && !isFinalAttempt)
+                return outcome;
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            size_t requested = 0;
+            size_t filled = 0;
+            for (size_t i = 0; i < sharedReq->lines.size(); ++i) {
+                requested += sharedReq->lines[i].empty() ? 0 : 1;
+                filled += i < result.counts.size() && !result.counts[i].empty() ? 1 : 0;
+            }
+            runtime_log::writef(L"[lyric][ai-syllable] result=%ls source=%ls lines=%zu/%zu "
+                                L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", filled, requested,
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            if (!scheduler->shutdownFlag().load() && !taskCancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+            return outcome;
+        };
+        return task;
     });
 }

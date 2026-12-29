@@ -25,7 +25,9 @@ namespace {
 
 constexpr wchar_t kWndClassName[] = L"QQMusicLyricVolumePopup";
 constexpr UINT_PTR kHideTimer = 1;
+constexpr UINT_PTR kIdleReleaseTimer = 2;
 constexpr UINT kHideDelayMs = 160;
+constexpr UINT kIdleReleaseMs = 15000;
 
 // 主体为 248 × 52 DIP；支持原生 Acrylic 时由 DWM 绘制材质与圆角，否则由外壳自绘圆角卡片。
 constexpr float kWidthDip = 248.0f;
@@ -92,8 +94,25 @@ struct VolumePopup::Impl {
                           Microsoft::WRL::ComPtr<ID2D1Bitmap>>> iconCache;
     uint64_t iconGeneration = 0;
     uint64_t fontRevision = 0;
+    ULONGLONG resourceReleaseAt = 0;
 
     float dip(int px) const { return surface.dip(px); }
+
+    void cancelIdleRelease() {
+        if (hwnd)
+            KillTimer(hwnd, kIdleReleaseTimer);
+        resourceReleaseAt = 0;
+    }
+
+    void scheduleIdleRelease() {
+        if (!hwnd || visible || !surface.hasResources() || resourceReleaseAt != 0)
+            return;
+        resourceReleaseAt = GetTickCount64() + kIdleReleaseMs;
+        if (!SetTimer(hwnd, kIdleReleaseTimer, kIdleReleaseMs, nullptr)) {
+            resourceReleaseAt = 0;
+            releaseResources();
+        }
+    }
 
     void releaseFormats() {
         releaseCom(fmtValue);
@@ -101,8 +120,15 @@ struct VolumePopup::Impl {
     }
 
     void releaseResources() {
+        cancelIdleRelease();
         iconCache.clear();
         surface.releaseResources();
+    }
+
+    void resetRenderDevice() {
+        releaseResources();
+        if (visible)
+            render();
     }
 
     bool ensureFormats() {
@@ -450,6 +476,7 @@ struct VolumePopup::Impl {
     void showNear(const RECT& anchorRect, bool verticalTaskbar, bool popupOnRight) {
         if (!hwnd)
             return;
+        cancelIdleRelease();
         if (!visible)
             surface.syncBackdrop(hwnd);
         KillTimer(hwnd, kHideTimer);
@@ -493,6 +520,7 @@ struct VolumePopup::Impl {
         hoverOtherRow = -1;
         popupHover = false;
         others.reset();
+        iconCache.clear();
         listScroll = 0.0f;
         if (visible) {
             visible = false;
@@ -501,6 +529,7 @@ struct VolumePopup::Impl {
         }
         if (GetCapture() == hwnd)
             ReleaseCapture();
+        scheduleIdleRelease();
     }
 
     void trackMouseLeave() {
@@ -637,6 +666,11 @@ struct VolumePopup::Impl {
                 KillTimer(hwnd, kHideTimer);
                 if (!anchorHover && !popupHover && !anyDragging())
                     hide();
+            } else if (wp == kIdleReleaseTimer) {
+                if (!visible && resourceReleaseAt != 0 && GetTickCount64() >= resourceReleaseAt) {
+                    releaseResources();
+                    runtime_log::writef(L"[ui][volume-popup] idle resources released");
+                }
             }
             return 0;
         case WM_DPICHANGED: {
@@ -676,6 +710,8 @@ struct VolumePopup::Impl {
             return 0;
         case WM_DESTROY:
             KillTimer(h, kHideTimer);
+            KillTimer(h, kIdleReleaseTimer);
+            resourceReleaseAt = 0;
             releaseFormats();
             iconCache.clear();
             surface.releaseAll();
@@ -777,4 +813,8 @@ void VolumePopup::onAnchorEnter() {
 void VolumePopup::onAnchorLeave() {
     impl_->anchorHover = false;
     impl_->scheduleHide();
+}
+
+void VolumePopup::resetRenderDevice() {
+    impl_->resetRenderDevice();
 }

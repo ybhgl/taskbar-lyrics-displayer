@@ -1,6 +1,8 @@
 #include "test_support.h"
 
 #include "lyric/ai_easter_eggs.h"
+#include "lyric/ai_pet_choreography.h"
+#include "lyric/ai_pet_remarks.h"
 #include "lyric/ai_syllable_timing.h"
 #include "lyric/custom_local_lyric_index.h"
 #include "lyric/local_lyric_index.h"
@@ -465,4 +467,173 @@ TEST_CASE("ai_easter_eggs.candidates_and_response_parsing") {
     EXPECT_EQ(parsed[1][2].offset, 6u);
     EXPECT_EQ(parsed[1][2].kind, LyricEggKind::City);
     EXPECT_EQ(parsed[1][2].city, LyricEggCity::Shanghai);
+}
+
+TEST_CASE("ai_pet_choreography.instrumental_detection") {
+    EXPECT_TRUE(ai_pet_choreography::instrumentalLyrics({}));
+
+    std::vector<LyricLine> hinted(3);
+    hinted[0].text = L"作曲 : 久石让";
+    hinted[2].text = L"纯音乐，请欣赏";
+    EXPECT_TRUE(ai_pet_choreography::instrumentalLyrics(hinted));
+
+    std::vector<LyricLine> creditsOnly(1);
+    creditsOnly[0].text = L"作词 : 方文山";
+    EXPECT_FALSE(ai_pet_choreography::instrumentalLyrics(creditsOnly));
+
+    std::vector<LyricLine> sung(2);
+    sung[0].text = L"Instrumental";
+    sung[1].text = L"窗外的麻雀在电线杆上多嘴";
+    EXPECT_FALSE(ai_pet_choreography::instrumentalLyrics(sung));
+}
+
+TEST_CASE("ai_pet_choreography.response_parsing") {
+    // 有歌词：重叠、越界和未知情绪的段落丢弃，关键行去重并限制强度
+    const std::string reply =
+        "好的：{\"style\":\"pop\",\"tempo\":\"fast\",\"sections\":["
+        "{\"from\":4,\"to\":7,\"mood\":\"anthem\",\"energy\":3},"
+        "{\"from\":0,\"to\":3,\"mood\":\"tender\"},"
+        "{\"from\":3,\"to\":5,\"mood\":\"sad\"},"
+        "{\"from\":8,\"to\":20,\"mood\":\"sweet\"},"
+        "{\"from\":8,\"to\":9,\"mood\":\"unknown\"}],"
+        "\"moments\":[{\"line\":4,\"kind\":\"climax\",\"strength\":9},"
+        "{\"line\":4,\"kind\":\"joy\"},"
+        "{\"line\":2,\"kind\":\"confession\"},"
+        "{\"line\":30,\"kind\":\"joy\"},"
+        "{\"line\":1,\"kind\":\"dance\"}]}";
+    PetChoreography parsed;
+    EXPECT_TRUE(ai_pet_choreography::parseResponse(reply, false, 10, parsed));
+    EXPECT_TRUE(parsed.valid);
+    EXPECT_FALSE(parsed.instrumental);
+    EXPECT_EQ(parsed.style, PetSongStyle::Pop);
+    EXPECT_EQ(parsed.tempo, PetSongTempo::Fast);
+    EXPECT_EQ(parsed.sections.size(), 2u);
+    EXPECT_EQ(parsed.sections[0].fromLine, 0u);
+    EXPECT_EQ(parsed.sections[0].toLine, 3u);
+    EXPECT_EQ(parsed.sections[0].mood, PetMood::Tender);
+    EXPECT_EQ(parsed.sections[0].energy, 1);
+    EXPECT_EQ(parsed.sections[1].fromLine, 4u);
+    EXPECT_EQ(parsed.sections[1].mood, PetMood::Anthem);
+    EXPECT_EQ(parsed.sections[1].energy, 3);
+    EXPECT_EQ(parsed.moments.size(), 2u);
+    EXPECT_EQ(parsed.moments[0].line, 2u);
+    EXPECT_EQ(parsed.moments[0].kind, PetMoment::Confession);
+    EXPECT_EQ(parsed.moments[1].line, 4u);
+    EXPECT_EQ(parsed.moments[1].kind, PetMoment::Climax);
+    EXPECT_EQ(parsed.moments[1].strength, 3);
+
+    // 无歌词：循环动作去重、权重限幅，点缀动作只保留允许的种类且最多两个
+    const std::string instrumental =
+        "{\"style\":\"classical\",\"tempo\":\"slow\",\"loops\":["
+        "{\"loop\":\"conduct\",\"weight\":3},{\"loop\":\"conduct\"},{\"loop\":\"fly\"},"
+        "{\"loop\":\"dreamy\",\"weight\":0}],"
+        "\"accents\":[\"sigh\",\"tears\",\"sigh\",\"joy\",\"climax\"]}";
+    EXPECT_TRUE(ai_pet_choreography::parseResponse(instrumental, true, 0, parsed));
+    EXPECT_TRUE(parsed.valid);
+    EXPECT_TRUE(parsed.instrumental);
+    EXPECT_EQ(parsed.style, PetSongStyle::Classical);
+    EXPECT_EQ(parsed.loops.size(), 2u);
+    EXPECT_EQ(parsed.loops[0].loop, PetLoop::Conduct);
+    EXPECT_EQ(parsed.loops[0].weight, 3);
+    EXPECT_EQ(parsed.loops[1].loop, PetLoop::Dreamy);
+    EXPECT_EQ(parsed.loops[1].weight, 1);
+    EXPECT_EQ(parsed.accents.size(), 2u);
+    EXPECT_EQ(parsed.accents[0], PetMoment::Sigh);
+    EXPECT_EQ(parsed.accents[1], PetMoment::Joy);
+
+    // 不认识的歌曲：结构可识别但没有可用内容；缺少必需字段时无法识别
+    EXPECT_TRUE(ai_pet_choreography::parseResponse("{\"loops\":[]}", true, 0, parsed));
+    EXPECT_FALSE(parsed.valid);
+    EXPECT_FALSE(ai_pet_choreography::parseResponse("{\"eggs\":[]}", false, 4, parsed));
+    EXPECT_FALSE(ai_pet_choreography::parseResponse("没有 JSON", true, 0, parsed));
+}
+
+TEST_CASE("ai_pet_remarks.response_parsing") {
+    // 超长、重复、时机未知、行号越界和非重播的 {n} 逐条丢弃；表情缺失时按语气补默认
+    const std::string reply =
+        "{\"remarks\":["
+        "{\"when\":\"opening\",\"text\":\"深夜第四遍十年，这位朋友该睡了。\",\"face\":\"sigh\"},"
+        "{\"when\":\"line\",\"line\":3,\"text\":\"这句我都会背了，\\n你还没走出来？\"},"
+        "{\"when\":\"line\",\"line\":9,\"text\":\"越界的行号\"},"
+        "{\"when\":\"replay\",\"text\":\"第 {n} 遍了，还没听够？\",\"face\":\"wink\"},"
+        "{\"when\":\"ending\",\"text\":\"第 {n} 遍不该出现在结尾\"},"
+        "{\"when\":\"chorus\",\"text\":\"未知时机\"},"
+        "{\"when\":\"interlude\",\"text\":\"深夜第四遍十年，这位朋友该睡了。\"},"
+        "{\"when\":\"interlude\",\"text\":\"这是一句明显超过四十个字的评论，宠物的气泡放不下这么长的一段话，读起来也太累了，所以应该被丢弃\"}"
+        "]}";
+    PetRemarks parsed;
+    EXPECT_TRUE(ai_pet_remarks::parseResponse(reply, PetRemarkTone::Snarky, false, 5, parsed));
+    EXPECT_TRUE(parsed.valid);
+    EXPECT_FALSE(parsed.mixed);
+    EXPECT_EQ(parsed.items.size(), 3u);
+    EXPECT_EQ(parsed.items[0].timing, PetRemarkTiming::Opening);
+    EXPECT_EQ(parsed.items[0].face, PetRemarkFace::Sigh);
+    EXPECT_EQ(parsed.items[0].tone, PetRemarkTone::Snarky);
+    EXPECT_EQ(parsed.items[1].timing, PetRemarkTiming::AfterLine);
+    EXPECT_EQ(parsed.items[1].line, 3u);
+    EXPECT_EQ(parsed.items[1].text, std::wstring(L"这句我都会背了， 你还没走出来？"));
+    EXPECT_EQ(parsed.items[1].face, PetRemarkFace::Sigh);
+    EXPECT_EQ(parsed.items[2].timing, PetRemarkTiming::Replay);
+    EXPECT_EQ(parsed.items[2].face, PetRemarkFace::Sigh);
+
+    // 无歌词模式不接受按行说话
+    EXPECT_TRUE(ai_pet_remarks::parseResponse(
+        "{\"remarks\":[{\"when\":\"line\",\"line\":0,\"text\":\"不该出现\"}]}",
+        PetRemarkTone::Gentle, true, 0, parsed));
+    EXPECT_FALSE(parsed.valid);
+    EXPECT_FALSE(ai_pet_remarks::parseResponse("{\"eggs\":[]}", PetRemarkTone::Gentle, false, 3,
+                                               parsed));
+
+    // 混合语气：每条自带语气，缺少或不认识语气的条目丢弃，表情按各自语气补默认
+    const std::string mixed =
+        "{\"theme\":\"清晨出发的少年\",\"remarks\":["
+        "{\"when\":\"opening\",\"tone\":\"poetic\",\"text\":\"清晨的光配这段旋律\"},"
+        "{\"when\":\"interlude\",\"tone\":\"chuuni\",\"text\":\"这段间奏由我接管\"},"
+        "{\"when\":\"ending\",\"text\":\"没有语气\"},"
+        "{\"when\":\"ending\",\"tone\":\"angry\",\"text\":\"未知语气\"}]}";
+    EXPECT_TRUE(ai_pet_remarks::parseResponse(mixed, std::nullopt, false, 3, parsed));
+    EXPECT_TRUE(parsed.mixed);
+    EXPECT_TRUE(parsed.theme == L"清晨出发的少年");
+    EXPECT_EQ(parsed.items.size(), 2u);
+    EXPECT_EQ(parsed.items[0].tone, PetRemarkTone::Poetic);
+    EXPECT_EQ(parsed.items[0].face, PetRemarkFace::Chin);
+    EXPECT_EQ(parsed.items[1].tone, PetRemarkTone::Chuuni);
+    EXPECT_EQ(parsed.items[1].face, PetRemarkFace::Cheer);
+}
+
+TEST_CASE("ai_pet_remarks.soundtrack_hint") {
+    EXPECT_TRUE(ai_pet_remarks::soundtrackHint(L"All For You", L"蜘蛛侠：崭新之日 电影原声"));
+    EXPECT_TRUE(ai_pet_remarks::soundtrackHint(L"光年之外 (电影《太空旅客》中国区主题曲)", L""));
+    EXPECT_TRUE(ai_pet_remarks::soundtrackHint(L"Interstellar Main Theme", L"Interstellar OST"));
+    EXPECT_TRUE(ai_pet_remarks::soundtrackHint(
+        L"Sunflower", L"Spider-Man: Into the Spider-Verse (Soundtrack From & Inspired by the Motion Picture)"));
+    EXPECT_FALSE(ai_pet_remarks::soundtrackHint(L"Ghost", L"Justice"));
+    EXPECT_FALSE(ai_pet_remarks::soundtrackHint(L"晴天", L"叶惠美"));
+    // 歌名与专辑都看不出时，由平台简介判定
+    EXPECT_TRUE(ai_pet_remarks::soundtrackHint(L"此刻", L"此刻", L"《早春晴朗》电视剧情深限定曲&片尾曲"));
+    EXPECT_FALSE(ai_pet_remarks::soundtrackHint(L"挚友", L"挚友", L""));
+}
+
+TEST_CASE("ai_pet_remarks.work_remarks_parsing") {
+    // 认出作品时保留每条的作品标记；work 为 null 时一律视为未结合作品
+    const std::string known =
+        "{\"theme\":\"栾念的人物曲\",\"work\":{\"title\":\"早春晴朗\",\"scene\":\"栾念人物曲\","
+        "\"characters\":[\"栾念\"],\"facts\":[\"……\"]},\"remarks\":["
+        "{\"when\":\"opening\",\"text\":\"栾念这回又把话咽回去了\",\"work\":true},"
+        "{\"when\":\"ending\",\"text\":\"今晚也陪你听完\",\"work\":false},"
+        "{\"when\":\"interlude\",\"text\":\"间奏里想起那场雨\"}]}";
+    PetRemarks parsed;
+    EXPECT_TRUE(ai_pet_remarks::parseResponse(known, PetRemarkTone::Gentle, false, 3, parsed));
+    EXPECT_TRUE(parsed.work == L"早春晴朗");
+    EXPECT_EQ(parsed.items.size(), 3u);
+    EXPECT_TRUE(parsed.items[0].aboutWork);
+    EXPECT_FALSE(parsed.items[1].aboutWork);
+    EXPECT_FALSE(parsed.items[2].aboutWork);
+
+    const std::string unknown =
+        "{\"theme\":\"情歌\",\"work\":null,\"remarks\":["
+        "{\"when\":\"opening\",\"text\":\"一首普通的情歌\",\"work\":true}]}";
+    EXPECT_TRUE(ai_pet_remarks::parseResponse(unknown, PetRemarkTone::Gentle, false, 3, parsed));
+    EXPECT_TRUE(parsed.work.empty());
+    EXPECT_FALSE(parsed.items[0].aboutWork);
 }

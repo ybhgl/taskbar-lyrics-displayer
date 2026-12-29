@@ -30,12 +30,16 @@ const wchar_t* notRunningStatus(const PlaybackState& playback) {
 }
 
 // 歌名、歌手或专辑含假名时视为日文歌曲，曲目信息保留原文。
-void simplifyTrackText(const std::wstring& album, std::wstring& title, std::wstring& artist) {
+// 传入 albumOut 时同时输出转换后的专辑名。
+void simplifyTrackText(const std::wstring& album, std::wstring& title, std::wstring& artist,
+                       std::wstring* albumOut = nullptr) {
     if (chinese_simplify::containsKana(title) || chinese_simplify::containsKana(artist) ||
         chinese_simplify::containsKana(album))
         return;
     title = chinese_simplify::convert(title);
     artist = chinese_simplify::convert(artist);
+    if (albumOut)
+        *albumOut = chinese_simplify::convert(album);
 }
 
 OverlayMediaInfo makeMediaInfo(const SmtcSnapshot& snap, const PlaybackState& playback,
@@ -53,12 +57,9 @@ OverlayMediaInfo makeMediaInfo(const SmtcSnapshot& snap, const PlaybackState& pl
     } else {
         mi.title = snap.title.empty() ? playback.currentTitle : snap.title;
         mi.artist = snap.artist.empty() ? playback.currentArtist : snap.artist;
-        if (!snap.album.empty()) {
-            mi.artist += L" · ";
-            mi.artist += snap.album;
-        }
+        mi.album = snap.album;
         if (simplifyText)
-            simplifyTrackText(snap.album, mi.title, mi.artist);
+            simplifyTrackText(snap.album, mi.title, mi.artist, &mi.album);
         mi.sourceAppUserModelId = snap.sourceAppUserModelId;
     }
     mi.sessionGeneration = snap.sessionGeneration;
@@ -108,20 +109,22 @@ void applyIdleViewState(PresentationFrame& frame, const SmtcSnapshot& snap,
                                         !snap.sessionAlive && frame.scene == DisplayScene::Idle;
     frame.statusTextOneShot = showStartupTaskSummary;
     frame.statusTextIsTrackInfo = false;
+    frame.idleMusicNote = false;
     if (showStartupTaskSummary) {
         frame.statusText = idle.summaryText;
         frame.statusTextOneShot = true;
     } else if (showStartupTaskLoading) {
         frame.statusText = L"正在同步今日任务…";
     } else if (frame.scene == DisplayScene::Idle) {
-        if (idle.presentation.showText)
+        if (idle.presentation.showText) {
             frame.statusText = frame.idle.sentence;
-        else if (!alwaysIdleBar && idle.presentation.quickStartEnabled)
-            frame.statusText = L"快捷启动";
-        else if (!alwaysIdleBar && idle.presentation.todayTasksEnabled)
-            frame.statusText = L"今日任务";
-        else
+        } else if (!alwaysIdleBar && idle.presentation.hasQuickPanel()) {
+            // 快捷启动与今日任务共用音符入口，不再显示“快捷启动”“今日任务”占位文字。
+            frame.idleMusicNote = true;
             frame.statusText.clear();
+        } else {
+            frame.statusText.clear();
+        }
     } else {
         frame.statusText = notRunningStatus(playback);
     }
@@ -143,6 +146,8 @@ void fillPresentationFrame(PresentationFrame& frame, const SmtcSnapshot& snap,
         frame.lyrics = playback.currentLyrics_;
         if (settings.convertTraditionalChinese_)
             chinese_simplify::convertLines(frame.lyrics);
+        frame.petChoreography = playback.petChoreography_;
+        frame.petRemarks = playback.petRemarks_;
     }
     frame.actualPositionMs = snap.positionMs;
     frame.lineSelectionPositionMs = lyricSelectionPosition(snap, frame.lyrics);
@@ -157,6 +162,7 @@ void fillPresentationFrame(PresentationFrame& frame, const SmtcSnapshot& snap,
     }
     frame.statusTextOneShot = false;
     frame.statusTextIsTrackInfo = false;
+    frame.idleMusicNote = false;
     if (playback.lyricLoading_ && !player_source::usesMetadataLyricPath(snap.player) &&
         snap.player != SmtcPlayerType::QQMusic && snap.player != SmtcPlayerType::NetEase)
         frame.statusText = L"歌词加载中…";

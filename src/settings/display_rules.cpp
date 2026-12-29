@@ -15,6 +15,12 @@ bool spectrumRequested(const AppSettings& settings, RenderMode mode, bool vertic
            resolveConstraints(settings, mode, vertical, viewMode).spectrumAllowed;
 }
 
+bool interludeAudioRequested(const AppSettings& settings, RenderMode mode) {
+    return settings.interludeIndicator_ &&
+           settings.interludeIndicatorStyle_ == InterludeIndicatorStyle::AudioPulse &&
+           mode == RenderMode::Normal;
+}
+
 bool resolveLyricConflict(AppSettings& settings, LyricPriority priority) {
     const uint32_t star = lyricEffectBit(LyricEffect::Stardust);
     if (!settings.secondaryLyricEnabled_ || (settings.lyricEffects_ & star) == 0)

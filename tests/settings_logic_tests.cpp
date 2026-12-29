@@ -7,6 +7,7 @@
 #include "settings/settings_store.h"
 #include "ui/lyric_effects.h"
 #include "ui/spectrum_effects.h"
+#include "ui/taskbar/interlude_indicator.h"
 
 #include <nlohmann/json.hpp>
 
@@ -380,6 +381,7 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     disp1.viewMode = TaskbarViewMode::Embedded;
     disp1.setAnchor(TaskbarAnchorSpec::relative(0.35, TaskbarAnchorEdge::Start));
     disp1.embeddedResourceMonitor = true;
+    disp1.dockResourceLabelStyle = ResourceLabelStyle::Icon;
     disp1.dockResourcePlacement = ResourcePlacement::Start;
     disp1.dockResourceGpuUsage = true;
     disp1.embeddedWidthPercent = 150;
@@ -396,6 +398,7 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     disp2.dockResourceMemoryUsage = false;
     disp2.dockResourceDownload = false;
     disp2.dockResourceCpuFrequency = true;
+    disp2.dockResourceLabelStyle = ResourceLabelStyle::Hidden;
     disp2.embeddedWidthPercent = 999;
     disp2.embeddedVerticalLengthPercent = 1;
 
@@ -410,6 +413,7 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     EXPECT_EQ(loadedDisp1.viewMode, TaskbarViewMode::Embedded);
     EXPECT_EQ(loadedDisp1.taskbarPosition, 2);
     EXPECT_TRUE(loadedDisp1.embeddedResourceMonitor);
+    EXPECT_EQ(loadedDisp1.dockResourceLabelStyle, ResourceLabelStyle::Icon);
     EXPECT_EQ(loadedDisp1.dockResourcePlacement, ResourcePlacement::Start);
     EXPECT_TRUE(loadedDisp1.dockResourceCpuUsage);
     EXPECT_TRUE(loadedDisp1.dockResourceMemoryUsage);
@@ -427,6 +431,7 @@ TEST_CASE("app_settings.per_monitor_profiles_and_appearance_override") {
     EXPECT_FALSE(loadedDisp2.dockResourceMemoryUsage);
     EXPECT_FALSE(loadedDisp2.dockResourceDownload);
     EXPECT_TRUE(loadedDisp2.dockResourceCpuFrequency);
+    EXPECT_EQ(loadedDisp2.dockResourceLabelStyle, ResourceLabelStyle::Hidden);
     // 越界值读取时收敛到允许范围
     EXPECT_EQ(loadedDisp2.embeddedWidthPercent, kEmbeddedWidthPercentMax);
     EXPECT_EQ(loadedDisp2.embeddedVerticalLengthPercent, kEmbeddedVerticalLengthPercentMin);
@@ -690,4 +695,109 @@ TEST_CASE("app_settings.floating_card_background_modes_and_legacy_migration") {
     AppSettings legacyIdleLoaded;
     legacyIdleLoaded.readJson(legacyIdleKey, false, migrateLog);
     EXPECT_EQ(legacyIdleLoaded.floatingCardBackground_, MediaPopupBackground::Acrylic);
+}
+
+TEST_CASE("app_settings.cache_limits_round_trip_and_clamp") {
+    AppSettings defaults;
+    EXPECT_EQ(defaults.mediaCacheLimitMb_, 100);
+    EXPECT_EQ(defaults.aiCacheLimitMb_, 50);
+
+    defaults.mediaCacheLimitMb_ = 200;
+    defaults.aiCacheLimitMb_ = 0;
+    const nlohmann::json serialized = defaults.toJson();
+
+    AppSettings loaded;
+    bool migrateLog = false;
+    loaded.readJson(serialized, false, migrateLog);
+    EXPECT_EQ(loaded.mediaCacheLimitMb_, 200);
+    EXPECT_EQ(loaded.aiCacheLimitMb_, 0);
+
+    nlohmann::json outOfRange = serialized;
+    outOfRange["mediaCacheLimitMb"] = 3;
+    outOfRange["aiCacheLimitMb"] = 99999;
+    AppSettings clamped;
+    clamped.readJson(outOfRange, false, migrateLog);
+    EXPECT_EQ(clamped.mediaCacheLimitMb_, 10);
+    EXPECT_EQ(clamped.aiCacheLimitMb_, 4096);
+}
+
+TEST_CASE("interlude_indicator.style_persistence_rules_and_audio_envelope") {
+    AppSettings settings;
+    EXPECT_FALSE(settings.interludeIndicator_);
+    EXPECT_EQ(settings.interludeIndicatorStyle_, InterludeIndicatorStyle::Dots);
+    EXPECT_FALSE(display_rules::interludeAudioRequested(settings, RenderMode::Normal));
+
+    settings.interludeIndicator_ = true;
+    settings.interludeIndicatorStyle_ = InterludeIndicatorStyle::AudioPulse;
+    EXPECT_TRUE(display_rules::interludeAudioRequested(settings, RenderMode::Normal));
+    EXPECT_FALSE(display_rules::interludeAudioRequested(settings, RenderMode::Low));
+    EXPECT_FALSE(display_rules::interludeAudioRequested(settings, RenderMode::Minimal));
+    EXPECT_FALSE(display_rules::interludeAudioRequested(settings, RenderMode::Stopped));
+
+    const nlohmann::json serialized = settings.toJson();
+    EXPECT_EQ(serialized.at("interludeIndicatorStyle"), "audioPulse");
+
+    AppSettings loaded;
+    bool migrateLog = false;
+    loaded.readJson(serialized, false, migrateLog);
+    EXPECT_TRUE(loaded.interludeIndicator_);
+    EXPECT_EQ(loaded.interludeIndicatorStyle_, InterludeIndicatorStyle::AudioPulse);
+
+    nlohmann::json unknownStyle = serialized;
+    unknownStyle["interludeIndicatorStyle"] = "unknown";
+    AppSettings fallback;
+    fallback.readJson(unknownStyle, false, migrateLog);
+    EXPECT_EQ(fallback.interludeIndicatorStyle_, InterludeIndicatorStyle::Dots);
+
+    // 极简模式临时关闭指示器显示，同时保留已选样式偏好并在恢复后沿用。
+    AppearanceContext minimalCtx;
+    minimalCtx.renderMode = RenderMode::Minimal;
+    const auto minimalAppearance = resolveTaskbarAppearance(loaded, minimalCtx);
+    EXPECT_FALSE(minimalAppearance.interludeIndicator);
+    EXPECT_EQ(minimalAppearance.interludeIndicatorStyle, InterludeIndicatorStyle::AudioPulse);
+
+    AppearanceContext normalCtx;
+    normalCtx.renderMode = RenderMode::Normal;
+    const auto normalAppearance = resolveTaskbarAppearance(loaded, normalCtx);
+    EXPECT_TRUE(normalAppearance.interludeIndicator);
+    EXPECT_EQ(normalAppearance.interludeIndicatorStyle, InterludeIndicatorStyle::AudioPulse);
+
+    // 长前奏状态精确输出剩余时间，方便倒计时微光细条做临近开口提示。
+    std::vector<LyricLine> lines(1);
+    lines[0].ms = 10000;
+    lines[0].text = L"第一句";
+    const auto st = taskbar_detail::evaluateInterlude({
+        .enabled = true,
+        .animations = true,
+        .minimal = false,
+        .playing = true,
+        .scene = DisplayScene::Lyrics,
+        .lines = lines,
+        .currentLine = -1,
+        .positionMs = 8850,
+        .showsTrackInfoBeforeLyrics = true,
+    });
+    EXPECT_TRUE(st.active);
+    EXPECT_TRUE(st.isPrelude);
+    EXPECT_EQ(st.remainingMs, 1000);
+
+    // 音频包络：有信号时上升并标记 presence，无信号时平滑回落，暂停时冻结。
+    taskbar_detail::InterludeAudioEnvelope env;
+    const std::array<float, 12> activeBands{0.9f, 0.7f, 0.5f, 0.4f, 0.3f, 0.3f,
+                                            0.2f, 0.2f, 0.1f, 0.1f, 0.05f, 0.05f};
+    env.update(activeBands, 1000, true, true);
+    env.update(activeBands, 1060, true, true);
+    EXPECT_TRUE(env.levels()[0] > 0.3f);
+    EXPECT_TRUE(env.signalPresence() > 0.2f);
+
+    const float frozenLevel = env.levels()[0];
+    const float frozenPresence = env.signalPresence();
+    env.update({}, 1200, false, false);
+    EXPECT_EQ(env.levels()[0], frozenLevel);
+    EXPECT_EQ(env.signalPresence(), frozenPresence);
+
+    for (uint64_t t = 1300; t <= 2500; t += 100)
+        env.update({}, t, true, false);
+    EXPECT_TRUE(env.levels()[0] < 0.05f);
+    EXPECT_TRUE(env.signalPresence() < 0.15f);
 }

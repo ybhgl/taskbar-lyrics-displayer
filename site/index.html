@@ -3,17 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Windows 任务栏歌词 — 把歌词嵌入 Windows 任务栏</title>
-  <meta name="description" content="把 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐的歌词嵌入 Windows 10/11 任务栏：五源歌词匹配、逐字高亮、播放控制、音频频谱、资源监视和每日一言。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时，秉持工具软件应尽可能少占内存的原则。">
+  <title>Windows 任务栏歌词 — 让音乐，融入 Windows 任务栏</title>
+  <meta name="description" content="把 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐的歌词嵌入 Windows 10/11 任务栏：五源歌词匹配、逐字高亮、播放控制、音频频谱、资源监视和每日一言。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时。">
   <meta property="og:title" content="Windows 任务栏歌词">
-  <meta property="og:description" content="支持 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐，五源歌词匹配、逐字跟唱、音频频谱与资源监视。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时，秉持工具软件应尽可能少占内存的原则。">
+  <meta property="og:description" content="支持 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐，五源歌词匹配、逐字跟唱、音频频谱与资源监视。C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时。">
   <meta property="og:type" content="website">
   <meta property="og:image" content="assets/img/social-preview.png">
   <link rel="icon" type="image/png" href="assets/img/logo.png">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Noto+Sans+SC:wght@400;500;700&display=swap">
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Noto+Sans+SC:wght@400;500;600;700&display=swap">
   <link rel="stylesheet" href="assets/css/style.css">
+  <link rel="stylesheet" href="assets/css/home.css">
   <link rel="stylesheet" href="assets/css/pet.css">
   <script>
     // 首帧前确定主题，避免闪屏。themeMode: system | light | dark
@@ -33,20 +34,19 @@
   <header class="site-header" id="siteHeader">
     <div class="container header-inner">
       <a class="brand" href="#top">
-        <img src="assets/img/logo.png" alt="logo" width="28" height="28">
+        <img src="assets/img/logo.png" alt="logo" width="26" height="26">
         <span>Windows 任务栏歌词</span>
       </a>
-      <nav class="nav">
-        <a href="#features">功能</a>
+      <nav class="nav" aria-label="网站导航">
+        <a href="index.html" aria-current="page">首页</a>
         <a href="showcase.html">截图与示例</a>
-        <a href="#quickstart">快速开始</a>
         <a href="docs.html">文档中心</a>
         <a href="releases.html">更新日志</a>
         <a href="feedback.html">意见反馈</a>
+        <span class="nav-sep" aria-hidden="true"></span>
         <a class="nav-github" href="https://github.com/ybhgl/taskbar-lyrics-displayer" target="_blank" rel="noopener"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg><span>GitHub</span></a>
-
       </nav>
-<button class="theme-toggle" id="themeToggle" type="button" aria-label="切换主题模式" title="切换主题模式">
+      <button class="theme-toggle" id="themeToggle" type="button" aria-label="切换主题模式" title="切换主题模式">
         <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>
         </svg>
@@ -69,222 +69,363 @@
 
   <main id="top">
 
-    <!-- Hero -->
+    <!-- 第一幕：Hero 左右分栏（左文案下载 + 右产品视频） -->
     <section class="hero" id="hero">
       <div class="container">
-        <h1>把歌词嵌入<br><span class="accent">Windows 任务栏</span></h1>
-        <p class="hero-sub">
-          支持 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐和酷狗音乐，滚动歌词、逐字高亮、播放控制、音频频谱、每日一言<br>
-          C++ 原生实现，无 Electron、WebView 和 .NET/WPF 运行时
-        </p>
-        <div class="hero-actions">
-          <a class="btn btn-primary" href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest" target="_blank" rel="noopener">GitHub 下载</a>
-          <a class="btn btn-ghost" href="showcase.html">看看实际效果</a>
-        </div>
-        <p class="hero-version" id="heroVersion" hidden>当前最新版本 <span id="latestVersion"></span></p>
-        <p class="hero-note">*仅支持 64 位 Windows 系统（Windows 10 22H2 及以上，推荐 Windows 11）</p>
+        <div class="hero-split">
+          <div class="hero-copy">
+            <div class="hero-eyebrow">
+              <img src="assets/img/logo.png" alt="" width="18" height="18" aria-hidden="true">
+              <span>Windows 10 / 11 (x64)</span>
+              <a class="hero-ver-tag" id="heroVersion" href="releases.html" title="查看更新日志" hidden><span id="latestVersion"></span></a>
+            </div>
+            <h1>让音乐，<br>融入 Windows 任务栏</h1>
+            <p class="hero-sub">
+              将 QQ 音乐、网易云音乐、汽水音乐、Spotify、椒盐音乐与酷狗音乐的逐字歌词、音频频谱与媒体控制原生嵌入桌面。C++20 编写，无 Electron、WebView 与 .NET 运行时。
+            </p>
+            <div class="dl-channels" aria-label="下载 Windows 任务栏歌词">
+              <a class="dl-item dl-item-primary" href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest" target="_blank" rel="noopener">
+                <span class="dl-item-icon" aria-hidden="true">
+                  <svg viewBox="0 0 16 16" fill="currentColor"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0016 8c0-4.42-3.58-8-8-8z"/></svg>
+                </span>
+                <span class="dl-item-text">
+                  <strong>GitHub 下载</strong>
+                  <span>官方 Release 最新版</span>
+                </span>
+                <svg class="dl-item-arrow" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v12m0 0-4-4m4 4 4-4M5 19h14"/></svg>
+              </a>
 
-        <figure class="hero-film" id="product-video">
-          <video controls playsinline preload="metadata" aria-label="任务栏歌词产品介绍视频" width="2560" height="1440">
-            <source src="assets/media/taskbar-lyrics-promo.mp4#t=0.1" type="video/mp4">
-            <a href="assets/media/taskbar-lyrics-promo.mp4">观看产品介绍视频</a>
-          </video>
-          <figcaption>让音乐，融入桌面。<a href="showcase.html">查看截图与功能示例</a></figcaption>
+            </div>
+            <div class="hero-meta">
+              <span>常驻内存 20–90 MB<sup class="hero-footnote"><a href="#memory-note" aria-label="查看内存占用说明">1</a></sup></span>
+              <span class="hero-meta-dot" aria-hidden="true"></span>
+              <span>Apache-2.0 开源</span>
+              <span class="hero-meta-dot" aria-hidden="true"></span>
+              <a href="docs.html#getting-started">快速上手指南</a>
+            </div>
+          </div>
+
+          <figure class="film-card" id="product-video">
+            <video controls playsinline preload="none" poster="assets/img/social-preview.png" aria-label="任务栏歌词产品介绍视频" width="2560" height="1440">
+              <source src="assets/media/taskbar-lyrics-promo.mp4" type="video/mp4">
+              <a href="assets/media/taskbar-lyrics-promo.mp4">观看产品介绍视频</a>
+            </video>
+            <figcaption class="film-caption">
+              <span>产品介绍视频 · 桌面歌词、频谱与多模式演示</span>
+              <a href="showcase.html">全部截图与示例</a>
+            </figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- 第二幕：四种展示模式实机舞台 -->
+    <section class="home-section" id="modes">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <h2>四种形态，随桌面而变</h2>
+            <p>支持多显示器分别配置<sup class="hero-footnote"><a href="#windows10-note" aria-label="查看 Windows 10 兼容性提示">2</a></sup>。无论是隐入任务栏一隅，还是独立停靠屏幕边缘，都保持原生 Windows 11 视觉质感。</p>
+          </div>
+          <div class="segmented" role="group" aria-label="选择实机展示模式">
+            <button type="button" data-stage-mode="embedded" aria-pressed="true">内嵌任务栏</button>
+            <button type="button" data-stage-mode="immersive" aria-pressed="false">沉浸模式</button>
+            <button type="button" data-stage-mode="dockTop" aria-pressed="false">顶部 Dock</button>
+            <button type="button" data-stage-mode="dockBottom" aria-pressed="false">底部 Dock</button>
+            <button type="button" data-stage-mode="floating" aria-pressed="false">悬浮与切歌</button>
+          </div>
+        </div>
+
+        <figure class="modes-stage">
+          <div class="modes-media" id="modeStageMedia">
+            <img id="modeStageImg" src="assets/media/desktop.png" alt="内嵌模式：歌词、专辑封面、音频频谱与资源监视原生融入 Windows 11 任务栏" width="2560" height="1440" loading="lazy" decoding="async">
+          </div>
+          <div class="modes-detail" id="modeStageDetail">
+            <span class="modes-detail-label">任务栏局部特写</span>
+            <img src="assets/media/taskbar.png" alt="任务栏歌词特写：专辑封面、歌曲信息、双行歌词、音频频谱与资源监视" width="744" height="52" loading="lazy" decoding="async">
+          </div>
+          <figcaption class="modes-footer">
+            <div>
+              <strong id="modeStageTitle">内嵌任务栏模式</strong>
+              <p id="modeStageDesc">贴近 Windows 11 原生视觉，自动识别任务栏安全空闲区并避开系统按钮与小组件，支持上、下、左、右四边布局与竖排歌词。</p>
+            </div>
+            <a class="btn btn-ghost" href="showcase.html">查看更多截图与录屏</a>
+          </figcaption>
         </figure>
       </div>
     </section>
 
-    <!-- 亮点条 -->
-    <section class="highlights">
-      <div class="container highlights-grid">
-        <div class="hl reveal"><strong>C++ 原生</strong><span>无 Electron、WebView 和 .NET/WPF 运行时，日常使用占用内存20~90MB<sup class="feature-footnote"><a href="#memory-note" aria-label="查看内存占用说明">1</a></sup></span></div>
-        <div class="hl reveal"><strong>多播放器支持</strong><span>可自动识别或手动选择播放来源，开启通用 SMTC 后也可识别浏览器等应用</span></div>
-        <div class="hl reveal"><strong>逐字高亮</strong><span>逐字歌词平滑填充，逐行歌词可按行时长模拟逐字推进</span></div>
-        <div class="hl reveal"><strong>音频频谱</strong><span>只捕获当前播放器的音频，不受其他软件发声影响</span></div>
+    <!-- 第三幕：非对称 Bento 核心体验网格 -->
+    <section class="home-section" id="features">
+      <div class="container">
+        <div class="section-head">
+          <div class="section-head-copy">
+            <h2>细微之处，皆可随心定制</h2>
+            <p>从逐字亮起的节拍、进程级音频频谱，到悬浮媒体卡片与 AI 辅助翻译，每一处细节都围绕日常听歌打磨。</p>
+          </div>
+        </div>
+
+        <div class="bento-grid">
+          <!-- 大卡 1：逐字跟唱与歌词特效（内嵌真实静音录屏切换） -->
+          <article class="bento-card bento-span-7">
+            <div class="bento-body">
+              <h3>逐字跟唱、辅助歌词与特效</h3>
+              <p>平滑填充逐字歌词并自动修正缺失词长，普通逐行 LRC 也可模拟逐字推进。支持翻译、罗马音、双行预览与四种长间奏进唱指示器，星尘跟唱、逐字浮波、跟唱流光、笔触下划线与逐字液态填充可自由组合。</p>
+              <a class="bento-link" href="docs.html#settings-lyric-effects">了解歌词与特效配置</a>
+            </div>
+            <div>
+              <div class="bento-video-bar">
+                <div class="bento-pills" role="group" aria-label="切换歌词特效录屏">
+                  <button type="button" data-clip="lyrics" aria-pressed="true">逐字双行</button>
+                  <button type="button" data-clip="stardust" aria-pressed="false">星尘跟唱</button>
+                  <button type="button" data-clip="underline" aria-pressed="false">笔触下划线</button>
+                  <button type="button" data-clip="translation" aria-pressed="false">外文翻译</button>
+                </div>
+                <button class="bento-video-toggle" id="bentoVideoToggle" type="button">暂停</button>
+              </div>
+              <div class="bento-media bento-media-video">
+                <video id="bentoLyricVideo" muted loop playsinline preload="metadata" width="726" height="54" src="assets/media/lyrics.mp4" aria-label="逐字高亮与双行歌词录屏"></video>
+              </div>
+            </div>
+          </article>
+
+          <!-- 中卡 2：实时音频频谱 -->
+          <article class="bento-card bento-span-5">
+            <div class="bento-body">
+              <h3>只听音乐的音频频谱</h3>
+              <p>基于 WASAPI 进程级回环捕获，只跟随当前音乐播放器跳动，不受系统提示音或浏览器视频干扰。提供五种样式、柔光残影特效与梦幻波浪歌词背景。</p>
+              <a class="bento-link" href="docs.html#settings-spectrum">查看频谱样式说明</a>
+            </div>
+            <div class="bento-media">
+              <img src="assets/img/feature-spectrum.png" alt="频谱样式选择与梦幻波浪作为歌词背景" width="2043" height="770" loading="lazy" decoding="async">
+            </div>
+          </article>
+
+          <!-- 中卡 3：磨砂媒体卡片与独立音量 -->
+          <article class="bento-card bento-span-5">
+            <div class="bento-body">
+              <h3>悬浮媒体卡片与按应用调音</h3>
+              <p>悬浮或点击展开纯色、Mica、Mica Alt、亚克力或动态凝光卡片，支持进度拖动、歌词列表点击跳转与播放模式切换；可单独调节音乐播放器音量，也能同时控制其他正在发声的应用。</p>
+              <a class="bento-link" href="docs.html#settings-controls">查看播放控制说明</a>
+            </div>
+            <div class="bento-media">
+              <img src="assets/img/feature-media-card.png" alt="悬浮媒体卡片：卡片背景、专辑封面、进度条与播放控制" width="1564" height="1006" loading="lazy" decoding="async">
+            </div>
+          </article>
+
+          <!-- 大卡 4：空闲卡片与滴答清单 -->
+          <article class="bento-card bento-span-7">
+            <div class="bento-body">
+              <h3>没有放歌时，依然实用</h3>
+              <p>空闲入口可展示每日一言（一言 / 今日诗词 / 网易云热评）或自定义欢迎语，展开即达常用应用快速启动与滴答清单今日任务，点击复选框直接勾选完成。</p>
+              <a class="bento-link" href="docs.html#settings-idle">查看空闲与任务配置</a>
+            </div>
+            <div class="bento-media">
+              <img src="assets/img/feature-idle.png" alt="空闲入口：每日一言卡片与常用应用快速启动" width="1564" height="1006" loading="lazy" decoding="async">
+            </div>
+          </article>
+
+          <!-- 特色卡 5：AI 辅助服务 -->
+          <article class="bento-card bento-span-4">
+            <div class="bento-body">
+              <h3>AI 辅助服务</h3>
+              <p>接入自备的 OpenAI 兼容接口，支持翻译（含诗意与方言）、罗马音、逐字节奏估算、歌名识别、语境彩蛋与伴听宠物随歌表演及评论；可按功能独立选模型，同模型分析自动合并请求。</p>
+              <a class="bento-link" href="docs.html#settings-ai">配置 AI 接口</a>
+            </div>
+            <div class="bento-motif" aria-hidden="true">
+              <div class="motif-ai-line">No rules in breakable heaven</div>
+              <div class="motif-ai-trans">脆弱不堪的天堂，不会有任何束缚</div>
+              <div class="motif-tags">
+                <span>多语翻译</span>
+                <span>罗马音</span>
+                <span>语境彩蛋</span>
+                <span>宠物编排与评论</span>
+              </div>
+            </div>
+          </article>
+
+          <!-- 特色卡 6：伴听宠物 -->
+          <article class="bento-card bento-span-4">
+            <div class="bento-body">
+              <h3>伴听宠物</h3>
+              <p>默认关闭，开启后在沉浸、Dock 与横向内嵌任务栏中安静相伴：空闲时漫游，听歌时随曲风切换动作与情绪，开启 AI 评论后偶尔在头顶气泡点评歌曲；不需要时可一键关闭且不占空间。</p>
+              <a class="bento-link" href="docs.html#settings-display">管理伴听宠物</a>
+            </div>
+            <div class="bento-motif motif-pet" aria-hidden="true">
+              <div class="motif-pet-sprite"></div>
+              <div class="motif-pet-bubble">页面右下角也住着一只网页版小宠物，点它一下会唱歌跳舞。</div>
+            </div>
+          </article>
+
+          <!-- 特色卡 7：多源匹配与手动搜词 -->
+          <article class="bento-card bento-span-4">
+            <div class="bento-body">
+              <h3>多源匹配与手动搜词</h3>
+              <p>结合本地 .lrc、音频内嵌歌词、QQ 本地缓存与五大在线歌词源并发择优匹配，支持繁体转简体与磁盘缓存；匹配不准时可跨源流式搜索预览并微调时间轴。</p>
+              <a class="bento-link" href="docs.html#lyric-reading-order">查看读取优先级</a>
+            </div>
+            <div class="bento-motif" aria-hidden="true">
+              <div class="motif-tags">
+                <span>本地 .lrc / 内嵌</span>
+                <span>酷狗 KRC</span>
+                <span>QQ 音乐 QRC</span>
+                <span>LRCLIB</span>
+                <span>网易云 YRC</span>
+                <span>汽水音乐</span>
+              </div>
+            </div>
+          </article>
+        </div>
+
+        <!-- 其余实用特性：简洁四列排版 -->
+        <div class="capability-strip">
+          <div class="capability-item">
+            <h4>任务栏资源监视<sup class="hero-footnote"><a href="#windows10-note" aria-label="查看 Windows 10 兼容性提示">2</a></sup></h4>
+            <p>Dock 与内嵌模式均支持显示 CPU、内存、网络上下行、GPU、频率、磁盘使用率与电池电量共 8 项指标（磁盘与电池默认关闭），自由勾选排序、滚轮翻页，标签可选文字、图标或隐藏，并支持外设电量轮询与低电量提醒。</p>
+          </div>
+          <div class="capability-item">
+            <h4>四边、小任务栏与暂停收起</h4>
+            <p>支持四边任务栏与竖排布局、歌曲信息位置自定义及暂停时隐藏指定内容；任务栏变矮时自动简化并在恢复后还原。</p>
+          </div>
+          <div class="capability-item">
+            <h4>性能模式、节电与缓存治理</h4>
+            <p>可选 30 / 60 Hz 或高刷，自动适配息屏休眠、系统节电与全屏切换；支持省内存渲染与媒体／AI 缓存 LRU 容量治理。</p>
+          </div>
+          <div class="capability-item">
+            <h4>诊断包、日志与更新检查</h4>
+            <p>支持关闭、普通权限或管理员权限开机自启，一键导出脱敏诊断包与崩溃转储捕获，内置运行日志与 GitHub 检查更新。</p>
+          </div>
+        </div>
       </div>
     </section>
 
-
-    <!-- 功能详情 -->
-    <section class="features" id="features">
+    <!-- 第四幕：原生 C++ 架构 -->
+    <section class="home-section" id="architecture">
       <div class="container">
-
-        <div class="feature-row reveal">
-          <div class="feature-text">
-            <h2>任务栏内嵌歌词</h2>
-            <p>窗口作为任务栏的子窗口，外观贴近 Windows 11 原生媒体卡片：左侧圆角封面 + 歌名/歌手，右侧当前行歌词，超长自动滚动。支持任务栏上、下、左、右四边布局，侧边任务栏可在歌词上方显示歌名、歌手和专辑，歌词源提供的翻译或罗马音可在原词左侧竖排；支持在任务栏多个可用空闲区域定位并自动避开小组件、搜索框与其他任务栏插件。</p>
-            <p>点击任务栏中的专辑封面，即可打开当前歌曲对应的音乐应用，无需先展开媒体卡片；最小化到托盘后无法唤醒的播放器，可在设置中指定点击时运行的程序。</p>
+        <div class="section-head">
+          <div class="section-head-copy">
+            <h2>为常驻桌面而生的原生架构</h2>
+            <p>工具软件应当轻巧克制。从渲染管线到媒体监听，全部使用 Windows 原生接口编写。</p>
           </div>
-          <figure class="shot" data-shot="feature-lyrics.png">
-            <img src="assets/img/feature-lyrics.png" alt="任务栏内嵌歌词：封面、歌曲信息与滚动歌词显示在 Windows 11 任务栏上" width="2172" height="724">
-          </figure>
         </div>
 
-        <div class="feature-row reverse reveal">
-          <div class="feature-text">
-            <h2>逐字跟唱与辅助歌词</h2>
-            <p>逐字歌词平滑填充，支持底深顶浅的已播放色连续渐变。普通 LRC 等逐行歌词可开启<a href="docs.html#settings-lyrics">「逐行歌词模拟逐字效果」</a>，按当前行的估算时长逐字推进，并联动歌词特效。外文歌曲可显示翻译或罗马音，没有辅助歌词时可开启双行模式，预览下一行。</p>
-            <p>星尘跟唱让五角星沿逐字进度跳动、缓慢旋转，并留下向后散开的流星粒子；逐字浮波让整行长波轻柔起伏、当前唱词下沉后缓慢浮起；跟唱流光、笔触下划线、字间涟漪等特效可独立开关、组合使用，由 AI 按歌词语境触发意象动画的歌词彩蛋可在 AI 辅助服务中开启。星尘与逐字浮波互斥，且星尘仅用于单行逐字歌词、与翻译和罗马音互斥。<a href="docs.html#settings-lyric-effects">查看歌词特效说明 →</a></p>
+        <div class="arch-band">
+          <div class="arch-metric">
+            <span class="arch-value">20–90 MB<sup class="hero-footnote"><a href="#memory-note" aria-label="查看内存占用说明">1</a></sup></span>
+            <span class="arch-label">常驻后台内存</span>
+            <p>纯 C++20 编译，不携带 Electron、WebView2 或 .NET/WPF 运行时。</p>
           </div>
-          <figure class="shot" data-shot="feature-bilingual.png">
-            <img src="assets/img/feature-bilingual.png" alt="辅助歌词：罗马音、翻译与双行歌词效果" width="2172" height="724">
-          </figure>
-        </div>
-
-        <div class="feature-row reveal">
-          <div class="feature-text">
-            <h2>音频频谱</h2>
-            <p>跟随当前音乐播放器的音频跳动，不受其他软件发声影响。默认、柱状图、梦幻波浪、分段电平和底缘频谱带五种样式可选，支持跟随歌词色、专辑主题色或自定义颜色，以及连续的柱状渐变。</p>
-            <p>柔光辉晕、衰减残影、峰值散粒和流动光泽四项特效可独立开关、组合使用。选择梦幻波浪后，还能将波面铺在歌曲信息和歌词后方，并调整背景不透明度。</p>
+          <div class="arch-metric">
+            <span class="arch-value">Direct2D</span>
+            <span class="arch-label">DirectComposition 合成</span>
+            <p>硬件加速合成与合成器时钟帧调度，接入 Oklch / APCA 感知色彩自适应，流畅支持高刷显示。</p>
           </div>
-          <figure class="shot" data-shot="feature-spectrum.png">
-            <img src="assets/img/feature-spectrum.png" alt="频谱样式选择与梦幻波浪作为歌词背景的效果示例" width="2043" height="770">
-          </figure>
-        </div>
-
-        <div class="feature-row reverse reveal">
-          <div class="feature-text">
-            <h2>悬浮媒体卡片与播放控制</h2>
-            <p>可直接将内嵌播放控件以悬浮或常驻方式显示在任务栏中，也可悬浮或点击展开独立媒体卡片：封面、进度条、上一首/播放暂停/下一首一应俱全；受支持的播放器在媒体卡片中可点击进度条跳转，在内嵌控件、沉浸与 Dock 模式下也提供独立进度图标与单行磨砂进度浮窗（支持拖动与滚轮微调），并可直接切换顺序播放、单曲循环与随机播放模式。悬浮卡片支持纯色、Mica、Mica Alt、亚克力和动态凝光背景，并可依据背景明暗自动适配文字颜色。还能单独调节音乐应用的音量，不影响系统主音量；开启「音量控制显示其他应用」后，音量浮窗和媒体卡片中还会列出其他正在播放的应用，逐个调节音量或静音。</p>
-            <p>开启「媒体卡片歌词面板」后，可在媒体卡片中展开歌词列表，当前句居中并随播放滚动；播放器支持跳转进度时，点击任意一句即可跳到该处。</p>
-            <p>同时打开多个播放器时，可从「播放来源」菜单指定播放器。媒体卡片样式和常驻内嵌控件支持在歌词或频谱区域滚轮切换，内嵌控件、Dock 和沉浸模式也提供双箭头按钮。<a href="docs.html#settings-controls">查看播放来源切换方法</a></p>
+          <div class="arch-metric">
+            <span class="arch-value">进程隔离</span>
+            <span class="arch-label">独立 SMTC 监听子进程</span>
+            <p>系统媒体组件异常不会拖垮主程序，退出后按退避间隔自动重连恢复。</p>
           </div>
-          <figure class="shot" data-shot="feature-media-card.png">
-            <img src="assets/img/feature-media-card.png" alt="悬浮媒体卡片：圆角卡片背景、封面、进度条与播放控制" width="1564" height="1006">
-          </figure>
-        </div>
-
-        <div class="feature-row reveal">
-          <div class="feature-text">
-            <h2>切歌浮窗与动态背景</h2>
-            <p>切歌时屏幕中下方弹出封面与歌曲信息，磨砂半透明、滑入滑出，可设置停留时长与位置。任务栏和媒体卡片中的内容可选滑入、缩放、淡化、擦除或封面翻转五种切歌动画。任务栏内容另有从专辑封面取色、随播放缓慢流动的动态凝光背景，落叶、星星、二进制、流光粒子四种动态背景，以及按播放进度填充的专辑色进度背景，层叠效果自由组合。</p>
+          <div class="arch-metric">
+            <span class="arch-value">只读无注入</span>
+            <span class="arch-label">WASAPI 进程级捕获</span>
+            <p>原生系统接口捕获当前播放器音频流，无驱动安装、无 DLL 注入。</p>
           </div>
-          <figure class="shot" data-shot="feature-toast.png">
-            <img src="assets/img/feature-toast.png" alt="切歌浮窗：屏幕中下方弹出封面与歌曲信息" width="1672" height="941">
-          </figure>
         </div>
-
-        <div class="feature-row reverse reveal">
-          <div class="feature-text">
-            <h2>空闲时也不闲着</h2>
-            <p>没有播放音乐时，任务栏入口可以显示每日一言（一言 / 今日诗词 / 网易云热评）、自定义欢迎语、常用应用快速打开，还能同步滴答清单今日任务，点击复选框直接完成。三类卡片共用展开方式与可切换的卡片背景外观，平滑切换。</p>
-          </div>
-          <figure class="shot" data-shot="feature-idle.png">
-            <img src="assets/img/feature-idle.png" alt="空闲入口：每日一言卡片与快速打开应用区域展开" width="1564" height="1006">
-          </figure>
-        </div>
-
       </div>
     </section>
 
-    <!-- 更多功能 -->
-    <section class="explore" id="explore">
+    <!-- 第五幕：三步上手与播放器兼容速览 -->
+    <section class="home-section" id="quickstart">
       <div class="container">
-        <h2 class="section-title reveal">更多功能，等你探索</h2>
-        <div class="explore-grid">
-          <div class="explore-item reveal">
-            <h3>手动搜索歌词</h3>
-            <p>支持本地目录候选与汽水音乐、网易云音乐、酷狗、QQ 音乐、LRCLIB 五个在线歌词源跨播放器通用，本地与原生来源优先。支持繁体匹配简体，还可开启「繁体转简体显示」把繁体歌名、歌手和歌词转为简体显示。搜索结果按来源分组，可预览并微调进度，选定版本按平台保存。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>本地歌词支持</h3>
-            <p>支持自定义单层目录读取外部 .lrc 与常见音频内嵌同步歌词，可按全部或指定播放器生效；同时兼容 QQ 音乐本地 QRC 缓存，支持本地／在线切换并记忆选择。<a href="docs.html#lyric-reading-order">查看读取顺序 →</a></p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>外观自由定制</h3>
-            <p>通用字体与软件界面字体均可自由定制，支持独立选择界面字体或跟随通用字体；字号、颜色、光晕与描边均可调整，支持底深顶浅的已播放色连续渐变，深浅色模式可分别配置。字号列表提供推荐值与边界提示。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>智能避让布局<sup class="feature-footnote"><a href="#windows10-note" aria-label="查看 Windows 10 兼容性提示">2</a></sup></h3>
-            <p>支持任务栏多个空闲位置锚定与拖动切换，自动避开小组件与搜索框，空间不足时迁移空闲区，恢复后自动回归。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>四档性能模式</h3>
-            <p>正常、低渲染、完全停止与极简模式。动画帧率可选 30 Hz、60 Hz 或跟随显示器的高刷新率，默认 60 Hz；支持开启全屏应用时自动切换性能模式，可作用于全部或指定显示器并在退出全屏后恢复。内存紧张时还可开启「省内存渲染」，改用软件光栅绘制以降低常驻内存。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>运行日志面板</h3>
-            <p>查看实际匹配曲目、歌词来源与格式、缓存命中和加载耗时。各显示器分别统计提交 FPS，还可展开请求诊断详情。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>开机自启动</h3>
-            <p>默认无需管理员权限，登录 Windows 即自动运行；需要按进程网络流量时也可选用管理员权限静默启动。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>自动检查更新</h3>
-            <p>GitHub 更新源，新版本提醒、下载与安装一步到位。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>四种展示模式</h3>
-            <p>内嵌、沉浸、Dock 模式<sup class="feature-footnote"><a href="#windows10-note" aria-label="查看 Windows 10 兼容性提示">2</a></sup>与悬浮自由切换，按使用场景选择歌词的展示方式；内嵌模式还可按显示器调整歌词宽度或竖向高度。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>桌面悬浮歌词</h3>
-            <p>透明歌词条、胶囊或多行歌词面板悬浮在桌面上，不依赖任务栏。胶囊可横排或竖排，贴边后折叠为只显示一句歌词的灵动岛；歌词面板滚动显示 3～9 行歌词，可平行或扇形排列，并左右转向、上下仰俯出空间感；支持缩放、背景反转、置顶和鼠标穿透锁定。<a href="docs.html#settings-floating">查看悬浮模式 →</a></p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>AI 辅助服务</h3>
-            <p>接入自备的 OpenAI 兼容接口，为外文歌词生成翻译（含诗意与多种方言版本）和罗马音，估算逐字节奏，找不到歌词时识别真实歌名，还能按歌词语境触发彩蛋动画。<a href="docs.html#settings-ai">查看 AI 设置 →</a></p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>沉浸模式控制中心<sup class="feature-footnote"><a href="#windows10-note" aria-label="查看 Windows 10 兼容性提示">2</a></sup></h3>
-            <p>居中显示歌词，提供播放控制、时间日期与完整托盘菜单；鼠标停在控件以外即淡出让出任务栏。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>Dock 工作区<sup class="feature-footnote"><a href="#windows10-note" aria-label="查看 Windows 10 兼容性提示">2</a></sup></h3>
-            <p>通过 Windows AppBar 占用屏幕顶部或底部工作区，独立显示歌词、频谱与控制区域。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>任务栏资源监视<sup class="feature-footnote"><a href="#windows10-note" aria-label="查看 Windows 10 兼容性提示">2</a></sup></h3>
-            <p>Dock 自带资源区，内嵌模式可按需放置在横向左／右侧或侧边顶／底部。支持 CPU、内存、网络上下行、GPU、CPU 频率、磁盘使用率与电池电量 8 项指标（磁盘使用率与电池电量默认关闭），可在多选浮窗中自由勾选、排序，并分别选择监视的 GPU、网卡、磁盘与电池；悬停资源区可展开资源悬浮卡片与详情弹窗，查看设备历史曲线、进程占用与电池外设，并支持低电量提醒；全部取消时自动折叠占位并停止采样，支持紧凑显示、隐藏监控标签与滚轮翻页。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>小任务栏自动适配</h3>
-            <p>任务栏变矮时，临时停用双行、星尘、逐字浮波、歌词彩蛋和辅助歌词，自动调整文字与频谱；资源监视改为单行、每页两个指标。恢复正常大小后自动还原偏好。</p>
-          </div>
-          <div class="explore-item reveal">
-            <h3>伴听宠物</h3>
-            <p>Dock 与沉浸模式中，空闲时漫游、播放时伴听、暂停时休息；内嵌模式的媒体卡片中也有原地陪伴的小宠物。不需要时可在设置中关闭，歌词区不再为宠物预留空间。</p>
+        <div class="section-head">
+          <div class="section-head-copy">
+            <h2>三分钟上手</h2>
+            <p>首次启动自带四步新手引导，帮你确认播放器状态并选好偏好的展示风格。</p>
           </div>
         </div>
-        <p class="explore-more reveal">新功能持续开发中，敬请期待</p>
-      </div>
-    </section>
 
-    <!-- 快速开始 -->
-    <section class="quickstart" id="quickstart">
-      <div class="container">
-        <h2 class="section-title reveal">三分钟上手</h2>
-        <div class="steps">
-          <div class="step reveal">
-            <span class="step-num">1</span>
-            <h3>下载并运行</h3>
-            <p>从 <a href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest" target="_blank" rel="noopener">Releases</a> 下载安装包，安装后运行 WindowsTaskbarLyrics.exe。</p>
+        <div class="steps-row">
+          <div class="step-card">
+            <span class="step-index">01</span>
+            <h3>下载并安装</h3>
+            <p>从 <a href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest" target="_blank" rel="noopener">GitHub</a> 获取 64 位安装包，完成安装后运行 <code>WindowsTaskbarLyrics.exe</code>。</p>
           </div>
-          <div class="step-connector" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-          <div class="step reveal">
-            <span class="step-num">2</span>
-            <h3>打开音乐</h3>
-            <p>打开已适配的播放器并播放歌曲，歌词自动出现在任务栏。使用浏览器或其他支持系统媒体控制的应用时，可开启<a href="docs.html#settings-players">「通用 SMTC 识别」</a>，按需设置白名单或黑名单。</p>
+          <div class="step-card">
+            <span class="step-index">02</span>
+            <h3>打开音乐播放器</h3>
+            <p>启动任意已适配播放器并播放歌曲，封面、歌词与频谱会自动出现；多播放器并存时可自动跟随或自定义优先级。</p>
           </div>
-          <div class="step-connector" aria-hidden="true"><i></i><i></i><i></i><i></i><i></i></div>
-          <div class="step reveal">
-            <span class="step-num">3</span>
-            <h3>按喜好调整</h3>
-            <p>右键托盘图标进入设置：主题、字体、频谱、悬浮卡片、切歌弹窗、每日一言，都可以自由定制。</p>
+          <div class="step-card">
+            <span class="step-index">03</span>
+            <h3>按喜好自由定制</h3>
+            <p>右键通知区域托盘图标进入设置：展示模式、字体配色、频谱、AI 翻译与每日一言均可实时调整生效。</p>
           </div>
         </div>
-        <p class="quickstart-note reveal">QQ 音乐需开启「显示系统媒体传输控件（SMTC）」；汽水音乐、Spotify 和椒盐音乐使用原生 SMTC；网易云音乐需安装 <a href="https://github.com/std-microblock/BetterNCM-Installer/releases/latest" target="_blank" rel="noopener">BetterNCM</a> 与 <a href="https://github.com/apoint123/inflink-rs/releases/latest" target="_blank" rel="noopener">InfLink-rs</a> 插件；酷狗音乐需在设置中安装随软件附带的进度插件，详见 <a href="docs.html#players">播放器配置文档</a>。</p>
-        <p class="quickstart-note reveal"><a href="docs.html">打开文档中心，查看完整使用指南 →</a></p>
+
+        <div class="compat-wrap">
+          <div class="compat-head">
+            <h3>播放器支持速览</h3>
+            <a href="docs.html#players">查看完整配置文档</a>
+          </div>
+          <div class="compat-grid">
+            <div class="compat-item">
+              <div class="compat-item-top">
+                <strong>QQ 音乐</strong>
+                <span class="compat-tag">需开启 SMTC</span>
+              </div>
+              <p>在 QQ 音乐设置中勾选「显示系统媒体传输控件」即可完整支持逐字歌词、频谱与控制。</p>
+            </div>
+            <div class="compat-item">
+              <div class="compat-item-top">
+                <strong>汽水音乐</strong>
+                <span class="compat-tag">开箱即用</span>
+              </div>
+              <p>原生 SMTC 识别，优先匹配原生逐字歌词并自动对齐试听片段，支持独立音量与进度跳转。</p>
+            </div>
+            <div class="compat-item">
+              <div class="compat-item-top">
+                <strong>Spotify</strong>
+                <span class="compat-tag">开箱即用</span>
+              </div>
+              <p>原生 SMTC 识别 64 位桌面端与商店版，自动匹配五大在线歌词源，支持完整播放控制。</p>
+            </div>
+            <div class="compat-item">
+              <div class="compat-item-top">
+                <strong>椒盐音乐 Salt Player</strong>
+                <span class="compat-tag">开箱即用</span>
+              </div>
+              <p>微软商店版与桌面版均走原生 SMTC，无需额外插件，支持进度跳转、独立音量与频谱。</p>
+            </div>
+            <div class="compat-item">
+              <div class="compat-item-top">
+                <strong>网易云音乐</strong>
+                <span class="compat-tag compat-tag-muted">需装插件</span>
+              </div>
+              <p>需搭配 <a href="https://github.com/std-microblock/BetterNCM-Installer/releases/latest" target="_blank" rel="noopener">BetterNCM</a> 与 <a href="https://github.com/apoint123/inflink-rs/releases/latest" target="_blank" rel="noopener">InfLink-rs</a> 补充歌曲 ID 与播放进度，优先获取原生 YRC 逐字歌词。</p>
+            </div>
+            <div class="compat-item">
+              <div class="compat-item-top">
+                <strong>酷狗音乐与通用应用</strong>
+                <span class="compat-tag compat-tag-muted">设置内开启</span>
+              </div>
+              <p>酷狗在设置中一键安装随软件附带的只读进度插件；浏览器等其他应用开启「通用 SMTC 识别」即可支持。</p>
+            </div>
+          </div>
+        </div>
       </div>
     </section>
 
     <!-- 底部 CTA -->
-    <section class="cta" id="download">
-      <div class="container reveal">
-        <h2>免费、开源、原生</h2>
-        <p>Apache-2.0 许可证 · 无广告 · 无 Electron / WebView / .NET</p>
-        <a class="btn btn-primary" href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest" target="_blank" rel="noopener">立即下载</a>
+    <section class="cta-band" id="download">
+      <div class="container">
+        <div class="cta-card">
+          <h2>免费、开源、原生</h2>
+          <p>Apache-2.0 许可证 · 无广告 · 专为 64 位 Windows 10 / 11 打造</p>
+          <div class="cta-actions">
+            <a class="btn btn-primary" href="https://github.com/ybhgl/taskbar-lyrics-displayer/releases/latest" target="_blank" rel="noopener">GitHub 下载</a>
+            <a class="btn btn-subtle" href="docs.html">阅读文档中心</a>
+          </div>
+        </div>
       </div>
     </section>
 
@@ -293,8 +434,8 @@
       <div class="container">
         <div class="site-notice-inner">
           <ol class="site-notice-list">
-            <li id="memory-note">20~90 MB 仅指任务栏歌词核心功能在后台常驻运行时的日常内存占用（具体随是否开启音频频谱、动态背景、歌词特效、封面模糊及沉浸／Dock 多显示器模式而波动），不包括打开设置、字体选择、字体颜色、手动搜索歌词、关于或运行日志等图形界面后的情况；上述独立窗口开启后会初始化额外的 Mica 与 Direct2D／DirectWrite 绘制表面及预览、字体枚举或日志缓存，关闭窗口后对应界面资源即会释放。</li>
-            <li id="windows10-note">Windows 10 22H2 任务栏防遮挡可能无法正常工作；沉浸模式与 Dock 模式尚未在 Windows 10 22H2 实机验证。</li>
+            <li id="memory-note">20–90 MB 仅指任务栏歌词核心功能在后台常驻运行时的日常内存占用（具体随是否开启音频频谱、动态背景、歌词特效、封面模糊及沉浸／Dock 多显示器模式而波动），不包括打开设置、字体选择、字体颜色、手动搜索歌词、关于或运行日志等图形界面后的情况；上述独立窗口开启后会初始化额外的 Mica 与 Direct2D／DirectWrite 绘制表面及预览、字体枚举或日志缓存，关闭窗口后对应界面资源即会释放。</li>
+            <li id="windows10-note">Windows 10 22H2 已加入经典任务栏原生兜底避让探测（待实机复测）；沉浸模式与 Dock 模式尚未在 Windows 10 22H2 实机验证。</li>
           </ol>
         </div>
       </div>
@@ -304,14 +445,18 @@
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <p>Windows 任务栏歌词 · Apache-2.0</p>
+      <p class="footer-brand">Windows 任务栏歌词 <span>Apache-2.0</span></p>
       <p class="footer-links">
+        <a href="index.html">首页</a>
+        <a href="showcase.html">截图与示例</a>
+        <a href="docs.html">文档中心</a>
+        <a href="releases.html">更新日志</a>
+        <a href="feedback.html">意见反馈</a>
         <a href="https://github.com/ybhgl/taskbar-lyrics-displayer" target="_blank" rel="noopener">GitHub</a>
-        <a href="feedback.html">问题反馈</a>
       </p>
     </div>
     <div class="container footer-disclaimer">
-      <p>本页所有界面截图均为效果示意，实际显示效果可能因系统版本、主题设置与软件更新而有所不同，请以软件实际运行界面为准。</p>
+      <p>本页所有界面截图与演示录屏仅供参考，实际显示效果可能因系统版本、主题设置与软件更新而有所不同，请以软件实际运行界面为准。</p>
       <p>Apache-2.0 仅适用于本项目自研源码；第三方接口、歌词、封面、字体及图标版权归原权利方所有，使用者与再分发者须自行确保合法合规。详见 <a href="docs.html#disclaimer">免责声明</a>。</p>
     </div>
   </footer>
@@ -327,6 +472,7 @@
   </button>
 
   <script src="assets/js/main.js"></script>
+  <script src="assets/js/home.js"></script>
   <script src="assets/js/pet.js"></script>
 </body>
 </html>

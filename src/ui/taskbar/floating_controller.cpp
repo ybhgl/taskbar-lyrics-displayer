@@ -401,6 +401,9 @@ FloatingLayoutChange FloatingController::applyLayout(const FloatingLayout& next,
                                    previous.panelYaw != next.panelYaw ||
                                    previous.panelArrangement != next.panelArrangement ||
                                    previous.panelFanCurvature != next.panelFanCurvature);
+    change.panelBlurChanged = next.style == FloatingStyle::LyricPanel &&
+                              (previous.panelDepthBlur != next.panelDepthBlur ||
+                               previous.panelDepthBlurStrength != next.panelDepthBlurStrength);
     if (change.lockedChanged)
         resetToolInteraction();
     return change;

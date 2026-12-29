@@ -89,8 +89,11 @@ public:
     bool ensureResourceFormat(const std::wstring& family, LyricFontStyle style,
                               int configuredWeight, float size);
     void resetResourceFormat() { resources_.fmtResource_.Reset(); }
+    // singleLine 时把歌名与副标题合成一行写入标题布局（副标题字号，歌名加粗），供歌词上方
+    // 或竖向歌词旁一列使用；副标题布局保持为空。
     SongTextMetrics buildSongInfo(const std::wstring& title, const std::wstring& artist,
-                                  bool visible, float verticalColumnWidth);
+                                  bool visible, float verticalColumnWidth,
+                                  bool singleLine = false);
     void clearCurrentContent();
     void clearNextContent() { resources_.nextLyricLayout_.Reset(); }
     LyricTextMetrics buildContent(const LyricTextInput& input);

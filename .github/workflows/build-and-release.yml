@@ -248,6 +248,28 @@ jobs:
           "$hash  $([IO.Path]::GetFileName($installer))" |
             Set-Content "$installer.sha256" -NoNewline -Encoding ascii
 
+      - name: Archive Release PDB symbols
+        shell: pwsh
+        env:
+          INSTALLER_VERSION: ${{ steps.metadata.outputs.installer_version }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pdbFiles = @(
+            'build/windows-msvc-release/WindowsTaskbarLyrics.pdb',
+            'build/windows-msvc-release/plugins/kugou-timeline.pdb'
+          )
+          foreach ($pdb in $pdbFiles) {
+            if (-not (Test-Path $pdb -PathType Leaf)) {
+              throw "Expected Release PDB symbol file was not produced: $pdb"
+            }
+          }
+          New-Item -ItemType Directory -Force 'dist' | Out-Null
+          $symbolsZip = "dist/WindowsTaskbarLyrics-$env:INSTALLER_VERSION-symbols-windows-x64.zip"
+          if (Test-Path $symbolsZip) {
+            Remove-Item $symbolsZip -Force
+          }
+          Compress-Archive -Path $pdbFiles -DestinationPath $symbolsZip -CompressionLevel Optimal
+
       - name: Upload installer artifact
         uses: actions/upload-artifact@v7
         with:
@@ -257,6 +279,14 @@ jobs:
             dist/WindowsTaskbarLyrics-${{ steps.metadata.outputs.installer_version }}-Setup.exe.sha256
           if-no-files-found: error
           retention-days: 14
+
+      - name: Upload debug symbols artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: WindowsTaskbarLyrics-${{ steps.metadata.outputs.installer_version }}-symbols-windows-x64
+          path: dist/WindowsTaskbarLyrics-${{ steps.metadata.outputs.installer_version }}-symbols-windows-x64.zip
+          if-no-files-found: error
+          retention-days: 90
 
   release:
     name: Publish GitHub Release

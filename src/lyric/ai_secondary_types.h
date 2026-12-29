@@ -83,6 +83,17 @@ inline const char* aiTranslationStyleCode(AiTranslationStyle style) {
     }
 }
 
+// 按功能区分模型时的功能标识；Default 表示全局默认模型，其余为可选独立覆盖项。
+enum class AiFeature {
+    Default = 0,
+    Secondary,
+    SyllableTiming,
+    EasterEggs,
+    PetChoreography,
+    PetRemarks,
+    TrackMatch,
+};
+
 // OpenAI 兼容 Chat Completions 服务；apiKey 只在请求期间按值传递，不写入设置文件。
 struct AiServiceConfig {
     std::wstring baseUrl;

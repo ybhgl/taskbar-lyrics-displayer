@@ -20,11 +20,15 @@ public:
     void drawCoverEffectArtwork(fluent::FluentDialogSurface::Painter& painter,
                                 const D2D1_RECT_F& bounds, AlbumCoverEffect effect, bool enabled);
     void drawSongToastPositionArtwork(fluent::FluentDialogSurface::Painter& painter,
-                                      const D2D1_RECT_F& bounds, bool top, bool enabled);
+                                      const D2D1_RECT_F& bounds, SongToastPosition position,
+                                      bool enabled);
     void drawHoverControlStyleArtwork(fluent::FluentDialogSurface::Painter& painter,
                                       const D2D1_RECT_F& bounds, bool mediaCard, bool enabled);
     void drawIdleQuoteBackgroundArtwork(fluent::FluentDialogSurface::Painter& painter,
                                         const D2D1_RECT_F& bounds, int style, bool enabled);
+    void drawInterludeStyleArtwork(fluent::FluentDialogSurface::Painter& painter,
+                                   const D2D1_RECT_F& bounds, InterludeIndicatorStyle style,
+                                   bool enabled);
 
 private:
     LyricStarShape lyricStarArtwork_;

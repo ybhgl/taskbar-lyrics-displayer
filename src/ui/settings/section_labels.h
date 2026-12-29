@@ -82,6 +82,8 @@ inline settings_icon::Kind iconForRow(int id) {
     case kIdPickUiFont:
         return Kind::UiFont;
     case kIdSongInfo:
+    case kIdSongInfoContent:
+    case kIdSongInfoPosition:
         return Kind::SongInfo;
     case kIdAlbumCover:
         return Kind::AlbumCover;
@@ -89,12 +91,20 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::AppBadge;
     case kIdCoverEffect:
         return Kind::Vinyl;
+    case kIdPauseHideLyrics:
+        return Kind::MusicNote;
+    case kIdPauseHideCover:
+        return Kind::AlbumCover;
+    case kIdPauseHideSongInfo:
+        return Kind::SongInfo;
     case kIdTaskbarContextMenu:
         return Kind::ContextMenu;
     case kIdPetVisible:
         return Kind::MusicNote;
     case kIdAutoStartMode:
         return Kind::Power;
+    case kIdPetEmbeddedVisible:
+        return Kind::Layout;
     case kIdProgressBackground:
         return Kind::Progress;
     case kIdTaskbarBackground:
@@ -139,6 +149,10 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Order;
     case kIdFloatingPanelFanCurvature:
         return Kind::Metronome;
+    case kIdFloatingPanelDepthBlur:
+        return Kind::DepthBlur;
+    case kIdFloatingPanelDepthBlurStrength:
+        return Kind::BlurStrength;
     case kIdFloatingPanelTiltPreset:
         return Kind::Cube;
     case kIdFloatingPanelYaw:
@@ -197,8 +211,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::PlayWindow;
     case kIdDockResourceSmallFont:
         return Kind::Compact;
-    case kIdDockResourceHideLabels:
-        return Kind::TagOff;
+    case kIdDockResourceLabelStyle:
+        return Kind::Tag;
     case kIdTaskbarMonitor:
     case kIdMonitorEnabled:
         return Kind::Display;
@@ -267,11 +281,15 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::DoubleLine;
     case kIdAlignment:
     case kIdIdleQuoteAlignment:
+    case kIdSongInfoAlignment:
         return Kind::Alignment;
     case kIdFontColor:
         return Kind::TextColor;
     case kIdSimulateWordByWord:
         return Kind::WordByWord;
+    case kIdInterludeIndicator:
+    case kIdInterludeIndicatorStyle:
+        return Kind::InterludePulse;
     case kIdConvertTraditionalChinese:
         return Kind::Font;
     case kIdLyricEffectFirst:
@@ -290,6 +308,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Spotlight;
     case kIdLyricEffectFirst + 8:
         return Kind::PopIn;
+    case kIdLyricEffectFirst + 9:
+        return Kind::LiquidFill;
     case kIdSecondaryOn:
     case kIdAiSecondaryEnabled:
         return Kind::Translate;
@@ -327,6 +347,14 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Metronome;
     case kIdAiEasterEggsEnabled:
         return Kind::Egg;
+    case kIdAiPetChoreographyEnabled:
+        return Kind::MusicNote;
+    case kIdAiPetRemarksEnabled:
+        return Kind::Toast;
+    case kIdPetRemarkTone:
+        return Kind::Stack;
+    case kIdPetRemarkFrequency:
+        return Kind::Duration;
     case kIdAiTrackMatchEnabled:
         return Kind::Search;
     // 切歌行为
@@ -345,6 +373,8 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Display;
     case kIdSongToastPosition:
         return Kind::Position;
+    case kIdSongToastInteractive:
+        return Kind::PlayControls;
     case kIdSongToastPreview:
         return Kind::PlayWindow;
     // 性能与存储
@@ -355,8 +385,14 @@ inline settings_icon::Kind iconForRow(int id) {
         return Kind::Bolt;
     case kIdFullscreenRenderMode:
         return Kind::Target;
+    case kIdMediaCacheLimit:
+        return Kind::Media;
+    case kIdAiCacheLimit:
+        return Kind::Ai;
     case kIdCacheCleanup:
         return Kind::Trash;
+    case kIdCacheList:
+        return Kind::Layers;
     // 每日一言与更多
     case kIdIdleTextEnabled:
         return Kind::DailyQuote;

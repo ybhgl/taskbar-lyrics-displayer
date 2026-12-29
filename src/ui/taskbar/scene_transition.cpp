@@ -28,13 +28,28 @@ void SceneTransition::resetContent() {
     needsRelayout_ = false;
 }
 
+namespace {
+WindowPlacement unionPlacement(const WindowPlacement& a, const WindowPlacement& b) {
+    const int left = std::min(a.x, b.x);
+    const int top = std::min(a.y, b.y);
+    const int right = std::max(a.x + a.width, b.x + b.width);
+    const int bottom = std::max(a.y + a.height, b.y + b.height);
+    WindowPlacement result = b;
+    result.x = left;
+    result.y = top;
+    result.width = std::max(1, right - left);
+    result.height = std::max(1, bottom - top);
+    return result;
+}
+} // namespace
+
 bool SceneTransition::beginResize(const WindowPlacement& from, const WindowPlacement& to,
-                                  ULONGLONG now) {
+                                  ULONGLONG now, bool followsContent) {
     if (sameWindowGeometry(from, to)) {
         cancelResize();
         return false;
     }
-    resize_ = Resize{from, to, from, now};
+    resize_ = Resize{from, to, unionPlacement(from, to), from, now, followsContent, false};
     return true;
 }
 
@@ -43,7 +58,7 @@ bool SceneTransition::targets(const WindowPlacement& placement) const {
 }
 
 void SceneTransition::synchronizeResizeStart(ULONGLONG now) {
-    if (resize_)
+    if (resizeFollowsContent())
         resize_->startMs = now;
 }
 
@@ -55,8 +70,8 @@ std::optional<WindowPlacement> SceneTransition::advanceResize(ULONGLONG now) {
     const float progress = std::clamp(static_cast<float>(elapsed) / kDurationMs, 0.0f, 1.0f);
     const float t = progress * progress * (3.0f - 2.0f * progress);
     const WindowPlacement placement = interpolateWindowPlacement(resize.from, resize.to, t);
-    const bool changed = !sameWindowGeometry(placement, resize.lastApplied);
-    resize.lastApplied = placement;
+    const bool changed = !sameWindowGeometry(placement, resize.current);
+    resize.current = placement;
     if (progress >= 1.0f)
         cancelResize();
     return changed ? std::optional<WindowPlacement>(placement) : std::nullopt;

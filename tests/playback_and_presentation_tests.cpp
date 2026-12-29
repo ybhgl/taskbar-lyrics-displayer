@@ -1,12 +1,15 @@
 #include "test_support.h"
 
 #include "app/presentation_model.h"
+#include "graphics/color_contrast.h"
 #include "graphics/pixel_luminance.h"
 #include "media/playback_controller.h"
 #include "media/player_source.h"
 #include "media/track_identity.h"
 #include "settings/app_settings.h"
 #include "util/base64.h"
+
+#include <cstdlib>
 
 namespace {
 class MessageOnlyTimerWindow {
@@ -218,7 +221,8 @@ TEST_CASE("presentation_model.scene_resolution_lead_time_and_transition_retentio
                                       {.animateTransition = true, .lyricsChanged = true});
     EXPECT_EQ(frame1.scene, DisplayScene::Lyrics);
     EXPECT_EQ(frame1.currentLine, 1);
-    EXPECT_EQ(frame1.media.artist, std::wstring(L"F.I.R. · 爱‧歌姬"));
+    EXPECT_EQ(frame1.media.artist, std::wstring(L"F.I.R."));
+    EXPECT_EQ(frame1.media.album, std::wstring(L"爱‧歌姬"));
     EXPECT_TRUE(frame1.media.canRepeat);
     EXPECT_EQ(frame1.media.repeatMode, 2);
     EXPECT_EQ(SmtcSnapshot::nextPlayMode(0), 2);
@@ -233,7 +237,8 @@ TEST_CASE("presentation_model.scene_resolution_lead_time_and_transition_retentio
     transient.album.clear();
     const auto& frame2 = model.update(transient, settings, playback, idle, {});
     EXPECT_EQ(frame2.media.title, std::wstring(L"月牙湾"));
-    EXPECT_EQ(frame2.media.artist, std::wstring(L"F.I.R. · 爱‧歌姬"));
+    EXPECT_EQ(frame2.media.artist, std::wstring(L"F.I.R."));
+    EXPECT_EQ(frame2.media.album, std::wstring(L"爱‧歌姬"));
     EXPECT_TRUE(frame2.media.canRepeat);
     EXPECT_EQ(frame2.media.repeatMode, 2);
 
@@ -374,6 +379,78 @@ TEST_CASE("utility_logic.base64_and_backdrop_luminance") {
     };
     const float mixedLuminance = graphics::backdropLuminance(halfWhiteHalfBlackPixels, 2, 2);
     EXPECT_TRUE(mixedLuminance > 0.0f && mixedLuminance < 0.15f);
+
+    const auto blackMetrics = graphics::sampleBackdropMetrics(blackPixels, 2, 2);
+    const auto mixedMetrics = graphics::sampleBackdropMetrics(halfWhiteHalfBlackPixels, 2, 2);
+    EXPECT_NEAR(blackMetrics.spread, 0.0, 1e-5);
+    EXPECT_NEAR(mixedMetrics.luminance, mixedLuminance, 1e-6);
+    EXPECT_TRUE(mixedMetrics.spread > 0.7f);
+}
+
+TEST_CASE("utility_logic.apca_contrast_and_oklch_adaptation") {
+    // APCA-W3 极性符号与边界：浅底深字为正，深底浅字为负。
+    EXPECT_TRUE(graphics::apcaContrast(0.0f, 1.0f) > 100.0f);
+    EXPECT_TRUE(graphics::apcaContrast(1.0f, 0.0f) < -100.0f);
+    EXPECT_NEAR(graphics::apcaContrast(0.5f, 0.5f), 0.0, 1e-5);
+
+    // APCA 双极性黑白字判定与临界滞回保护。
+    EXPECT_FALSE(graphics::prefersDarkTextOnBackdrop(0.05f));
+    EXPECT_TRUE(graphics::prefersDarkTextOnBackdrop(0.75f));
+    EXPECT_TRUE(graphics::prefersDarkTextOnBackdrop(0.36f, true));
+    EXPECT_FALSE(graphics::prefersDarkTextOnBackdrop(0.36f, false));
+
+    const graphics::BackdropContrastContext darkBar{0.045f, 0.15f, false, std::nullopt};
+    const graphics::BackdropContrastContext lightBar{0.72f, 0.15f, false, std::nullopt};
+
+    // 极亮白与极暗黑封面：保持纯粹无彩轴（深炭灰/雾白），不强行染色且满足可读对比度。
+    const COLORREF whiteOnLight = graphics::adaptColorRefForBackdrop(
+        RGB(250, 250, 250), lightBar, graphics::ColorContrastRole::LyricPrimary);
+    const COLORREF blackOnDark = graphics::adaptColorRefForBackdrop(
+        RGB(8, 8, 8), darkBar, graphics::ColorContrastRole::LyricPrimary);
+    EXPECT_TRUE(std::abs(static_cast<int>(GetRValue(whiteOnLight)) -
+                         static_cast<int>(GetGValue(whiteOnLight))) <= 2);
+    EXPECT_TRUE(std::abs(static_cast<int>(GetGValue(whiteOnLight)) -
+                         static_cast<int>(GetBValue(whiteOnLight))) <= 2);
+    EXPECT_TRUE(std::abs(static_cast<int>(GetRValue(blackOnDark)) -
+                         static_cast<int>(GetGValue(blackOnDark))) <= 2);
+    EXPECT_TRUE(std::abs(static_cast<int>(GetGValue(blackOnDark)) -
+                         static_cast<int>(GetBValue(blackOnDark))) <= 2);
+    EXPECT_TRUE(graphics::apcaContrast(graphics::colorFromRef(whiteOnLight), lightBar.luminance) >=
+                63.0f);
+    EXPECT_TRUE(-graphics::apcaContrast(graphics::colorFromRef(blackOnDark), darkBar.luminance) >=
+                63.0f);
+
+    // 高饱和纯红与纯蓝封面：在深/浅磨砂底均满足对比度目标，且受彩度护栏抑制不发虚。
+    const COLORREF redOnDark = graphics::adaptColorRefForBackdrop(
+        RGB(235, 10, 10), darkBar, graphics::ColorContrastRole::LyricPrimary);
+    const COLORREF blueOnDark = graphics::adaptColorRefForBackdrop(
+        RGB(10, 30, 235), darkBar, graphics::ColorContrastRole::LyricPrimary);
+    const COLORREF yellowOnLight = graphics::adaptColorRefForBackdrop(
+        RGB(248, 240, 20), lightBar, graphics::ColorContrastRole::LyricPrimary);
+    EXPECT_TRUE(-graphics::apcaContrast(graphics::colorFromRef(redOnDark), darkBar.luminance) >=
+                63.0f);
+    EXPECT_TRUE(-graphics::apcaContrast(graphics::colorFromRef(blueOnDark), darkBar.luminance) >=
+                63.0f);
+    EXPECT_TRUE(graphics::apcaContrast(graphics::colorFromRef(yellowOnLight), lightBar.luminance) >=
+                63.0f);
+    EXPECT_TRUE(graphics::oklabToOklch(graphics::srgbToOklab(graphics::colorFromRef(redOnDark))).c <=
+                0.16f);
+    EXPECT_TRUE(graphics::oklabToOklch(graphics::srgbToOklab(graphics::colorFromRef(blueOnDark))).c <=
+                0.16f);
+
+    // 花壁纸提高离散度后对比度要求随之抬升；描边开启时可适度放宽。
+    const graphics::BackdropContrastContext busyDark{0.045f, 0.90f, false, std::nullopt};
+    const COLORREF blueOnBusyDark = graphics::adaptColorRefForBackdrop(
+        RGB(10, 30, 235), busyDark, graphics::ColorContrastRole::LyricPrimary);
+    EXPECT_TRUE(
+        -graphics::apcaContrast(graphics::colorFromRef(blueOnBusyDark), busyDark.luminance) >=
+        70.0f);
+
+    // 渐变弱端保护：深底暗端与浅底亮端同样满足下限对比度。
+    const auto [darkGradBottom, darkGradTop] = graphics::adaptGradientEndpoints(
+        graphics::colorFromRef(blueOnDark), darkBar, graphics::ColorContrastRole::LyricPrimary);
+    EXPECT_TRUE(-graphics::apcaContrast(darkGradBottom, darkBar.luminance) >= 55.0f);
+    EXPECT_TRUE(-graphics::apcaContrast(darkGradTop, darkBar.luminance) >= 55.0f);
 }
 
 TEST_CASE("track_identity.salt_player_and_spotify_isolate_album_and_platform") {
@@ -567,5 +644,41 @@ TEST_CASE("playback_controller.salt_player_debounce_duration_update_and_transien
         model.frameForView(closedSnap, controller.state(), embeddedEmptyIdle);
     EXPECT_EQ(embeddedQuick.scene, DisplayScene::Idle);
     EXPECT_TRUE(embeddedQuick.visible);
-    EXPECT_EQ(embeddedQuick.statusText, std::wstring(L"快捷启动"));
+    EXPECT_TRUE(embeddedQuick.statusText.empty());
+    EXPECT_TRUE(embeddedQuick.idleMusicNote);
+
+    // 10. 关闭空闲文字后，快捷启动和今日任务都用音符图标；空闲文字、资源监视和沉浸常驻栏除外
+    IdleFrameInput iconWithText = embeddedEmptyIdle;
+    iconWithText.presentation.showText = true;
+    iconWithText.presentation.sentence = L"sentence";
+    const auto& textFrame = model.update(closedSnap, settings, controller.state(), iconWithText, {});
+    EXPECT_FALSE(textFrame.idleMusicNote);
+    EXPECT_EQ(textFrame.statusText, std::wstring(L"sentence"));
+
+    IdleFrameInput iconTasksOnly = embeddedEmptyIdle;
+    iconTasksOnly.presentation.quickStartEnabled = false;
+    iconTasksOnly.presentation.todayTasksEnabled = true;
+    const auto tasksFrame = model.frameForView(closedSnap, controller.state(), iconTasksOnly);
+    EXPECT_EQ(tasksFrame.scene, DisplayScene::Idle);
+    EXPECT_TRUE(tasksFrame.idleMusicNote);
+    EXPECT_TRUE(tasksFrame.statusText.empty());
+
+    IdleFrameInput iconResources = embeddedEmptyIdle;
+    iconResources.resourcesVisible = true;
+    const auto resourcesFrame =
+        model.frameForView(closedSnap, controller.state(), iconResources);
+    EXPECT_FALSE(resourcesFrame.idleMusicNote);
+    EXPECT_TRUE(resourcesFrame.statusText.empty());
+
+    IdleFrameInput iconKeepIdle = embeddedEmptyIdle;
+    iconKeepIdle.keepIdleVisible = true;
+    EXPECT_FALSE(
+        model.frameForView(closedSnap, controller.state(), iconKeepIdle).idleMusicNote);
+
+    IdleFrameInput iconSummary = embeddedEmptyIdle;
+    iconSummary.summaryActive = true;
+    iconSummary.summaryText = L"今日 2 项任务";
+    const auto summaryFrame = model.frameForView(closedSnap, controller.state(), iconSummary);
+    EXPECT_FALSE(summaryFrame.idleMusicNote);
+    EXPECT_EQ(summaryFrame.statusText, std::wstring(L"今日 2 项任务"));
 }

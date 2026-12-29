@@ -78,6 +78,8 @@ public:
                        const std::wstring& source = {});
     void setCoverLoaded(bool loaded);
     RuntimeLogSnapshot snapshot() const;
+    // 复制内存队列中尚未落盘的 UTF-8 日志尾部，不触发磁盘 I/O 或 flushSync。
+    std::string pendingUtf8TailCopy(size_t maxBytes) const;
 
     static std::wstring defaultDirectory();
     // 上一版本的默认目录，仅用于把历史默认配置迁移到新的临时目录。

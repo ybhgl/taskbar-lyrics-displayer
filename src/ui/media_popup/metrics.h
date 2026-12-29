@@ -3,17 +3,20 @@
 namespace media_popup_detail {
 inline constexpr float kPopupWidthDip = 416.0f;
 inline constexpr float kPopupHeightDip = 224.0f;
-// 每日一言 + 快速启动组合面板与播放中的媒体控件卡片保持同一外层高度。
+// 空闲页的最大高度，与媒体页相同：播放中翻到空闲页时固定用这一高度，避免翻页跳动；
+// 没有播放会话时按内容收缩，见 IdlePageLayout::contentHeight。
 inline constexpr float kIdlePopupHeightDip = kPopupHeightDip;
+inline constexpr float kIdleContentBottomPaddingDip = 16.0f;
 inline constexpr float kPopupGapDip = 8.0f;
 inline constexpr float kPopupCornerDip = 10.0f;
 inline constexpr float kPopupShadowPaddingDip = 12.0f;
 inline constexpr float kCoverSizeDip = 80.0f;
 inline constexpr float kPopupTextLeftDip = 116.0f;
 inline constexpr float kPopupTextRightPaddingDip = 20.0f;
-inline constexpr float kPopupTextEdgeFadeDip = 8.0f;
+inline constexpr float kPopupTextEdgeFadeDip = 12.0f;
 inline constexpr float kPopupTextPaddingDip = 8.0f;
-inline constexpr float kPopupInfoScrollSpeed = 10.0f;
+inline constexpr float kPopupInfoScrollSpeed = 20.0f;
+inline constexpr float kIdleTaskTitleScrollSpeed = 24.0f;
 inline constexpr std::size_t kIdleQuickColumnCount = 5;
 inline constexpr float kIdleQuickCellSizeDip = 66.0f;
 inline constexpr float kIdleQuickCellGapDip = 6.0f;
@@ -46,12 +49,21 @@ inline constexpr float kIdleTaskRowHeightDip = 32.0f;
 inline constexpr float kIdleTaskRowGapDip = 6.0f;
 inline constexpr float kIdleScrollBarWidthDip = 3.0f;
 inline constexpr float kIdleScrollBarHitWidthDip = 12.0f;
+// 没有播放会话时，空闲卡片宽度也不低于这一值，避免标题和空列表提示挤在一起。
+inline constexpr float kIdleMinWidthDip = 200.0f;
+// 今日任务一行同时放标题和截止时间，窄于这一宽度时标题会被裁得过短。
+inline constexpr float kIdleTaskMinWidthDip = 320.0f;
+// 日期按测量宽度排版时再留一点余量，避免裁剪把最后一个字切掉。
+inline constexpr float kIdleTaskDueSlackDip = 4.0f;
+inline constexpr float kIdleListSideInsetDip = 20.0f;
+inline constexpr float kIdleListRightReserveDip = 16.0f + kIdleScrollBarHitWidthDip;
 // 两个页面的内容布局基准：活页绘制、转场快照与合成层转场共用同一套纵向
 // 坐标，避免每条路径各算一份导致几何漂移。
 inline constexpr float kIdleHeaderTopDip = 14.0f;
 inline constexpr float kIdleHeaderBottomDip = 36.0f;
 inline constexpr float kIdleQuoteTopDip = 40.0f;
 inline constexpr float kIdleQuoteSourceGapDip = 8.0f;
+inline constexpr float kIdleQuoteSourceHeightDip = 18.0f;
 inline constexpr float kIdleQuickHeaderGapDip = 30.0f;
 inline constexpr float kIdleQuickHeaderHeightDip = 20.0f;
 inline constexpr float kMediaSourceRowTopDip = 12.0f;
@@ -62,17 +74,6 @@ inline constexpr float kMediaTitleTopDip = 52.0f;
 inline constexpr float kMediaTitleBottomDip = 80.0f;
 inline constexpr float kMediaArtistTopDip = 84.0f;
 inline constexpr float kMediaArtistBottomDip = 106.0f;
-// 标题/歌手右侧为伴听宠物预留的固定座位。座位宽度不足以漫游，
-// 宠物只在原地表演（听歌摇摆、唱歌、跳舞、哈欠与瞌睡）。
-inline constexpr float kMediaPetZoneWidthDip = 48.0f;
-inline constexpr float kMediaPetLaneTopDip = 60.0f;
-inline constexpr float kMediaPetLaneHeightDip = 48.0f;
-inline constexpr float kMediaTextRightReserveDip =
-    kPopupTextRightPaddingDip + kMediaPetZoneWidthDip + 8.0f;
-// 关闭伴听宠物后标题/歌手延伸到卡片右侧留白处。
-inline constexpr float mediaTextRightReserveDip(bool petVisible) {
-    return petVisible ? kMediaTextRightReserveDip : kPopupTextRightPaddingDip;
-}
 
 enum class IdleQuickTab { QuickStart, TodayTasks };
 } // namespace media_popup_detail

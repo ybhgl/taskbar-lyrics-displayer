@@ -477,10 +477,17 @@ void FluentDialogSurface::invalidate(const RECT* rect) const {
         InvalidateRect(hwnd_, rect, FALSE);
 }
 
+void FluentDialogSurface::releaseResources() {
+    textCache_.clear();
+    textCacheWidth_ = 0;
+    textCacheHeight_ = 0;
+    hasPainted_ = false;
+    renderer_.releaseAll();
+}
+
 void FluentDialogSurface::discard() {
     hwnd_ = nullptr;
-    textCache_.clear();
-    renderer_.releaseAll();
+    releaseResources();
 }
 
 CompositedScrollView::~CompositedScrollView() { reset(); }

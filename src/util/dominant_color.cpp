@@ -1,4 +1,5 @@
 #include "util/dominant_color.h"
+#include "graphics/color_contrast.h"
 
 // WIN32_LEAN_AND_MEAN 下 windows.h 不含 COM 声明，gdiplus.h 依赖的 IStream/PROPID 需要 objidl.h 提供
 #include <objidl.h>
@@ -14,63 +15,17 @@ namespace {
 // RGB 各通道量化到 4 bit，共 4096 桶
 constexpr int kBucketCount = 4096;
 
-// 作为文字颜色的可读亮度区间（HSL 的 L）：上限压低，提取到浅色时调成同色相稍深的颜色；
-// 过暗的颜色也会适当提亮，避免在深/浅任务栏上看不清
-constexpr float kMinLightness = 0.35f;
-constexpr float kMaxLightness = 0.45f;
+// 凝光调色板在 Oklch 空间收敛至可发光又不刺眼的感知明度带，并为有色相的颜色补足彩度。
+constexpr float kPi = 3.14159265358979323846f;
+constexpr float kGlowMinOklchL = 0.48f;
+constexpr float kGlowMaxOklchL = 0.72f;
+constexpr float kGlowChromaticC = 0.035f;
+constexpr float kGlowMinChromaticC = 0.11f;
+constexpr float kGlowMaxChromaticC = 0.21f;
 
-// 凝光调色板：明度落在可发光又不刺眼的区间，有色相的颜色补足饱和度。
-constexpr float kGlowMinLightness = 0.40f;
-constexpr float kGlowMaxLightness = 0.62f;
-constexpr float kGlowMinSaturation = 0.45f;
-constexpr float kGlowChromaticSaturation = 0.12f;
 // 桶中心 RGB 欧氏距离的平方下限，约等于各通道相差 3~4 个量化桶。
 constexpr int kPaletteMinDistanceSq = 56 * 56;
 constexpr int kChromaticChroma = 24;
-
-void rgbToHsl(int ri, int gi, int bi, float& h, float& s, float& l) {
-    const float r = ri / 255.0f, g = gi / 255.0f, b = bi / 255.0f;
-    const float mx = std::max({r, g, b}), mn = std::min({r, g, b});
-    l = (mx + mn) * 0.5f;
-    if (mx == mn) {
-        h = 0.0f;
-        s = 0.0f;
-        return;
-    }
-    const float d = mx - mn;
-    s = l > 0.5f ? d / (2.0f - mx - mn) : d / (mx + mn);
-    if (mx == r)
-        h = (g - b) / d + (g < b ? 6.0f : 0.0f);
-    else if (mx == g)
-        h = (b - r) / d + 2.0f;
-    else
-        h = (r - g) / d + 4.0f;
-    h /= 6.0f;
-}
-
-float hueToRgb(float p, float q, float t) {
-    if (t < 0.0f) t += 1.0f;
-    if (t > 1.0f) t -= 1.0f;
-    if (t < 1.0f / 6.0f) return p + (q - p) * 6.0f * t;
-    if (t < 1.0f / 2.0f) return q;
-    if (t < 2.0f / 3.0f) return p + (q - p) * (2.0f / 3.0f - t) * 6.0f;
-    return p;
-}
-
-COLORREF hslToRgb(float h, float s, float l) {
-    float r, g, b;
-    if (s == 0.0f) {
-        r = g = b = l;
-    } else {
-        const float q = l < 0.5f ? l * (1.0f + s) : l + s - l * s;
-        const float p = 2.0f * l - q;
-        r = hueToRgb(p, q, h + 1.0f / 3.0f);
-        g = hueToRgb(p, q, h);
-        b = hueToRgb(p, q, h - 1.0f / 3.0f);
-    }
-    return RGB(static_cast<int>(r * 255.0f + 0.5f), static_cast<int>(g * 255.0f + 0.5f),
-               static_cast<int>(b * 255.0f + 0.5f));
-}
 
 COLORREF bucketColor(int index) {
     return RGB((((index >> 8) & 0xF) << 4) + 8, (((index >> 4) & 0xF) << 4) + 8,
@@ -89,18 +44,19 @@ int colorDistanceSq(COLORREF a, COLORREF b) {
     return dr * dr + dg * dg + db * db;
 }
 
-// step 为 0 时只把颜色调成发光色调；其余槽位按色相与明度偏移补足同色系变化。
+// step 为 0 时只把颜色调成发光色调；其余槽位在 Oklch 空间做等感知色相与明度偏移。
 COLORREF glowTone(COLORREF color, size_t step) {
-    constexpr float kHueShift[] = {0.0f, 0.06f, -0.06f, 0.11f};
-    constexpr float kLightnessShift[] = {0.0f, -0.06f, 0.06f, 0.0f};
-    float h = 0.0f, s = 0.0f, l = 0.0f;
-    rgbToHsl(GetRValue(color), GetGValue(color), GetBValue(color), h, s, l);
-    const size_t slot = step % std::size(kHueShift);
-    h = std::fmod(h + kHueShift[slot] + 1.0f, 1.0f);
-    if (s >= kGlowChromaticSaturation)
-        s = std::max(s, kGlowMinSaturation);
-    l = std::clamp(l + kLightnessShift[slot], kGlowMinLightness, kGlowMaxLightness);
-    return hslToRgb(h, s, l);
+    constexpr float kHueShiftDeg[] = {0.0f, 22.0f, -22.0f, 40.0f};
+    constexpr float kLightnessShift[] = {0.0f, -0.05f, 0.05f, 0.0f};
+    graphics::Oklch lch = graphics::oklabToOklch(graphics::srgbToOklab(graphics::colorFromRef(color)));
+    const size_t slot = step % std::size(kHueShiftDeg);
+    lch.h += kHueShiftDeg[slot] * (kPi / 180.0f);
+    if (lch.c >= kGlowChromaticC)
+        lch.c = std::clamp(lch.c, kGlowMinChromaticC, kGlowMaxChromaticC);
+    else
+        lch.c = 0.0f;
+    lch.l = std::clamp(lch.l + kLightnessShift[slot], kGlowMinOklchL, kGlowMaxOklchL);
+    return graphics::colorToRef(graphics::oklabToSrgbGamutMapped(graphics::oklchToOklab(lch)));
 }
 
 AlbumPalette buildGlowPalette(const uint32_t* buckets, int bucketCount, COLORREF fallback) {
@@ -211,55 +167,46 @@ std::optional<AlbumColors> extractAlbumColors(const std::vector<uint8_t>& imageB
     bitmap.UnlockBits(&data);
     stream->Release();
 
+    uint32_t total = 0;
+    for (int i = 0; i < kBucketCount; ++i)
+        total += buckets[i];
+    if (total == 0)
+        return std::nullopt;
+
     int best = -1;
     uint32_t bestCount = 0;
     int chromaticBest = -1;
-    uint32_t chromaticBestCount = 0;
-    int darkChromaticBest = -1;
-    uint32_t darkChromaticBestCount = 0;
+    double chromaticBestScore = 0.0;
+    const uint32_t minChromaticCount = std::max(1u, total / 250);
     for (int i = 0; i < kBucketCount; ++i) {
-        if (buckets[i] > bestCount) {
-            bestCount = buckets[i];
+        const uint32_t count = buckets[i];
+        if (count == 0)
+            continue;
+        if (count > bestCount) {
+            bestCount = count;
             best = i;
         }
 
-        // 浅色封面常有大面积白色/灰色背景。优先从有明显色相的桶中
-        // 选主色，避免背景数量更多时把粉色、蓝色等封面主色冲掉。
-        const int r = (((i >> 8) & 0xF) << 4) + 8;
-        const int g = (((i >> 4) & 0xF) << 4) + 8;
-        const int b = ((i & 0xF) << 4) + 8;
-        const int chroma = std::max({r, g, b}) - std::min({r, g, b});
-        if (chroma >= 24 && buckets[i] > chromaticBestCount) {
-            chromaticBestCount = buckets[i];
-            chromaticBest = i;
-        }
-        if (chroma >= 24 && buckets[i] > darkChromaticBestCount) {
-            float hh = 0.0f, ss = 0.0f, ll = 0.0f;
-            rgbToHsl(r, g, b, hh, ss, ll);
-            if (ll <= kMaxLightness) {
-                darkChromaticBestCount = buckets[i];
-                darkChromaticBest = i;
+        // 浅色/暗色封面常有大面积中性留白。优先在具备一定面积且有明显色相的桶中
+        // 按面积与彩度综合选主色，保留封面真实氛围倾向；具体对比度留给渲染端按背景 APCA 约束。
+        const COLORREF color = bucketColor(i);
+        const int chroma = colorChroma(color);
+        if (chroma >= kChromaticChroma && count >= minChromaticCount) {
+            const double chromaBoost =
+                1.0 + std::clamp(static_cast<double>(chroma - kChromaticChroma) / 96.0, 0.0, 0.8);
+            const double score = static_cast<double>(count) * chromaBoost;
+            if (score > chromaticBestScore) {
+                chromaticBestScore = score;
+                chromaticBest = i;
             }
         }
     }
-    // 明亮主色不直接压成同色的亮色版本：优先换用封面中更暗的其他有色桶，
-    // 这样能避开黄色、荧光绿等刺眼颜色，同时保留专辑的色彩倾向。
-    if (darkChromaticBest >= 0)
-        best = darkChromaticBest;
-    else if (chromaticBest >= 0)
+    if (chromaticBest >= 0)
         best = chromaticBest;
     if (best < 0)
         return std::nullopt;
 
-    // 桶中心颜色
-    const int r = (((best >> 8) & 0xF) << 4) + 8;
-    const int g = (((best >> 4) & 0xF) << 4) + 8;
-    const int b = ((best & 0xF) << 4) + 8;
-
-    // 只钳制亮度：色相/饱和度保持封面原色（灰黑封面不会被强行染成彩色）
-    float hh, ss, ll;
-    rgbToHsl(r, g, b, hh, ss, ll);
-    ll = std::clamp(ll, kMinLightness, kMaxLightness);
-    const COLORREF dominant = hslToRgb(hh, ss, ll);
+    // 保留原始桶中心作为种子色：极白、极黑及高饱和封面交由各展示表面按 APCA 自适应约束。
+    const COLORREF dominant = bucketColor(best);
     return AlbumColors{dominant, buildGlowPalette(buckets, kBucketCount, dominant)};
 }

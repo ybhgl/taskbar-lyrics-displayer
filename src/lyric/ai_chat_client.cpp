@@ -1,9 +1,13 @@
 #include "lyric/ai_chat_client.h"
 
 #include "lyric/lyric_http.h"
+#include "util/cache_cleanup.h"
 
 #include <windows.h>
 
+#include <algorithm>
+#include <cctype>
+#include <cstdlib>
 #include <cwchar>
 #include <filesystem>
 #include <fstream>
@@ -15,11 +19,40 @@ using json = nlohmann::json;
 
 constexpr char kUserAgent[] = "QQMusicLyric-AiSecondary";
 constexpr long kConnectTimeoutMs = 10000;
+constexpr int64_t kMaxRetryAfterMs = 60000;
 
 size_t curlWrite(char* data, size_t size, size_t count, void* userdata) {
     auto* output = static_cast<std::string*>(userdata);
     const size_t total = size * count;
     output->append(data, total);
+    return total;
+}
+
+size_t curlHeader(char* data, size_t size, size_t count, void* userdata) {
+    const size_t total = size * count;
+    auto* retryAfterMs = static_cast<int64_t*>(userdata);
+    if (!retryAfterMs || total == 0)
+        return total;
+    const std::string_view line(data, total);
+    constexpr std::string_view prefix = "retry-after:";
+    if (line.size() < prefix.size())
+        return total;
+    for (size_t i = 0; i < prefix.size(); ++i) {
+        if (std::tolower(static_cast<unsigned char>(line[i])) != prefix[i])
+            return total;
+    }
+    size_t pos = prefix.size();
+    while (pos < line.size() && (line[pos] == ' ' || line[pos] == '\t'))
+        ++pos;
+    if (pos >= line.size() || !std::isdigit(static_cast<unsigned char>(line[pos])))
+        return total;
+    char* end = nullptr;
+    const std::string value(line.substr(pos));
+    const double seconds = std::strtod(value.c_str(), &end);
+    if (end != value.c_str() && seconds > 0.0) {
+        const double ms = std::min(seconds * 1000.0, static_cast<double>(kMaxRetryAfterMs));
+        *retryAfterMs = static_cast<int64_t>(ms);
+    }
     return total;
 }
 
@@ -75,6 +108,13 @@ std::wstring trimmed(const std::wstring& value) {
     return value.substr(begin, end - begin + 1);
 }
 
+std::string normalizeServiceKey(const std::wstring& baseUrl) {
+    std::string key = apiBaseUrl(baseUrl);
+    std::transform(key.begin(), key.end(), key.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return key;
+}
+
 std::string chatCompletionsUrl(const std::wstring& baseUrl) {
     return apiBaseUrl(baseUrl) + "/chat/completions";
 }
@@ -111,6 +151,8 @@ HttpResponse performRequest(const AiServiceConfig& service, const std::string& u
     curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, curlWrite);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &response.body);
+    curl_easy_setopt(curl, CURLOPT_HEADERFUNCTION, curlHeader);
+    curl_easy_setopt(curl, CURLOPT_HEADERDATA, &response.retryAfterMs);
     curl_easy_setopt(curl, CURLOPT_USERAGENT, kUserAgent);
     curl_easy_setopt(curl, CURLOPT_CONNECTTIMEOUT_MS, kConnectTimeoutMs);
     curl_easy_setopt(curl, CURLOPT_TIMEOUT_MS, timeoutMs);
@@ -133,37 +175,7 @@ HttpResponse postChatCompletion(const AiServiceConfig& service, const json& body
 }
 
 bool writeFileAtomic(const std::wstring& path, const std::string& data) {
-    if (path.empty())
-        return false;
-    try {
-        const std::filesystem::path target(path);
-        std::filesystem::create_directories(target.parent_path());
-        static std::atomic<uint64_t> seq{0};
-        const uint64_t id = ++seq;
-        const std::wstring tempPath = path + L".tmp." + std::to_wstring(GetCurrentProcessId()) +
-                                      L"." + std::to_wstring(GetCurrentThreadId()) + L"." +
-                                      std::to_wstring(id);
-        {
-            std::ofstream file(std::filesystem::path(tempPath), std::ios::binary | std::ios::trunc);
-            if (!file)
-                return false;
-            file.write(data.data(), static_cast<std::streamsize>(data.size()));
-            file.flush();
-            if (!file) {
-                file.close();
-                DeleteFileW(tempPath.c_str());
-                return false;
-            }
-        }
-        if (!MoveFileExW(tempPath.c_str(), path.c_str(),
-                         MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-            DeleteFileW(tempPath.c_str());
-            return false;
-        }
-        return true;
-    } catch (...) {
-        return false;
-    }
+    return cache_cleanup::writeFileAtomic(path, data);
 }
 
 uint64_t hashCacheField(uint64_t hash, const std::wstring& text) {

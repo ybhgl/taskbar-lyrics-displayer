@@ -25,9 +25,13 @@ struct PageSnapshot {
     IdlePresentation idle;
     OverlayMediaInfo media;
     float titleScrollOffset = 0.0f;
+    bool titleScrollDualCopy = false;
     float artistScrollOffset = 0.0f;
+    bool artistScrollDualCopy = false;
     float idleQuoteScrollOffset = 0.0f;
+    bool idleQuoteScrollDualCopy = false;
     float idleQuoteSourceScrollOffset = 0.0f;
+    bool idleQuoteSourceScrollDualCopy = false;
     float idleScrollOffset = 0.0f;
     int direction = 1;
 };

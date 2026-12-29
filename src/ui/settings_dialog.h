@@ -4,6 +4,7 @@
 #include "media/generic_smtc_filter.h"
 #include "model/display_types.h"
 #include "ui/fluent_theme.h"
+#include "ui/settings/cache_info.h"
 #include "ui/settings/plugin_info.h"
 #include "ui/spectrum_effects.h"
 #include "ui/lyric_effects.h"
@@ -39,8 +40,14 @@ struct SettingsState {
     bool tickTickSyncing = false;
     std::wstring tickTickStatus;
     bool songInfoVisible = true;
+    int songInfoContent = 2;   // 0 仅歌名 1 歌名与歌手 2 歌名、歌手与专辑
+    int songInfoPosition = 0;  // 0 独立区域显示 1 歌词区域显示
+    int songInfoAlignment = 2; // 0 跟随歌词 1 左对齐 2 居中 3 右对齐
     bool albumCoverVisible = true;
     bool platformIconVisible = false;
+    bool pauseHideLyrics = false;
+    bool pauseHideCover = false;
+    bool pauseHideSongInfo = false;
     AlbumCoverEffect coverEffect = AlbumCoverEffect::Default;
     int taskbarViewMode = 0; // 0 内嵌 1 沉浸 2 AppBar 3 悬浮
     bool songTransitionEnabled = true;
@@ -60,6 +67,10 @@ struct SettingsState {
     bool editingMonitorHorizontalInline = true;  // 处于横向内嵌或横向悬浮模式
     bool editingMonitorAlignmentEditable = true; // 所用模式支持调整歌词对齐
     bool editingMonitorSongInfoEditable = true;  // 不是透明歌词条，显示封面与歌曲信息
+    bool editingMonitorSongInfoPositionEditable = true;  // 非悬浮模式，可选择歌曲信息位置
+    bool editingMonitorSongInfoAlignmentEditable = true; // 横排布局，可调整歌曲信息对齐
+    bool editingMonitorPauseContentEditable = true; // 内嵌模式，可在暂停时隐藏内容
+    bool editingMonitorSongInfoAbove = false; // 歌曲信息位于歌词上方，双行、翻译与星尘暂停
     bool editingMonitorDoubleLineEditable = true; // 横排、非歌词面板且不是小任务栏
     bool editingMonitorIdleQuoteAlignmentEditable = true; // 横排、非透明歌词条与歌词面板
     bool editingMonitorEasterEggsAvailable = true;   // 可显示 AI 歌词彩蛋
@@ -82,6 +93,8 @@ struct SettingsState {
     int floatingPanelArrangement = 0; // 歌词面板行排列：0 平行 1 扇形
     bool floatingPanelControls = false; // 歌词面板悬停歌曲信息时显示内嵌播放控件
     int floatingPanelFanCurvature = 50; // 扇形弯曲程度百分比
+    bool floatingPanelDepthBlur = false; // 歌词面板景深模糊开关
+    int floatingPanelDepthBlurStrength = 50; // 歌词面板景深模糊强度百分比
     // 当前配置显示器的内嵌长度百分比；滑块按该显示器的任务栏方向显示其中一项。
     int embeddedWidthPercent = 100;
     int embeddedVerticalLengthPercent = 100;
@@ -99,7 +112,7 @@ struct SettingsState {
     bool dockResourceMemoryUsage = true;
     bool dockResourceGpuUsage = false;
     bool dockResourceSmallFont = false; // 性能监测用小一号字，块与块更紧凑
-    bool dockResourceHideLabels = false; // 隐藏指标标签，常态仅显示数值，翻页或悬停时短暂提示
+    int dockResourceLabelStyle = 0; // 0 文字 1 图标 2 隐藏（常态仅显示数值，翻页或悬停时短暂提示）
     int dockResourcePlacement = 1; // 0 横向左侧/竖向顶部 1 横向右侧/竖向底部（仅内嵌模式）
     bool dockResourceDownload = true;
     bool dockResourceUpload = true;
@@ -130,10 +143,17 @@ struct SettingsState {
     bool fullscreenRenderModeEnabled = false;
     int fullscreenRenderMode = 1; // 0 低渲染 1 完全停止 2 极简
     std::wstring fullscreenRenderModeMonitorLabel;
+    int mediaCacheLimitMb = 100;
+    int aiCacheLimitMb = 50;
+    bool cacheUsageLoading = false;
+    bool cacheHasRenewableData = false;
     bool cacheCleanupRunning = false;
     std::wstring cacheCleanupStatus; // 最近一次清除结果，非空时替代默认提示
+    std::wstring cacheOverviewSummary;
+    std::vector<SettingsCacheItem> cacheItems;
     bool taskbarContextMenu = true;
     bool petVisible = false; // 伴听宠物默认关闭（本分支偏好）
+    bool petEmbeddedVisible = false;
     bool hoverControls = true;
     int hoverControlStyle = 0; // 0 内嵌控件 1 媒体卡片
     int inlineControlDisplayMode = 0; // 0 悬浮显示 1 常驻显示
@@ -144,11 +164,12 @@ struct SettingsState {
     bool floatingCardFollowAlbum = false; // 播放时纯色背景颜色跟随当前专辑
     bool floatingCardAutoTextContrast = true; // 所有卡片背景自动适配文字颜色
     bool floatingCardLyricPanel = false; // 媒体卡片控制行显示歌词面板按钮
-    bool songToastEnabled = false;    // 切歌时在屏幕中下方弹出歌曲信息
+    bool songToastEnabled = false;    // 切歌时弹出歌曲信息卡片
     int songToastDurationSec = 4;     // 切歌弹窗停留秒数（1~10）
     bool songToastSkipFullscreen = true; // 前台有全屏应用时不弹出
-    int songToastPosition = 1;      // 0 中上 1 中下
+    int songToastPosition = static_cast<int>(SongToastPosition::BottomCenter); // 0 左上 1 中上 2 右上 3 左下 4 中下 5 右下
     bool songToastFollowMouseMonitor = false;
+    bool songToastInteractive = false; // false 鼠标穿透，true 允许悬停暂停与切歌控制
     bool songToastPreviewAvailable = false;
     bool batteryAlertEnabled = false;    // 低电量提醒总开关
     int batteryAlertDurationSec = 4;     // 提醒弹窗停留秒数（1~10）
@@ -163,6 +184,8 @@ struct SettingsState {
     bool followAlbum = false;
     bool lyricPlayedGradient = false;
     bool simulateWordByWordLyrics = false;
+    bool interludeIndicator = false;
+    int interludeIndicatorStyle = 0; // 0 呼吸点 1 倒计时细条 2 浮起音符 3 音量律动
     bool convertTraditionalChinese = false;
     bool doubleLineLyrics = false;
     uint32_t lyricEffects = 0;
@@ -178,9 +201,19 @@ struct SettingsState {
     bool aiTrackMatchEnabled = false;
     bool aiSyllableTimingEnabled = false;
     bool aiEasterEggsEnabled = false;
+    bool aiPetChoreographyEnabled = false;
+    bool aiPetRemarksEnabled = false;
+    int petRemarkTone = 0;      // 0 随机，1~5 温柔、俏皮、毒舌、文艺、中二
+    int petRemarkFrequency = 1; // 0 少、1 适中、2 多
     std::vector<GenericSmtcAppRule> aiTrackMatchFirstPlayers;
     std::wstring aiBaseUrl;
     std::wstring aiModel;
+    std::wstring aiSecondaryModel;
+    std::wstring aiSyllableTimingModel;
+    std::wstring aiEasterEggsModel;
+    std::wstring aiPetChoreographyModel;
+    std::wstring aiPetRemarksModel;
+    std::wstring aiTrackMatchModel;
     bool aiModelsLoading = false;
     std::wstring aiModelStatus; // 拉取模型列表的进度或失败原因
     bool aiApiKeyConfigured = false;
@@ -235,8 +268,14 @@ struct SettingsActions {
     std::function<void(int)> onRemoveIdleApp;
     std::function<void(int, int)> onReorderIdleApps;
     std::function<void(bool)> onSongInfoVisible;
+    std::function<void(int)> onSongInfoContent;
+    std::function<void(int)> onSongInfoPosition;
+    std::function<void(int)> onSongInfoAlignment;
     std::function<void(bool)> onAlbumCoverVisible;
     std::function<void(bool)> onPlatformIconVisible;
+    std::function<void(bool)> onPauseHideLyrics;
+    std::function<void(bool)> onPauseHideCover;
+    std::function<void(bool)> onPauseHideSongInfo;
     std::function<void(AlbumCoverEffect)> onCoverEffect;
     std::function<void(int)> onTaskbarViewMode;
     std::function<void(bool)> onSongTransitionEnabled;
@@ -262,6 +301,8 @@ struct SettingsActions {
     std::function<void(int)> onFloatingPanelArrangement; // 0 平行 1 扇形
     std::function<void(bool)> onFloatingPanelControls;
     std::function<void(int)> onFloatingPanelFanCurvature;
+    std::function<void(bool)> onFloatingPanelDepthBlur;
+    std::function<void(int)> onFloatingPanelDepthBlurStrength;
     std::function<void(int)> onEmbeddedLength;
     std::function<void(int)> onFloatingBackgroundOpacity;
     std::function<void(bool)> onFloatingLocked;
@@ -278,7 +319,7 @@ struct SettingsActions {
     std::function<void(bool)> onDockResourceMemoryUsage;
     std::function<void(bool)> onDockResourceGpuUsage;
     std::function<void(bool)> onDockResourceSmallFont;
-    std::function<void(bool)> onDockResourceHideLabels;
+    std::function<void(int)> onDockResourceLabelStyle;
     std::function<void(int)> onDockResourcePlacement;
     std::function<void(bool)> onDockResourceDownload;
     std::function<void(bool)> onDockResourceUpload;
@@ -311,9 +352,14 @@ struct SettingsActions {
     std::function<void(bool)> onFullscreenRenderModeEnabled;
     std::function<void(int)> onFullscreenRenderMode;
     std::function<void()> onChooseFullscreenRenderModeMonitor;
-    std::function<void()> onClearCache; // 弹出缓存选择菜单
+    std::function<void()> onClearCache; // 一键清理可再生缓存（不含手动选择的歌词）
+    std::function<void(CacheCategory)> onClearCacheCategory;
+    std::function<void(int)> onMediaCacheLimit;
+    std::function<void(int)> onAiCacheLimit;
+    std::function<void()> onRefreshCacheUsage;
     std::function<void(bool)> onTaskbarContextMenu;
     std::function<void(bool)> onPetVisible;
+    std::function<void(bool)> onPetEmbeddedVisible;
     std::function<void(bool)> onHoverControls;
     std::function<void(int)> onHoverControlStyle;
     std::function<void(int)> onInlineControlDisplayMode;
@@ -329,6 +375,7 @@ struct SettingsActions {
     std::function<void(bool)> onSongToastSkipFullscreen;
     std::function<void(int)> onSongToastPosition;
     std::function<void(bool)> onSongToastFollowMouseMonitor;
+    std::function<void(bool)> onSongToastInteractive;
     std::function<void()> onPreviewSongToast;
     std::function<void(bool)> onBatteryAlertEnabled;
     std::function<void(int)> onBatteryAlertDuration;
@@ -348,6 +395,8 @@ struct SettingsActions {
     std::function<void(bool)> onFollowAlbum;
     std::function<void(bool)> onLyricPlayedGradient;
     std::function<void(bool)> onSimulateWordByWordLyrics;
+    std::function<void(bool)> onInterludeIndicator;
+    std::function<void(int)> onInterludeIndicatorStyle;
     std::function<void(bool)> onConvertTraditionalChinese;
     std::function<void(bool)> onDoubleLineLyrics;
     std::function<void(int, bool)> onLyricEffect;
@@ -361,10 +410,15 @@ struct SettingsActions {
     std::function<void(bool)> onAiTrackMatchEnabled;
     std::function<void(bool)> onAiSyllableTimingEnabled;
     std::function<void(bool)> onAiEasterEggsEnabled;
+    std::function<void(bool)> onAiPetChoreographyEnabled;
+    std::function<void(bool)> onAiPetRemarksEnabled;
+    std::function<void(int)> onPetRemarkTone;
+    std::function<void(int)> onPetRemarkFrequency;
     std::function<void()> onAddAiTrackMatchFirstPlayer;
     std::function<void(int)> onRemoveAiTrackMatchFirstPlayer;
     std::function<void()> onEditAiBaseUrl;
-    std::function<void()> onPickAiModel; // 从接口拉取模型列表并弹出选择菜单
+    std::function<void()> onPickAiModel; // 从接口拉取模型列表并弹出默认模型选择菜单
+    std::function<void(int)> onPickAiFeatureModel; // 按 AiFeature 选择某功能的独立覆盖模型
     std::function<void()> onEditAiApiKey;
     std::function<void()> onTestAiConnection;
     std::function<void(bool)> onQqLocalLyricsEnabled;

@@ -4,6 +4,8 @@
 
 #include <windows.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -14,6 +16,7 @@ public:
     // 选择日志目录由应用负责：文件夹选择窗口在应用的独立 STA 中运行，结果投递到主消息窗。
     using PickDirectoryCallback = std::function<void()>;
     using RetentionCallback = std::function<void(int)>;
+    using ExportDiagnosticsCallback = std::function<void(bool includeCrashDumps)>;
 
     RuntimeLogDialog();
     ~RuntimeLogDialog();
@@ -22,7 +25,11 @@ public:
     RuntimeLogDialog& operator=(const RuntimeLogDialog&) = delete;
 
     bool create(HINSTANCE inst, HWND parent, runtime_log::RuntimeLogger* logger,
-                PickDirectoryCallback onPickDirectory, RetentionCallback onRetentionChanged);
+                PickDirectoryCallback onPickDirectory, RetentionCallback onRetentionChanged,
+                ExportDiagnosticsCallback onExportDiagnostics = {}, bool exportBusy = false,
+                size_t crashDumpCount = 0, uint64_t crashDumpBytes = 0);
+    void setExportBusy(bool busy);
+    void setCrashDumpSummary(size_t count, uint64_t totalBytes);
     void show();
     void destroy();
     bool isOpen() const;

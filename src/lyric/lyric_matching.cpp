@@ -5,11 +5,14 @@
 #include <algorithm>
 #include <cctype>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cwchar>
 #include <cwctype>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
+#include <unordered_set>
 #include <utility>
 
 namespace lyric_detail {
@@ -31,19 +34,23 @@ size_t matchTrailingOpen(const std::wstring& s, wchar_t open, wchar_t close) {
     return std::wstring::npos;
 }
 
-bool containsVersionWord(const std::wstring& raw, const wchar_t* needle) {
-    const std::wstring text = lowerW(simplifiedChinese(raw));
-    const std::wstring word = lowerW(needle);
-    if (text.empty() || word.empty())
+bool containsVersionWordNormalized(const std::wstring& text, const wchar_t* lowerNeedle) {
+    if (text.empty() || !lowerNeedle || lowerNeedle[0] == L'\0')
         return false;
+    const size_t wordLen = std::wcslen(lowerNeedle);
+    bool asciiWord = true;
+    for (size_t i = 0; i < wordLen; ++i) {
+        const wchar_t ch = lowerNeedle[i];
+        if (!(ch < 0x80 && (std::iswalnum(ch) || ch == L'.'))) {
+            asciiWord = false;
+            break;
+        }
+    }
 
     size_t pos = 0;
-    while ((pos = text.find(word, pos)) != std::wstring::npos) {
-        const bool asciiWord = std::all_of(word.begin(), word.end(), [](wchar_t ch) {
-            return ch < 0x80 && (std::iswalnum(ch) || ch == L'.');
-        });
+    while ((pos = text.find(lowerNeedle, pos)) != std::wstring::npos) {
         const bool leftBoundary = pos == 0 || !asciiWord || !std::iswalnum(text[pos - 1]);
-        const size_t end = pos + word.size();
+        const size_t end = pos + wordLen;
         const bool rightBoundary = end >= text.size() || !asciiWord || !std::iswalnum(text[end]);
         if (leftBoundary && rightBoundary)
             return true;
@@ -52,11 +59,15 @@ bool containsVersionWord(const std::wstring& raw, const wchar_t* needle) {
     return false;
 }
 
-std::vector<std::wstring> versionTagsInText(const std::wstring& raw) {
+std::vector<std::wstring> versionTagsInText(const std::wstring& raw,
+                                            bool allowStandaloneAi = false) {
     std::vector<std::wstring> tags;
+    const std::wstring text = lowerW(simplifiedChinese(raw));
+    if (text.empty())
+        return tags;
     auto hasAny = [&](std::initializer_list<const wchar_t*> aliases) {
         return std::any_of(aliases.begin(), aliases.end(), [&](const wchar_t* alias) {
-            return containsVersionWord(raw, alias);
+            return containsVersionWordNormalized(text, alias);
         });
     };
     auto add = [&](const wchar_t* tag) {
@@ -113,7 +124,8 @@ std::vector<std::wstring> versionTagsInText(const std::wstring& raw) {
         add(L"remastered");
         specific = true;
     }
-    if (hasAny({L"ai翻唱", L"ai 翻唱", L"ai cover", L"ai版", L"ai声库"})) {
+    if (hasAny({L"ai翻唱", L"ai 翻唱", L"ai cover", L"ai版", L"ai声库"}) ||
+        (allowStandaloneAi && containsVersionWordNormalized(text, L"ai"))) {
         add(L"ai");
         specific = true;
     }
@@ -126,8 +138,9 @@ std::vector<std::wstring> versionTagsInText(const std::wstring& raw) {
     return tags;
 }
 
-void appendUniqueVersionTags(std::vector<std::wstring>& out, const std::wstring& text) {
-    for (const auto& tag : versionTagsInText(text)) {
+void appendUniqueVersionTags(std::vector<std::wstring>& out, const std::wstring& text,
+                             bool allowStandaloneAi = false) {
+    for (const auto& tag : versionTagsInText(text, allowStandaloneAi)) {
         if (std::find(out.begin(), out.end(), tag) == out.end())
             out.push_back(tag);
     }
@@ -186,6 +199,123 @@ bool isMatchSeparator(wchar_t ch) {
     }
 }
 
+bool isLatinCombiningDiacritic(wchar_t ch) {
+    return (ch >= 0x0300 && ch <= 0x036F) || (ch >= 0x1AB0 && ch <= 0x1AFF) ||
+           (ch >= 0x1DC0 && ch <= 0x1DFF) || (ch >= 0xFE20 && ch <= 0xFE2F);
+}
+
+bool isLatinPrecomposedRange(wchar_t ch) {
+    return (ch >= 0x00C0 && ch <= 0x024F) || (ch >= 0x1E00 && ch <= 0x1EFF);
+}
+
+// 仅对拉丁扩展字符做组合分解并剔除拉丁组合变音符（如 Café -> Cafe、Björk -> Bjork），
+// 保留日文假名浊音/半浊音与其他非拉丁文字不受影响。
+std::wstring removeLatinDiacritics(const std::wstring& text) {
+    bool needsFold = false;
+    for (wchar_t ch : text) {
+        if (isLatinPrecomposedRange(ch) || isLatinCombiningDiacritic(ch)) {
+            needsFold = true;
+            break;
+        }
+    }
+    if (!needsFold)
+        return text;
+
+    std::wstring out;
+    out.reserve(text.size());
+    wchar_t folded[8]{};
+    for (wchar_t ch : text) {
+        if (isLatinCombiningDiacritic(ch))
+            continue;
+        if (isLatinPrecomposedRange(ch)) {
+            const int len = FoldStringW(MAP_COMPOSITE, &ch, 1, folded,
+                                        static_cast<int>(std::size(folded)));
+            if (len > 0) {
+                for (int i = 0; i < len; ++i) {
+                    if (!isLatinCombiningDiacritic(folded[i]))
+                        out.push_back(folded[i]);
+                }
+                continue;
+            }
+        }
+        out.push_back(ch);
+    }
+    return out;
+}
+
+// 部分平台会把名称按字符加空格排版（如「R I T U A L」），把连续的单字符 token
+// 折叠成整词，两侧对称应用，避免 Jaro-Winkler 与别名匹配被空格打散。
+std::wstring collapseSpacedCharacterRuns(const std::wstring& value) {
+    if (value.find(L' ') == std::wstring::npos)
+        return value;
+
+    std::wstring out;
+    out.reserve(value.size());
+    std::wstring run;
+    auto flushRun = [&]() {
+        if (run.empty())
+            return;
+        if (!out.empty())
+            out.push_back(L' ');
+        out += run;
+        run.clear();
+    };
+
+    size_t pos = 0;
+    while (pos < value.size()) {
+        while (pos < value.size() && value[pos] == L' ')
+            ++pos;
+        if (pos >= value.size())
+            break;
+        size_t end = value.find(L' ', pos);
+        if (end == std::wstring::npos)
+            end = value.size();
+        const size_t len = end - pos;
+        if (len == 1) {
+            run.push_back(value[pos]);
+        } else {
+            flushRun();
+            if (!out.empty())
+                out.push_back(L' ');
+            out.append(value, pos, len);
+        }
+        pos = end;
+    }
+    flushRun();
+    return out;
+}
+
+ArtistScriptKind classifyLetterScript(wchar_t ch) {
+    if ((ch >= L'A' && ch <= L'Z') || (ch >= L'a' && ch <= L'z') ||
+        (ch >= 0x00C0 && ch <= 0x024F) || (ch >= 0x1E00 && ch <= 0x1EFF))
+        return ArtistScriptKind::Latin;
+    if ((ch >= 0x3040 && ch <= 0x30FF) || (ch >= 0x3400 && ch <= 0x4DBF) ||
+        (ch >= 0x4E00 && ch <= 0x9FFF) || (ch >= 0xAC00 && ch <= 0xD7AF) ||
+        (ch >= 0xF900 && ch <= 0xFAFF))
+        return ArtistScriptKind::Cjk;
+    return ArtistScriptKind::None;
+}
+
+ArtistScriptKind detectPureArtistScript(const std::wstring& normalizedArtist) {
+    ArtistScriptKind found = ArtistScriptKind::None;
+    for (wchar_t ch : normalizedArtist) {
+        if (std::iswspace(ch) || (ch >= L'0' && ch <= L'9') || isMatchSeparator(ch))
+            continue;
+        const ArtistScriptKind script = classifyLetterScript(ch);
+        if (script == ArtistScriptKind::None)
+            return ArtistScriptKind::None;
+        if (found == ArtistScriptKind::None)
+            found = script;
+        else if (found != script)
+            return ArtistScriptKind::None;
+    }
+    return found;
+}
+
+bool isCrossScriptArtists(ArtistScriptKind left, ArtistScriptKind right) {
+    return left != ArtistScriptKind::None && right != ArtistScriptKind::None && left != right;
+}
+
 bool isArtistDelimiter(wchar_t ch) {
     return ch == L'/' || ch == L'、' || ch == L'&' || ch == L';' || ch == L'；' ||
            ch == L',' || ch == L'，' || ch == L'×';
@@ -226,7 +356,7 @@ std::vector<size_t> matchArtistBrackets(const std::wstring& s) {
 }
 
 std::wstring normalizeArtistToken(const std::wstring& s) {
-    const std::wstring source = simplifiedChinese(s);
+    const std::wstring source = removeLatinDiacritics(simplifiedChinese(s));
     std::wstring out;
     out.reserve(source.size());
     bool prevSpace = true;
@@ -243,7 +373,7 @@ std::wstring normalizeArtistToken(const std::wstring& s) {
     }
     while (!out.empty() && out.back() == L' ')
         out.pop_back();
-    return out;
+    return collapseSpacedCharacterRuns(out);
 }
 
 // 仅用于过滤括号内的角色、版本或泛称，避免不同歌手因相同附注词误匹配。
@@ -393,12 +523,50 @@ int artistAliasMatchScore(const ArtistAliases& left, const ArtistAliases& right)
 
 int bestArtistAssignmentScore(const std::vector<ArtistAliases>& left,
                               const std::vector<ArtistAliases>& right) {
+    // 稀疏剪枝：先筛选出与对侧至少共享一个别名的行列，全零行列最大贡献必为 0。
+    std::vector<size_t> activeLeft;
+    std::vector<size_t> activeRight;
+    std::vector<bool> rightHasMatch(right.size(), false);
+    std::unordered_set<std::wstring> rightAliases;
+    for (size_t col = 0; col < right.size(); ++col) {
+        for (const auto& alias : right[col])
+            rightAliases.insert(alias);
+    }
+    for (size_t row = 0; row < left.size(); ++row) {
+        bool rowMatched = false;
+        for (const auto& alias : left[row]) {
+            if (rightAliases.find(alias) != rightAliases.end()) {
+                rowMatched = true;
+                break;
+            }
+        }
+        if (rowMatched)
+            activeLeft.push_back(row);
+    }
+    if (activeLeft.empty())
+        return 0;
+    for (size_t row : activeLeft) {
+        for (size_t col = 0; col < right.size(); ++col) {
+            if (rightHasMatch[col])
+                continue;
+            if (artistAliasMatchScore(left[row], right[col]) > 0)
+                rightHasMatch[col] = true;
+        }
+    }
+    for (size_t col = 0; col < right.size(); ++col) {
+        if (rightHasMatch[col])
+            activeRight.push_back(col);
+    }
+    if (activeRight.empty())
+        return 0;
+
     // 匈牙利算法。补齐零分行列，允许任意一侧的歌手不参与匹配。
-    const size_t size = std::max(left.size(), right.size());
+    const size_t size = std::max(activeLeft.size(), activeRight.size());
     std::vector<std::vector<int>> scores(size + 1, std::vector<int>(size + 1));
-    for (size_t row = 1; row <= left.size(); ++row)
-        for (size_t column = 1; column <= right.size(); ++column)
-            scores[row][column] = artistAliasMatchScore(left[row - 1], right[column - 1]);
+    for (size_t row = 1; row <= activeLeft.size(); ++row)
+        for (size_t column = 1; column <= activeRight.size(); ++column)
+            scores[row][column] =
+                artistAliasMatchScore(left[activeLeft[row - 1]], right[activeRight[column - 1]]);
 
     std::vector<int> rowPotential(size + 1), columnPotential(size + 1);
     std::vector<size_t> assignedRow(size + 1), previousColumn(size + 1);
@@ -450,6 +618,40 @@ int bestArtistAssignmentScore(const std::vector<ArtistAliases>& left,
     return total;
 }
 
+bool hasSharedAliasSorted(const std::vector<std::wstring>& a,
+                          const std::vector<std::wstring>& b) {
+    size_t i = 0;
+    size_t j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (a[i] == b[j])
+            return true;
+        if (a[i] < b[j])
+            ++i;
+        else
+            ++j;
+    }
+    return false;
+}
+
+std::wstring normalizeArtistCollabText(const std::wstring& s) {
+    std::wstring n = L' ' + normalizeTitle(s) + L' ';
+    for (const wchar_t* kw : {L" feat. ", L" feat ", L" ft. ", L" ft ", L" featuring ",
+                              L" with ", L" vs ", L" vs. "})
+        replaceAllW(n, kw, L" / ");
+    return trimW(n);
+}
+
+std::vector<std::wstring> flattenSortedAliases(const std::vector<ArtistAliases>& entries) {
+    std::vector<std::wstring> flat;
+    for (const auto& group : entries) {
+        for (const auto& alias : group)
+            flat.push_back(alias);
+    }
+    std::sort(flat.begin(), flat.end());
+    flat.erase(std::unique(flat.begin(), flat.end()), flat.end());
+    return flat;
+}
+
 bool sameVersionTags(std::vector<std::wstring> left, std::vector<std::wstring> right) {
     std::sort(left.begin(), left.end());
     std::sort(right.begin(), right.end());
@@ -492,6 +694,15 @@ void replaceAllW(std::wstring& s, const std::wstring& from, const std::wstring& 
 
 std::wstring simplifiedChinese(const std::wstring& text) {
     if (text.empty() || text.size() > static_cast<size_t>((std::numeric_limits<int>::max)()))
+        return text;
+    bool allAscii = true;
+    for (wchar_t ch : text) {
+        if (ch >= 0x80) {
+            allAscii = false;
+            break;
+        }
+    }
+    if (allAscii)
         return text;
     const int length = static_cast<int>(text.size());
     const int size = LCMapStringEx(L"zh-CN", LCMAP_SIMPLIFIED_CHINESE, text.data(), length,
@@ -537,7 +748,7 @@ void stripTrailingBrackets(std::wstring& s, std::vector<std::wstring>* tagsOut) 
 }
 
 std::wstring normalizeTitle(const std::wstring& s) {
-    const std::wstring source = stripFeatureSuffix(simplifiedChinese(s));
+    const std::wstring source = removeLatinDiacritics(stripFeatureSuffix(simplifiedChinese(s)));
     std::wstring out;
     out.reserve(source.size());
     std::wstring absentClosers;
@@ -591,7 +802,7 @@ std::wstring normalizeTitle(const std::wstring& s) {
     }
     while (!out.empty() && out.back() == L' ')
         out.pop_back();
-    return out;
+    return collapseSpacedCharacterRuns(out);
 }
 
 std::vector<std::wstring> extractVersionTags(const std::wstring& s) {
@@ -603,13 +814,9 @@ std::vector<std::wstring> extractVersionTags(const std::wstring& s) {
             if (end == std::wstring::npos)
                 break;
             const std::wstring content = s.substr(pos + 1, end - pos - 1);
-            appendUniqueVersionTags(tags, content);
             // 括号内独立出现的 "AI"（如 "(AI)"、"(AI 孙燕姿)"）标记为 ai 版本，
             // 避免在正文标题末尾误伤 "Ai"（日语“爱”）等歌名。
-            if (containsVersionWord(content, L"ai") &&
-                std::find(tags.begin(), tags.end(), L"ai") == tags.end()) {
-                tags.emplace_back(L"ai");
-            }
+            appendUniqueVersionTags(tags, content, true);
             pos = end + 1;
         }
     };
@@ -640,8 +847,9 @@ std::vector<std::wstring> extractVersionTags(const std::wstring& s) {
                                            ? trimmed
                                            : trimmed.substr(lastSpace + 1);
         appendUniqueVersionTags(tags, lastToken);
-        if (containsVersionWord(lastToken, L"version") ||
-            containsVersionWord(lastToken, L"ver.")) {
+        const std::wstring normalizedLastToken = lowerW(simplifiedChinese(lastToken));
+        if (containsVersionWordNormalized(normalizedLastToken, L"version") ||
+            containsVersionWordNormalized(normalizedLastToken, L"ver.")) {
             const size_t previousSpace = lastSpace == std::wstring::npos || lastSpace == 0
                                              ? std::wstring::npos
                                              : trimmed.find_last_of(L" \t\r\n", lastSpace - 1);
@@ -697,8 +905,21 @@ double jaroWinkler(const std::wstring& a, const std::wstring& b) {
 
     const size_t maxLen = std::max(a.size(), b.size());
     const int matchDistance = std::max(0, static_cast<int>(maxLen / 2) - 1);
-    std::vector<bool> aMatched(a.size(), false);
-    std::vector<bool> bMatched(b.size(), false);
+    constexpr size_t kStackSize = 128;
+    uint8_t aStack[kStackSize]{};
+    uint8_t bStack[kStackSize]{};
+    std::vector<uint8_t> aHeap;
+    std::vector<uint8_t> bHeap;
+    uint8_t* aMatched = aStack;
+    uint8_t* bMatched = bStack;
+    if (a.size() > kStackSize) {
+        aHeap.assign(a.size(), 0);
+        aMatched = aHeap.data();
+    }
+    if (b.size() > kStackSize) {
+        bHeap.assign(b.size(), 0);
+        bMatched = bHeap.data();
+    }
     size_t matches = 0;
 
     for (size_t i = 0; i < a.size(); ++i) {
@@ -709,8 +930,8 @@ double jaroWinkler(const std::wstring& a, const std::wstring& b) {
         for (size_t j = start; j < end; ++j) {
             if (bMatched[j] || a[i] != b[j])
                 continue;
-            aMatched[i] = true;
-            bMatched[j] = true;
+            aMatched[i] = 1;
+            bMatched[j] = 1;
             ++matches;
             break;
         }
@@ -744,9 +965,7 @@ double jaroWinkler(const std::wstring& a, const std::wstring& b) {
     return std::clamp(score, 0.0, 1.0);
 }
 
-int titleSimilarity(const std::wstring& a, const std::wstring& b) {
-    const std::wstring na = normalizeTitle(a);
-    const std::wstring nb = normalizeTitle(b);
+int titleSimilarityNormalized(const std::wstring& na, const std::wstring& nb) {
     if (na.empty() || nb.empty())
         return 0;
     const double score = jaroWinkler(na, nb);
@@ -755,47 +974,90 @@ int titleSimilarity(const std::wstring& a, const std::wstring& b) {
     return static_cast<int>(std::lround(score * 100.0));
 }
 
+int titleSimilarity(const std::wstring& a, const std::wstring& b) {
+    return titleSimilarityNormalized(normalizeTitle(a), normalizeTitle(b));
+}
+
+PreparedArtistQuery prepareArtistQuery(const std::wstring& artist) {
+    PreparedArtistQuery prepared;
+    prepared.raw = artist;
+    prepared.useful = isUsefulArtist(artist);
+    if (artist.empty() || artist.size() > kMaxArtistLength)
+        return prepared;
+    parseArtistEntries(artist, prepared.entries);
+    if (prepared.entries.size() > kMaxArtistEntries) {
+        prepared.entries.clear();
+        return prepared;
+    }
+    prepared.valid = true;
+    prepared.normalized = normalizeTitle(artist);
+    prepared.normalizedWithSlashes = normalizeArtistCollabText(artist);
+    prepared.pureScript = detectPureArtistScript(prepared.normalized);
+    prepared.flatAliases = flattenSortedAliases(prepared.entries);
+    return prepared;
+}
+
+PreparedMatchQuery prepareMatchQuery(const MatchQuery& q) {
+    PreparedMatchQuery prepared;
+    prepared.raw = q;
+    prepared.validTitle = !isUnknownTitle(q.title);
+    if (prepared.validTitle)
+        prepared.normalizedTitle = normalizeTitle(q.title);
+    prepared.sortedVersionTags = q.versionTags;
+    std::sort(prepared.sortedVersionTags.begin(), prepared.sortedVersionTags.end());
+    prepared.artist = prepareArtistQuery(q.artist);
+    return prepared;
+}
+
+int singerSimilarityPrepared(const PreparedArtistQuery& left, const std::wstring& right) {
+    if (!left.valid || right.empty() || right.size() > kMaxArtistLength)
+        return 0;
+    if (left.raw == right)
+        return 100;
+
+    std::vector<ArtistAliases> pb;
+    parseArtistEntries(right, pb);
+    if (pb.size() > kMaxArtistEntries)
+        return 0;
+    const int artistCount = static_cast<int>(std::max(left.entries.size(), pb.size()));
+    // 双方都有多位歌手时，用一对一配对评分，避免文本拼接顺序改变结果。
+    if (left.entries.size() > 1 && pb.size() > 1) {
+        const auto rightFlat = flattenSortedAliases(pb);
+        if (!hasSharedAliasSorted(left.flatAliases, rightFlat))
+            return 0;
+        return bestArtistAssignmentScore(left.entries, pb) / artistCount;
+    }
+
+    const std::wstring nbRaw = normalizeTitle(right);
+    if (left.normalized == nbRaw)
+        return 100;
+    const std::wstring nb = normalizeArtistCollabText(right);
+    if (left.normalizedWithSlashes == nb)
+        return 100;
+    if (left.normalizedWithSlashes.find(nb) != std::wstring::npos ||
+        nb.find(left.normalizedWithSlashes) != std::wstring::npos)
+        return 90;
+    if (left.entries.empty() || pb.empty())
+        return 0;
+
+    const auto rightFlat = flattenSortedAliases(pb);
+    if (!hasSharedAliasSorted(left.flatAliases, rightFlat))
+        return 0;
+    const int scoreSum = bestArtistAssignmentScore(left.entries, pb);
+    if (scoreSum == 0)
+        return 0;
+    const int tokenScore = scoreSum / artistCount;
+    const int textScore =
+        static_cast<int>(std::lround(jaroWinkler(left.normalizedWithSlashes, nb) * 100.0));
+    return std::max(tokenScore, textScore);
+}
+
 int singerSimilarity(const std::wstring& a, const std::wstring& b) {
     if (a.empty() || b.empty() || a.size() > kMaxArtistLength || b.size() > kMaxArtistLength)
         return 0;
     if (a == b)
         return 100;
-
-    std::vector<ArtistAliases> pa;
-    std::vector<ArtistAliases> pb;
-    parseArtistEntries(a, pa);
-    parseArtistEntries(b, pb);
-    if (pa.size() > kMaxArtistEntries || pb.size() > kMaxArtistEntries)
-        return 0;
-    const int artistCount = static_cast<int>(std::max(pa.size(), pb.size()));
-    // 双方都有多位歌手时，用一对一配对评分，避免文本拼接顺序改变结果。
-    if (pa.size() > 1 && pb.size() > 1)
-        return bestArtistAssignmentScore(pa, pb) / artistCount;
-
-    std::wstring na = normalizeTitle(a);
-    std::wstring nb = normalizeTitle(b);
-    if (na == nb)
-        return 100;
-    for (std::wstring* n : {&na, &nb}) {
-        *n = L' ' + *n + L' ';
-        for (const wchar_t* kw : {L" feat. ", L" feat ", L" ft. ", L" ft ", L" featuring ",
-                                  L" with ", L" vs ", L" vs. "})
-            replaceAllW(*n, kw, L" / ");
-        *n = trimW(*n);
-    }
-    if (na == nb)
-        return 100;
-    if (na.find(nb) != std::wstring::npos || nb.find(na) != std::wstring::npos)
-        return 90;
-    if (pa.empty() || pb.empty())
-        return 0;
-
-    const int scoreSum = bestArtistAssignmentScore(pa, pb);
-    if (scoreSum == 0)
-        return 0;
-    const int tokenScore = scoreSum / artistCount;
-    const int textScore = static_cast<int>(std::lround(jaroWinkler(na, nb) * 100.0));
-    return std::max(tokenScore, textScore);
+    return singerSimilarityPrepared(prepareArtistQuery(a), b);
 }
 
 double durationSimilarity(int64_t queryMs, int64_t candMs) {
@@ -836,18 +1098,45 @@ std::wstring primaryArtist(const std::wstring& artist) {
 }
 
 std::vector<SearchVariant> buildSearchVariants(const MatchQuery& q) {
+    constexpr size_t kMaxSearchVariants = 4;
     std::vector<SearchVariant> variants;
-    addSearchVariant(variants, q.title, q.artist); // exact
-    addSearchVariant(variants, simplifiedChinese(q.title), simplifiedChinese(q.artist));
-    addSearchVariant(variants, normalizeTitle(q.title), normalizeTitle(q.artist));
-    addSearchVariant(variants, q.title, primaryArtist(q.artist));
-    addSearchVariant(variants, stripVersionSuffix(q.title), q.artist);
-    addSearchVariant(variants, stripDelimitedVersionSuffix(q.title), q.artist);
-    const size_t count = variants.size();
-    for (size_t index = 0; index < count; ++index) {
-        auto title = simplifiedChinese(variants[index].title);
-        auto artist = simplifiedChinese(variants[index].artist);
-        addSearchVariant(variants, std::move(title), std::move(artist));
+    std::unordered_set<std::wstring> seenQueries;
+    auto pushUnique = [&](std::wstring title, std::wstring artist) {
+        if (variants.size() >= kMaxSearchVariants)
+            return;
+        title = trimW(std::move(title));
+        artist = trimW(std::move(artist));
+        if (title.empty())
+            return;
+        SearchVariant variant{std::move(title), std::move(artist)};
+        const std::wstring queryKey = lowerW(makeSearchQuery(variant));
+        if (queryKey.empty() || !seenQueries.insert(queryKey).second)
+            return;
+        variants.push_back(std::move(variant));
+    };
+
+    std::wstring coreTitle = stripVersionSuffix(stripDelimitedVersionSuffix(q.title));
+    if (coreTitle.empty())
+        coreTitle = q.title;
+    const std::wstring mainArtist = primaryArtist(q.artist);
+    const std::wstring simpleTitle = simplifiedChinese(q.title);
+    const std::wstring simpleArtist = simplifiedChinese(q.artist);
+    const std::wstring simpleCoreTitle = simplifiedChinese(coreTitle);
+    const std::wstring simpleMainArtist = simplifiedChinese(mainArtist);
+
+    const bool longOrComplex = q.title.size() > 28 || q.artist.size() > 24 ||
+                               trimW(mainArtist) != trimW(q.artist) ||
+                               trimW(coreTitle) != trimW(q.title);
+    if (longOrComplex) {
+        pushUnique(simpleCoreTitle, simpleMainArtist);
+        pushUnique(q.title, q.artist);
+        pushUnique(simpleTitle, simpleMainArtist);
+        pushUnique(normalizeTitle(coreTitle), normalizeTitle(mainArtist));
+    } else {
+        pushUnique(q.title, q.artist);
+        pushUnique(simpleTitle, simpleArtist);
+        pushUnique(normalizeTitle(q.title), normalizeTitle(q.artist));
+        pushUnique(q.title, mainArtist);
     }
     return variants;
 }
@@ -862,38 +1151,78 @@ std::wstring makeSearchQuery(const SearchVariant& variant) {
     return query;
 }
 
+int scoreCandidatePrepared(const PreparedMatchQuery& q, const std::wstring& candNormalizedTitle,
+                           const std::vector<std::wstring>& candSortedVersionTags,
+                           const std::wstring& singer, int64_t candDurationMs) {
+    if (!q.validTitle || candNormalizedTitle.empty() ||
+        q.raw.artist.size() > kMaxArtistLength || singer.size() > kMaxArtistLength)
+        return 0;
+    if (q.raw.durationMs > 0 && candDurationMs > 0 &&
+        std::llabs(static_cast<long long>(candDurationMs - q.raw.durationMs)) > 15000)
+        return 0;
+    if (q.sortedVersionTags != candSortedVersionTags)
+        return 0;
+
+    const int t = titleSimilarityNormalized(q.normalizedTitle, candNormalizedTitle);
+    if (t == 0)
+        return 0;
+    const bool hasArtist = q.artist.useful && isUsefulArtist(singer);
+    int s = hasArtist ? singerSimilarityPrepared(q.artist, singer) : 0;
+    // 跨文字系统的歌手名（如「周杰伦」vs「Jay Chou」、「魚韻」vs「sakanaction」）
+    // 通常是同一艺人的不同语种别名；将其降级为缺失歌手证据并封顶在立即录用线之下。
+    bool artistsCrossScript = false;
+    if (hasArtist && s == 0 && q.artist.pureScript != ArtistScriptKind::None) {
+        const ArtistScriptKind candScript = detectPureArtistScript(normalizeTitle(singer));
+        artistsCrossScript = isCrossScriptArtists(q.artist.pureScript, candScript);
+    }
+    if (hasArtist && s == 0 && !artistsCrossScript)
+        return 0;
+
+    const bool scoreArtist = hasArtist && !artistsCrossScript;
+    const bool hasDuration = q.raw.durationMs > 0 && candDurationMs > 0;
+    const double titleScore = t / 100.0;
+    const double artistScore = scoreArtist ? s / 100.0 : 0.0;
+    const double durationScore = hasDuration ? durationSimilarity(q.raw.durationMs, candDurationMs)
+                                             : 0.0;
+    double total = titleScore;
+    if (scoreArtist && hasDuration)
+        total = titleScore * 0.50 + artistScore * 0.30 + durationScore * 0.20;
+    else if (scoreArtist)
+        total = titleScore * 0.60 + artistScore * 0.40;
+    else if (hasDuration)
+        total = titleScore * 0.75 + durationScore * 0.25;
+    int score = static_cast<int>(std::lround(std::clamp(total, 0.0, 1.0) * 100.0));
+    if (artistsCrossScript)
+        score = std::min(score, kCrossScriptArtistMaxScore);
+    return score;
+}
+
+int scoreCandidate(const PreparedMatchQuery& q, const std::wstring& name,
+                   const std::wstring& singer, int64_t candDurationMs) {
+    if (!q.validTitle || isUnknownTitle(name) ||
+        q.raw.artist.size() > kMaxArtistLength || singer.size() > kMaxArtistLength)
+        return 0;
+    if (q.raw.durationMs > 0 && candDurationMs > 0 &&
+        std::llabs(static_cast<long long>(candDurationMs - q.raw.durationMs)) > 15000)
+        return 0;
+    std::vector<std::wstring> candTags = extractVersionTags(name);
+    std::sort(candTags.begin(), candTags.end());
+    if (q.sortedVersionTags != candTags)
+        return 0;
+    return scoreCandidatePrepared(q, normalizeTitle(name), candTags, singer, candDurationMs);
+}
+
 int scoreCandidate(const MatchQuery& q, const std::wstring& name, const std::wstring& singer,
                    int64_t candDurationMs) {
     if (isUnknownTitle(q.title) || isUnknownTitle(name) ||
         q.artist.size() > kMaxArtistLength || singer.size() > kMaxArtistLength)
-        return 0;
-
-    const int t = titleSimilarity(q.title, name);
-    if (t == 0)
-        return 0;
-    const bool hasArtist = isUsefulArtist(q.artist) && isUsefulArtist(singer);
-    const int s = hasArtist ? singerSimilarity(q.artist, singer) : 0;
-    if (hasArtist && s == 0)
         return 0;
     if (q.durationMs > 0 && candDurationMs > 0 &&
         std::llabs(static_cast<long long>(candDurationMs - q.durationMs)) > 15000)
         return 0;
     if (!sameVersionTags(q.versionTags, extractVersionTags(name)))
         return 0;
-
-    const bool hasDuration = q.durationMs > 0 && candDurationMs > 0;
-    const double titleScore = t / 100.0;
-    const double artistScore = hasArtist ? s / 100.0 : 0.0;
-    const double durationScore = hasDuration ? durationSimilarity(q.durationMs, candDurationMs)
-                                             : 0.0;
-    double total = titleScore;
-    if (hasArtist && hasDuration)
-        total = titleScore * 0.50 + artistScore * 0.30 + durationScore * 0.20;
-    else if (hasArtist)
-        total = titleScore * 0.60 + artistScore * 0.40;
-    else if (hasDuration)
-        total = titleScore * 0.75 + durationScore * 0.25;
-    return static_cast<int>(std::lround(std::clamp(total, 0.0, 1.0) * 100.0));
+    return scoreCandidate(prepareMatchQuery(q), name, singer, candDurationMs);
 }
 
 } // namespace lyric_detail

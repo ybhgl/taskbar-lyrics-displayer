@@ -127,6 +127,8 @@ public:
     // 在一次 WM_PAINT 内完成背景准备、D2D 绘制和当前 DC 提交。
     bool paint(HDC hdc, bool backdrop, const PaintCallback& callback);
     void invalidate(const RECT* rect = nullptr) const;
+    // 释放文本缓存与绘制资源但保留窗口关联，供最小化等空闲回收后下次 WM_PAINT 懒重建。
+    void releaseResources();
     void discard();
 
     HWND hwnd() const { return hwnd_; }

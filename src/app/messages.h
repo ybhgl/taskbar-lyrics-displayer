@@ -26,7 +26,7 @@ constexpr UINT kMsgCacheUsageReady = WM_APP + 22;
 constexpr UINT kMsgCacheCleanupReady = WM_APP + 23;
 constexpr UINT kMsgAiSyllablesReady = WM_APP + 24;
 constexpr UINT kMsgAiEasterEggsReady = WM_APP + 25;
-constexpr UINT kMsgCustomLocalPlayerExeReady = WM_APP + 26;
+constexpr UINT kMsgAiPetChoreographyReady = WM_APP + 26;
 // 酷狗进度插件运行状态变化（SmtcMonitor 从子进程消息读取线程投递）
 constexpr UINT kMsgKugouTimelineStatus = WM_APP + 27;
 // 设置页请求卸载酷狗进度插件：确认框改由主消息循环弹出，不嵌套在设置窗口的命令处理中。
@@ -35,9 +35,18 @@ constexpr UINT kMsgKugouPluginUninstallRequested = WM_APP + 28;
 constexpr UINT kMsgPlayerOpenProgramReady = WM_APP + 29;
 // 运行日志窗口选好了日志保存目录（选择窗口在独立线程中运行）。
 constexpr UINT kMsgLogDirectoryReady = WM_APP + 30;
-// 双击资源监视区域启动应用：选好了要启动的程序（向后顺延，避开上游新占用号段）。
-constexpr UINT kMsgResourceLaunchAppReady = WM_APP + 31;
+// 导出脱敏诊断包：保存对话框路径已返回 / 后台打包线程已完成。
+constexpr UINT kMsgDiagnosticExportPathReady = WM_APP + 31;
+constexpr UINT kMsgDiagnosticExportFinished = WM_APP + 32;
+constexpr UINT kMsgAiPetRemarksReady = WM_APP + 33;
+constexpr UINT kMsgAiSongAnalysisReady = WM_APP + 34;
+constexpr UINT kMsgCacheEvictNeeded = WM_APP + 35;
+constexpr UINT kMsgCacheEvictReady = WM_APP + 36;
+// 以下为本分支独占消息（避开上游新占用号段顺延）。
+constexpr UINT kMsgCustomLocalPlayerExeReady = WM_APP + 37;
+// 双击资源监视区域启动应用：选好了要启动的程序。
+constexpr UINT kMsgResourceLaunchAppReady = WM_APP + 38;
 // 低电量提醒后台电池轮询结果（BatteryStatusMonitor 从采样线程投递）。
-constexpr UINT kMsgBatteryStatusUpdated = WM_APP + 32;
+constexpr UINT kMsgBatteryStatusUpdated = WM_APP + 39;
 
 constexpr UINT_PTR kTimerTickTickStartupRetry = 6;

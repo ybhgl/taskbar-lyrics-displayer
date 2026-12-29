@@ -146,7 +146,7 @@ void CardBackground::prepare(HWND hwnd, ID2D1DeviceContext* rt, const RECT& card
     if (!backdropGeometryReady_ || backdropWidth_ != widthDip || backdropHeight_ != heightDip) {
         Microsoft::WRL::ComPtr<ID2D1Factory> factory;
         rt->GetFactory(&factory);
-        backdrop_.createGeometryAndLayer(factory.Get(), rt, widthDip, heightDip,
+        backdrop_.ensureGeometryAndLayer(factory.Get(), rt, widthDip, heightDip,
                                          cornerDip > 0.0f ? cornerDip : kCardCornerDip);
         backdropWidth_ = widthDip;
         backdropHeight_ = heightDip;

@@ -5,6 +5,8 @@
 #include "ui/font_style.h"
 #include "idle/idle_types.h"
 #include "lyric/lyric_types.h"
+#include "lyric/pet_choreography_types.h"
+#include "lyric/pet_remark_types.h"
 
 #include <array>
 #include <cstdint>
@@ -25,7 +27,8 @@ enum class MediaControl { Prev = 0, PlayPause = 1, Next = 2, Repeat = 3,
 struct OverlayMediaInfo {
     uint64_t sessionGeneration = 0;
     std::wstring title;
-    std::wstring artist;
+    std::wstring artist; // 只含歌手；专辑单独保存，由各展示方按需要拼接
+    std::wstring album;
     std::wstring sourceAppUserModelId; // SMTC 当前来源应用标识，用于平台图标和打开入口
     std::shared_ptr<const std::vector<uint8_t>> thumbnail; // 专辑封面图片字节
     bool hasDominantColor = false;                         // 当前封面是否已提取到专辑主色
@@ -41,6 +44,13 @@ struct OverlayMediaInfo {
     int repeatMode = 0;   // 播放模式：0 顺序播放、1 列表循环、2 单曲循环、3 随机播放
     bool playing = false;
 };
+
+// 媒体卡片与切歌弹窗的副标题：歌手 · 专辑。
+inline std::wstring mediaArtistAlbumText(const OverlayMediaInfo& info) {
+    if (info.album.empty())
+        return info.artist;
+    return info.artist + L" · " + info.album;
+}
 
 // 媒体卡片歌词面板只消费行起始时间与原文，不复制逐字时间轴、翻译等字段。
 struct MediaPopupLyricLine {
@@ -83,8 +93,14 @@ struct PresentationFrame {
     OverlayMediaInfo media;
     IdlePresentation idle;
     std::vector<LyricLine> lyrics;
+    // AI 宠物编排；valid 为 false 时宠物保持原有随机行为。与歌词同属内容事务，随 lyrics 一同复制。
+    PetChoreography petChoreography;
+    // AI 宠物评论候选；valid 为 false 时宠物不说话。复制时机与 petChoreography 相同。
+    PetRemarks petRemarks;
     std::wstring statusText;
     bool statusTextIsTrackInfo = false;
+    // 空闲时以音符图标代替快捷启动和今日任务的占位文字；为 true 时 statusText 为空。
+    bool idleMusicNote = false;
 
     // 真实播放位置用于逐字高亮；行选择位置单独包含提前量。
     int64_t actualPositionMs = 0;

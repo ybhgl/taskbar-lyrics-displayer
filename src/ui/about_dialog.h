@@ -4,6 +4,8 @@
 
 #include <windows.h>
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
@@ -29,7 +31,11 @@ public:
         std::function<bool(const std::wstring&)> onInstallUpdate = {},
         StartupUpdateCheck* startupCheck = nullptr,
         std::function<void(update_service::UpdateSource, const update_service::UpdateCheckResult&)>
-            onCheckResult = {});
+            onCheckResult = {},
+        std::function<void(bool includeCrashDumps)> onExportDiagnostics = {},
+        bool exportBusy = false, size_t crashDumpCount = 0, uint64_t crashDumpBytes = 0);
+    void setExportBusy(bool busy);
+    void setCrashDumpSummary(size_t count, uint64_t totalBytes);
     void show(bool downloadUpdate = false);
     void focusWindow();
     void destroy();

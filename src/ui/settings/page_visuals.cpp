@@ -51,7 +51,7 @@ std::wstring join(std::initializer_list<std::wstring> parts) {
     return text;
 }
 
-// 任务栏内容示意：封面、歌曲信息与一行歌词，随显示开关增减。
+// 任务栏内容示意：封面、歌曲信息与一行歌词，随显示开关、内容与位置增减。
 void drawDisplayArtwork(fluent::FluentDialogSurface::Painter& painter, SettingsArtwork& artwork,
                         const SettingsSections& sections, const D2D1_RECT_F& panel,
                         D2D1_COLOR_F accent) {
@@ -70,20 +70,36 @@ void drawDisplayArtwork(fluent::FluentDialogSurface::Painter& painter, SettingsA
             true);
         x += 38.0f;
     }
-    if (checked(sections, kIdSongInfo)) {
-        painter.fillRoundRect(withAlpha(p.text, 0.55f),
-                              D2D1::RectF(x, centerY - 9.0f, x + 34.0f, centerY - 4.0f), 2.5f);
-        painter.fillRoundRect(withAlpha(p.textSecondary, 0.45f),
-                              D2D1::RectF(x, centerY + 3.0f, x + 24.0f, centerY + 8.0f), 2.5f);
+    const Row* content = sections.findRow(kIdSongInfoContent);
+    const Row* position = sections.findRow(kIdSongInfoPosition);
+    const bool songInfo = checked(sections, kIdSongInfo);
+    const bool subtitle = !content || content->selected != 0;
+    const bool above = songInfo && position && position->selected == 1;
+    if (songInfo && !above) {
+        if (subtitle) {
+            painter.fillRoundRect(withAlpha(p.text, 0.55f),
+                                  D2D1::RectF(x, centerY - 9.0f, x + 34.0f, centerY - 4.0f), 2.5f);
+            painter.fillRoundRect(withAlpha(p.textSecondary, 0.45f),
+                                  D2D1::RectF(x, centerY + 3.0f, x + 24.0f, centerY + 8.0f), 2.5f);
+        } else {
+            painter.fillRoundRect(withAlpha(p.text, 0.55f),
+                                  D2D1::RectF(x, centerY - 2.5f, x + 34.0f, centerY + 2.5f), 2.5f);
+        }
         x += 42.0f;
     }
     const float lyricRight = std::max(x + 12.0f, strip.right - 10.0f);
-    painter.fillRoundRect(accent, D2D1::RectF(x, centerY - 3.5f, x + (lyricRight - x) * 0.55f,
-                                              centerY + 3.5f),
+    const float lyricY = above ? centerY + 5.0f : centerY;
+    if (above) {
+        const float infoW = (lyricRight - x) * (subtitle ? 0.5f : 0.3f);
+        painter.fillRoundRect(withAlpha(p.textSecondary, 0.45f),
+                              D2D1::RectF(x, centerY - 11.0f, x + infoW, centerY - 6.0f), 2.5f);
+    }
+    painter.fillRoundRect(accent, D2D1::RectF(x, lyricY - 3.5f, x + (lyricRight - x) * 0.55f,
+                                              lyricY + 3.5f),
                           3.5f);
     painter.fillRoundRect(withAlpha(p.textSecondary, 0.35f),
-                          D2D1::RectF(x + (lyricRight - x) * 0.55f + 3.0f, centerY - 3.5f,
-                                      lyricRight, centerY + 3.5f),
+                          D2D1::RectF(x + (lyricRight - x) * 0.55f + 3.0f, lyricY - 3.5f,
+                                      lyricRight, lyricY + 3.5f),
                           3.5f);
 }
 

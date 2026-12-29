@@ -36,12 +36,14 @@ bool parseResponse(const std::string& content,
 
 } // namespace ai_syllable_timing
 
-// 每个请求独立线程执行；结果在工作线程回调，调用方负责投递回拥有线程。
+class AiRequestScheduler;
+
+// 通过共享或内置调度器异步执行；结果在工作线程回调，调用方负责投递回拥有线程。
 class AiSyllableTimingProvider {
 public:
     using ResultCallback = std::function<void(AiSyllableResult)>;
 
-    AiSyllableTimingProvider();
+    explicit AiSyllableTimingProvider(AiRequestScheduler* scheduler = nullptr);
     ~AiSyllableTimingProvider();
 
     AiSyllableTimingProvider(const AiSyllableTimingProvider&) = delete;

@@ -46,6 +46,8 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
     result.lyricEggFestival = result.lyricEasterEggs ? context.festival : LyricEggFestival::None;
     result.lyricPlayedGradient = settings.lyricPlayedGradient_;
     result.simulateWordByWordLyrics = minimal ? false : settings.simulateWordByWordLyrics_;
+    result.interludeIndicator = minimal ? false : settings.interludeIndicator_;
+    result.interludeIndicatorStyle = settings.interludeIndicatorStyle_;
     result.lyricAlignment = vertical      ? LyricAlignment::Left
                             : floatingBar ? LyricAlignment::Center
                             : fanPanel && settings.lyricAlignment_ == LyricAlignment::Center
@@ -56,6 +58,10 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
                                 : floatingPanel ? result.lyricAlignment
                                                 : settings.idleQuoteAlignment_;
     result.songInfoVisible = !floatingBar && settings.songInfoVisible_;
+    result.songInfoContent = settings.songInfoContent_;
+    // 悬浮窗口各自排布歌曲信息：歌词面板放在头部，胶囊高度不足以叠放，均按分栏显示。
+    result.songInfoPosition = floating ? SongInfoPosition::Column : settings.songInfoPosition_;
+    result.songInfoAlignment = settings.songInfoAlignment_;
     result.controlsOnHover = settings.hoverPlaybackControls_;
     result.hoverControlStyle = minimal ? HoverControlStyle::Inline : settings.hoverControlStyle_;
     result.inlineControlDisplayMode =
@@ -107,7 +113,7 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
         resourceVisibility.diskUsage = monitor->dockResourceDiskUsage;
         resourceVisibility.batteryUsage = monitor->dockResourceBatteryUsage;
         resourceVisibility.smallFont = monitor->dockResourceSmallFont;
-        resourceVisibility.hideLabels = monitor->dockResourceHideLabels;
+        resourceVisibility.labelStyle = monitor->dockResourceLabelStyle;
         resourceVisibility.placement = monitor->dockResourcePlacement;
         resourceVisibility.order = monitor->dockResourceOrder;
     } else {
@@ -121,7 +127,7 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
         resourceVisibility.diskUsage = settings.dockResourceDiskUsage_;
         resourceVisibility.batteryUsage = settings.dockResourceBatteryUsage_;
         resourceVisibility.smallFont = settings.dockResourceSmallFont_;
-        resourceVisibility.hideLabels = settings.dockResourceHideLabels_;
+        resourceVisibility.labelStyle = settings.dockResourceLabelStyle_;
         resourceVisibility.placement = settings.dockResourcePlacement_;
         resourceVisibility.order = settings.dockResourceOrder_;
     }
@@ -138,15 +144,23 @@ TaskbarAppearance resolveTaskbarAppearance(const AppSettings& settings,
                              kEmbeddedVerticalLengthPercentMin, kEmbeddedVerticalLengthPercentMax)
                 : kEmbeddedLengthPercentDefault;
     result.albumCoverVisible = !floatingBar && settings.albumCoverVisible_;
+    result.pauseHiddenContent = {settings.pauseHideLyrics_, settings.pauseHideCover_,
+                                 settings.pauseHideSongInfo_};
     result.songTransitionEnabled = settings.songTransitionEnabled_;
     result.songTransitionStyle = settings.songTransitionStyle_;
     result.platformIconVisible = settings.platformIconVisible_;
     result.contextMenuEnabled = settings.taskbarContextMenuEnabled_;
     result.petVisible = settings.petVisible_;
-    result.fontColors = {context.playedColor, context.lyricAppearance.unplayed,
+    result.petEmbeddedVisible = settings.petEmbeddedVisible_;
+    result.petRemarkFrequency = settings.petRemarkFrequency_;
+    result.fontColors = {context.playedColor,
+                         context.lyricAppearance.unplayed,
                          context.lyricAppearance.unplayedAlphaPct,
                          context.lyricAppearance.secondaryColor,
-                         context.lyricAppearance.secondaryCustom};
+                         context.lyricAppearance.secondaryCustom,
+                         settings.lyricFollowAlbum_,
+                         context.albumColor,
+                         context.lyricAlbumColorAvailable};
     result.fontGlow = context.lyricAppearance.glowOn;
     result.fontOutline = context.lyricAppearance.outlineOn;
     result.fontGlowColors = {context.lyricAppearance.glowColor,

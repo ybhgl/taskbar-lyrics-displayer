@@ -12,12 +12,13 @@
 #include "ui/taskbar/frame_scheduler.h"
 #include "ui/card_material.h"
 #include "ui/card_timing.h"
+#include "ui/taskbar/marquee.h"
 
+#include "graphics/color_contrast.h"
 #include "graphics/pixel_luminance.h"
 #include "graphics/album_glow.h"
 #include "util/dominant_color.h"
 
-#include "dock_pet.h"
 #include "fluent_theme.h"
 #include "fluent_dialog_surface.h"
 #include "graphics/composition_renderer.h"
@@ -36,6 +37,7 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -50,32 +52,31 @@ using namespace media_popup_detail;
 using media_popup_paint::sourceLabel;
 
 namespace {
-using graphics::backdropLuminance;
-
 constexpr wchar_t kWndClassName[] = L"QQMusicLyricMediaPopup";
 constexpr UINT_PTR kShowTimer = 1;
 constexpr UINT_PTR kHideTimer = 2;
 constexpr UINT_PTR kCloseTimer = 3;
-constexpr UINT_PTR kScrollTimer = 4;
 constexpr UINT_PTR kEnterTimer = 5;
-constexpr UINT_PTR kVolumeTimer = 6;
 constexpr UINT_PTR kIdleQuickExpandTimer = 7;
 constexpr UINT_PTR kCategoryTimer = 8;
 constexpr UINT_PTR kCopyFeedbackTimer = 9;
 constexpr UINT_PTR kIdleSmoothScrollTimer = 10;
-constexpr UINT_PTR kAlbumGlowTimer = 11;
 constexpr UINT_PTR kSongOverlayTimer = 12;
 constexpr UINT_PTR kVolumePanelTimer = 13;
 constexpr UINT_PTR kLyricPanelTimer = 14;
 constexpr UINT_PTR kLyricFollowTimer = 16;
 constexpr UINT_PTR kBackdropTimer = 15;
 constexpr UINT kBackdropRefreshMs = 200;
+constexpr UINT_PTR kDeviceIdleTimer = 17;
 // 歌词面板与音量面板滚动的帧消息：由高精度定时器按显示器刷新率投递，只在滚动动画期间运行。
+// 媒体卡片统一帧消息：由 FrameScheduler（Win11 合成器时钟 / 高精度等待定时器）投递，
+// 承载面板滚动、音量滑块过渡、长文本跑马灯与动态凝光，只在至少一个动画活跃时运行。
 constexpr UINT kPanelScrollFrameMessage = WM_APP + 1;
 constexpr UINT kShowDelayMs = 100;
 constexpr UINT kHideDelayMs = 180;
 constexpr UINT kOpenAnimationMs = 180;
 constexpr UINT kCloseAnimationMs = 140;
+constexpr UINT kDeviceIdleMs = 5000;
 constexpr UINT kCopyFeedbackMs = 900;
 constexpr float kSongTransitionTravelDip = 24.0f;
 constexpr float kCategoryTransitionMs = 240.0f;
@@ -132,6 +133,7 @@ struct MediaPopup::Impl {
     bool anchorHover = false;
     bool popupHover = false;
     PopupVisibility visibility;
+    std::atomic<bool> onScreen{false}; // visibility 的跨线程只读结果，随显示与隐藏同步写入
     bool deferredRender = false;
     int presentationUpdateDepth = 0;
     bool presentationUpdatePending = false;
@@ -162,7 +164,8 @@ struct MediaPopup::Impl {
     bool sourceIconDirty = true;
     bool textDirty = true;
     bool scrollTimerRunning = false;
-    UINT scrollTimerInterval = 0; // kScrollTimer 当前实际间隔，用于按驱动目的切换帧率
+    bool scrollTimerHighFreq = false; // 内部内容过渡期或跑马灯运动期高刷，停顿期低频巡检
+    bool scrollAnyMoving = false;
     bool clientAnimations = true;
     bool songTransitionEnabled = true;
     SongTransitionStyle songTransitionStyle = SongTransitionStyle::Slide;
@@ -220,6 +223,8 @@ struct MediaPopup::Impl {
     bool volumeSliderOn = false;       // 展开目标状态
     float volumeSliderT = 0.0f;        // 当前展开进度 0-1（过渡动画）
     bool volumeSliderOpening = false;  // 过渡方向
+    bool volumeSliderAnimating = false;
+    uint64_t volumeSliderTickMs = 0;
     bool volumeDragging = false;
     bool hoverVolume = false;
     bool pressedVolume = false;
@@ -298,7 +303,9 @@ struct MediaPopup::Impl {
     bool idleIconsDirty = true;
     std::vector<Microsoft::WRL::ComPtr<ID2D1Bitmap>> idleIconBitmaps;
 
-    CompositionRenderer renderer{false};
+    // 媒体卡片在动态凝光等高频整面重绘场景下启用固定原点离屏暂存位图，
+    // 避免 IDCompositionSurface 图集偏移每帧变化引起非整数 DPI 下的文字抖动。
+    CompositionRenderer renderer{false, true};
     fluent::CompositedScrollView idleScrollView;
     struct PendingIdleScrollSync {
         enum class Action { None, Hide, Show } action = Action::None;
@@ -306,10 +313,7 @@ struct MediaPopup::Impl {
     };
     PendingIdleScrollSync pendingIdleScrollSync_;
     uint64_t deviceGeneration = 0;
-    DockPet pet{DockPet::WalkMirror::Disabled};
-    bool petVisible = true;
-    // 宠物显隐改变标题/歌手区宽度，媒体文字渐隐画刷需按新宽度重建。
-    bool mediaTextEdgeFadeDirty = false;
+    ULONGLONG deviceReleaseAt = 0;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushBackground;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushStroke;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushText;
@@ -328,9 +332,8 @@ struct MediaPopup::Impl {
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushTaskPriorityMedium;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushTaskPriorityLow;
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushTaskPriorityNone;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brushMediaTextEdgeFade;
-    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brushIdleTextEdgeFade;
-    Microsoft::WRL::ComPtr<ID2D1Layer> textEdgeFadeLayer;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brushTextEdgeFadeStart;
+    Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brushTextEdgeFadeEnd;
 
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtSource;
     Microsoft::WRL::ComPtr<IDWriteTextFormat> fmtTimeRight;
@@ -354,10 +357,17 @@ struct MediaPopup::Impl {
     float titleHeight = 0.0f;
     float artistWidth = 0.0f;
     float artistHeight = 0.0f;
-    float titleScrollOffset = 0.0f;
-    float artistScrollOffset = 0.0f;
-    float idleQuoteScrollOffset = 0.0f;
-    float idleQuoteSourceScrollOffset = 0.0f;
+    taskbar_detail::MarqueeState titleScroll;
+    taskbar_detail::MarqueeState artistScroll;
+    taskbar_detail::MarqueeState idleQuoteScroll;
+    taskbar_detail::MarqueeState idleQuoteSourceScroll;
+    Microsoft::WRL::ComPtr<IDWriteTextLayout> idleTaskTitleLayout;
+    float idleTaskTitleWidth = 0.0f;
+    float idleTaskTitleHeight = 0.0f;
+    taskbar_detail::MarqueeState idleTaskTitleScroll;
+    std::wstring idleTaskTitleId;
+    std::wstring idleTaskTitleText;
+    bool idleTaskScrollPrimed = false;
     ULONGLONG scrollTickMs = 0;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> coverBmp;
     Microsoft::WRL::ComPtr<ID2D1Bitmap> sourceIconBmp;
@@ -375,7 +385,6 @@ struct MediaPopup::Impl {
                  materialBackgroundActiveForPage(PopupPage::Idle)},
                 {cardFillForPage(PopupPage::Media), cardFillForPage(PopupPage::Idle)},
                 {idleIconBitmaps,
-                 pet,
                  brushStroke.Get(),
                  brushText.Get(),
                  brushSecondary.Get(),
@@ -393,9 +402,8 @@ struct MediaPopup::Impl {
                  brushTaskPriorityMedium.Get(),
                  brushTaskPriorityLow.Get(),
                  brushTaskPriorityNone.Get(),
-                 brushMediaTextEdgeFade.Get(),
-                 brushIdleTextEdgeFade.Get(),
-                 textEdgeFadeLayer.Get(),
+                 brushTextEdgeFadeStart.Get(),
+                 brushTextEdgeFadeEnd.Get(),
                  fmtSource.Get(),
                  fmtTimeRight.Get(),
                  fmtTitle.Get(),
@@ -416,10 +424,14 @@ struct MediaPopup::Impl {
                  coverLayer.Get(),
                  controlGeometry},
                 {categorySnapshot, media, positionMs, titleWidth, titleHeight, artistWidth,
-                 artistHeight, titleScrollOffset, artistScrollOffset},
+                 artistHeight, titleScroll.offset(), titleScroll.dualCopy(), artistScroll.offset(),
+                 artistScroll.dualCopy()},
                 {quickExpansion, idle, idleScrollOffset, idleScrollMax, idleQuickTab,
                  idleQuoteWidth, idleQuoteHeight, idleQuoteSourceWidth, idleQuoteSourceHeight,
-                 idleQuoteScrollOffset, idleQuoteSourceScrollOffset},
+                 idleQuoteScroll.offset(), idleQuoteScroll.dualCopy(),
+                 idleQuoteSourceScroll.offset(), idleQuoteSourceScroll.dualCopy(),
+                 idleTaskTitleLayout.Get(), idleTaskTitleWidth, idleTaskTitleHeight,
+                 idleTaskTitleScroll.offset(), idleTaskTitleScroll.dualCopy()},
                 {hoverButton, pressedButton, hoverCopy, pressedCopy, copySucceeded, hoverIdleApp,
                  pressedIdleApp,
                  hoverIdleTask, hoverIdleTaskCheckbox, pressedIdleTask, pressedIdleTaskCheckbox,
@@ -449,13 +461,27 @@ struct MediaPopup::Impl {
     }
 
     float popupContentHeightDip() const {
-        return idleMode ? kIdlePopupHeightDip : kPopupHeightDip;
+        if (!idleMode || playbackScene)
+            return kPopupHeightDip;
+        return IdlePageLayout::contentHeight(
+            idle, media_popup_paint::idleUnitHeight(idle, true, idle, idleQuoteLayout.Get(),
+                                                    idleQuoteHeight));
+    }
+
+    float popupContentWidthDip() const {
+        if (!idleMode || playbackScene)
+            return kPopupWidthDip;
+        return IdlePageLayout::contentWidth(idle, idleQuoteWidth, idleQuoteSourceWidth);
+    }
+
+    float cardWidthDip() const {
+        return cardWidthPx > 0 ? dip(cardWidthPx) : popupContentWidthDip();
     }
 
     float idleQuoteAreaWidth() const {
         // 复制按钮已经移到标题行，与返回按钮并排；正文可以使用完整宽度，
         // 文本滚动区域必须与实际绘制区域保持一致。
-        return std::max(1.0f, kPopupWidthDip - 40.0f);
+        return std::max(1.0f, cardWidthDip() - 40.0f);
     }
 
     float idleContentTransitionProgress() const {
@@ -558,12 +584,9 @@ struct MediaPopup::Impl {
         if (run == albumGlowTimerRunning)
             return;
         albumGlowTimerRunning = run;
-        if (run) {
+        if (run)
             albumGlow.advance(false);
-            SetTimer(hwnd, kAlbumGlowTimer, kScrollTimerMs, nullptr);
-        } else {
-            KillTimer(hwnd, kAlbumGlowTimer);
-        }
+        syncAnimationFrames();
     }
 
     void drawAlbumGlow(ID2D1DeviceContext* rt, const D2D1_ROUNDED_RECT& card) {
@@ -580,6 +603,8 @@ struct MediaPopup::Impl {
         (void)page;
         return followAlbumBackground && playbackScene && media.hasDominantColor;
     }
+
+    std::optional<bool> lastPreferDarkText;
 
     MediaPopupBackground activeBackgroundMode() const {
         return backgroundModeForPage(currentPage());
@@ -647,10 +672,25 @@ struct MediaPopup::Impl {
             brushSecondary->SetColor(p.textSecondary);
         if (brushDisabled)
             brushDisabled->SetColor(p.disabled);
+        if (brushAccent)
+            brushAccent->SetColor(p.accent);
+        if (brushAccentHover)
+            brushAccentHover->SetColor(p.accentHover);
+        if (brushTextOnAccent)
+            brushTextOnAccent->SetColor(p.textOnAccent);
     }
 
-    void applyTextContrastLuminance(float luminance) {
-        const bool useBlack = card_style::usesBlackText(luminance);
+    // 背景最终亮度已由各材质/纯色/凝光计算给出；这里统一做 APCA 滞后极性判定、
+    // 文字配色以及强调色/按钮图标对比度适配。
+    void applyTextContrastLuminance(float luminance, PopupPage page) {
+        const bool acrylic = card_style::isLiveBackdropMaterial(backgroundModeForPage(page));
+        const float spread =
+            acrylic ? std::clamp(backdrop.lastSpread(), 0.0f, 1.0f) : 0.0f;
+        const graphics::BackdropContrastContext ctx{luminance, spread, false,
+                                                    lastPreferDarkText};
+        const bool useBlack =
+            graphics::prefersDarkTextOnBackdrop(ctx.luminance, lastPreferDarkText);
+        lastPreferDarkText = useBlack;
         const D2D1_COLOR_F text = useBlack ? D2D1::ColorF(D2D1::ColorF::Black)
                                             : D2D1::ColorF(D2D1::ColorF::White);
         const D2D1_COLOR_F secondary =
@@ -665,6 +705,26 @@ struct MediaPopup::Impl {
             brushSecondary->SetColor(secondary);
         if (brushDisabled)
             brushDisabled->SetColor(disabled);
+
+        // 动态背景下同步约束强调色（进度条/主按钮）的 APCA 对比度，并按按钮底色选择黑/白图标。
+        const auto& p = fluent::palette(fluent::ThemeTarget::Window);
+        const COLORREF accentSeed = graphics::colorToRef(p.accent);
+        const D2D1_COLOR_F adaptedAccent = graphics::adaptColorForBackdrop(
+            accentSeed, ctx, graphics::ColorContrastRole::UiAccent, 1.0f);
+        graphics::Oklch hoverLch = graphics::oklabToOklch(graphics::srgbToOklab(adaptedAccent));
+        hoverLch.l = std::clamp(hoverLch.l + (useBlack ? -0.05f : 0.06f), 0.04f, 0.96f);
+        const D2D1_COLOR_F adaptedHover =
+            graphics::oklabToSrgbGamutMapped(graphics::oklchToOklab(hoverLch), 1.0f);
+        const bool darkOnAccent =
+            graphics::prefersDarkTextOnBackdrop(graphics::apcaLuminance(adaptedAccent));
+        if (brushAccent)
+            brushAccent->SetColor(adaptedAccent);
+        if (brushAccentHover)
+            brushAccentHover->SetColor(adaptedHover);
+        if (brushTextOnAccent) {
+            brushTextOnAccent->SetColor(darkOnAccent ? D2D1::ColorF(D2D1::ColorF::Black)
+                                                     : D2D1::ColorF(D2D1::ColorF::White));
+        }
     }
 
     // 所有卡片背景都支持自动黑白字：纯色按实际填充色、凝光按底色+专辑光斑、
@@ -697,7 +757,7 @@ struct MediaPopup::Impl {
                                        : deriveAlbumPalette(fluent::accentColor());
             luminance = card_style::albumGlowLuminance(palette, !dark);
         }
-        applyTextContrastLuminance(luminance);
+        applyTextContrastLuminance(luminance, page);
     }
 
     void applyTextContrast() { applyTextContrastForPage(currentPage()); }
@@ -804,17 +864,13 @@ struct MediaPopup::Impl {
         KillTimer(hwnd, kShowTimer);
         KillTimer(hwnd, kHideTimer);
         KillTimer(hwnd, kCloseTimer);
-        KillTimer(hwnd, kScrollTimer);
         KillTimer(hwnd, kEnterTimer);
-        KillTimer(hwnd, kVolumeTimer);
         KillTimer(hwnd, kIdleQuickExpandTimer);
         KillTimer(hwnd, kCategoryTimer);
         KillTimer(hwnd, kCopyFeedbackTimer);
-        KillTimer(hwnd, kAlbumGlowTimer);
         KillTimer(hwnd, kBackdropTimer);
         backdropTimerRunning = false;
         KillTimer(hwnd, kSongOverlayTimer);
-        stopPanelScrollFrames();
         KillTimer(hwnd, kLyricFollowTimer);
         if (lyricScrollStartMs != 0) {
             lyricScroll = lyricScrollTo;
@@ -824,6 +880,11 @@ struct MediaPopup::Impl {
         lyricManualScroll = false;
         albumGlowTimerRunning = false;
         scrollTimerRunning = false;
+        scrollTimerHighFreq = false;
+        scrollAnyMoving = false;
+        volumeSliderAnimating = false;
+        volumeSliderTickMs = 0;
+        stopPanelScrollFrames();
         visibility.finishOpen();
         deferredRender = false;
     }
@@ -874,10 +935,15 @@ struct MediaPopup::Impl {
         stopVolumePanelTransition();
         stopLyricPanelTransition();
         releaseVisualResources();
-        pet.discardDeviceResources();
         themeDirty = true;
         coverDirty = true;
         materialNeedsApply = true;
+    }
+
+    void cancelDeviceIdleRelease() {
+        if (hwnd)
+            KillTimer(hwnd, kDeviceIdleTimer);
+        deviceReleaseAt = 0;
     }
 
     void releaseDrawingResources(const wchar_t* failure = nullptr,
@@ -886,6 +952,7 @@ struct MediaPopup::Impl {
             runtime_log::writef(L"[media-popup][render-failure] reason=%ls line=%u generation=%llu",
                                 failure, static_cast<unsigned>(caller.line()), renderer.deviceGeneration());
         }
+        cancelDeviceIdleRelease();
         releaseDeviceResources();
         idleScrollView.discardDeviceResources();
         renderer.discard();
@@ -933,9 +1000,8 @@ struct MediaPopup::Impl {
         brushTaskPriorityMedium.Reset();
         brushTaskPriorityLow.Reset();
         brushTaskPriorityNone.Reset();
-        brushMediaTextEdgeFade.Reset();
-        brushIdleTextEdgeFade.Reset();
-        textEdgeFadeLayer.Reset();
+        brushTextEdgeFadeStart.Reset();
+        brushTextEdgeFadeEnd.Reset();
         backdrop.releaseDynamicBackground();
         albumGlow.discardDeviceResources();
         micaTexture.releaseDeviceResources();
@@ -969,8 +1035,15 @@ struct MediaPopup::Impl {
         idleQuoteHeight = 0.0f;
         idleQuoteSourceWidth = 0.0f;
         idleQuoteSourceHeight = 0.0f;
-        idleQuoteScrollOffset = 0.0f;
-        idleQuoteSourceScrollOffset = 0.0f;
+        idleQuoteScroll.reset();
+        idleQuoteSourceScroll.reset();
+        idleTaskTitleLayout.Reset();
+        idleTaskTitleWidth = 0.0f;
+        idleTaskTitleHeight = 0.0f;
+        idleTaskTitleScroll.reset();
+        idleTaskTitleId.clear();
+        idleTaskTitleText.clear();
+        idleTaskScrollPrimed = false;
         textDirty = true;
         idleTextDirty = true;
         coverClip.Reset();
@@ -986,16 +1059,19 @@ struct MediaPopup::Impl {
         renderer.releaseAll();
     }
 
-    // 后端切换后重建设备链：隐藏时释放仍持有的设备，退场中直接隐藏；
+    // 后端切换后重建设备链：隐藏时释放仍持有的设备（含闲置计时器保留的设备），退场中直接隐藏；
     // 入场中先结束入场再重绘，避免剩余入场时间内卡片空白。
     void resetRenderDevice() {
         if (!visibility.visible()) {
-            if (deviceGeneration != 0)
+            if (deviceReleaseAt != 0 || deviceGeneration != 0) {
                 releaseDrawingResources();
+                runtime_log::writef(L"[ui][media-popup] device released for backend switch");
+            }
             return;
         }
         if (visibility.closing()) {
             hideImmediate();
+            releaseDrawingResources();
             return;
         }
         const bool wasOpening = visibility.opening();
@@ -1092,12 +1168,6 @@ struct MediaPopup::Impl {
         }
         if (FAILED(fmtTimeRight->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_TRAILING))) {
             releaseDrawingResources(L"time-alignment-failed");
-            return false;
-        }
-
-        if (!backdrop.createGeometryAndLayer(renderer.d2d(), rt, kPopupWidthDip, popupHeightDip(),
-                                             kPopupCornerDip)) {
-            releaseDrawingResources(L"backdrop-geometry-failed");
             return false;
         }
 
@@ -1198,43 +1268,29 @@ struct MediaPopup::Impl {
             }
         }
 
-        // 歌曲标题、艺术家和每日一言滚动时，左右各 8 DIP 逐渐淡出；
-        // 使用图层透明度遮罩，不会用固定颜色覆盖卡片材质背景。两类文本的区域宽度不同，
-        // 因此分别创建渐变画刷，避免每日一言使用歌曲信息的渐变比例。
-        auto createTextEdgeFade = [&](float left, float right,
-                                      Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush>& out) {
-            out.Reset();
-            const float textAreaWidth = std::max(1.0f, right - left);
-            const float fadeStop = std::min(0.5f, kPopupTextEdgeFadeDip / textAreaWidth);
-            const D2D1_GRADIENT_STOP fadeStops[] = {
-                {0.0f, D2D1::ColorF(D2D1::ColorF::White, 0.0f)},
-                {fadeStop, D2D1::ColorF(D2D1::ColorF::White, 1.0f)},
-                {1.0f - fadeStop, D2D1::ColorF(D2D1::ColorF::White, 1.0f)},
-                {1.0f, D2D1::ColorF(D2D1::ColorF::White, 0.0f)},
-            };
+        // 通用左右单侧 5 点 S 曲线不透明度渐隐画刷；绘制时原地更新起止点以适配任意文本框宽度。
+        auto ensureEdgeFadeBrush = [&](const auto& stopSpec,
+                                       Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush>& out) {
+            if (out)
+                return true;
+            D2D1_GRADIENT_STOP stops[5];
+            for (size_t i = 0; i < stopSpec.size(); ++i) {
+                stops[i] = {stopSpec[i].position,
+                            D2D1::ColorF(D2D1::ColorF::White, stopSpec[i].alpha)};
+            }
             Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> collection;
-            if (FAILED(rt->CreateGradientStopCollection(fadeStops, _countof(fadeStops),
-                                                        &collection)) ||
+            if (FAILED(rt->CreateGradientStopCollection(stops, _countof(stops), &collection)) ||
                 !collection)
                 return false;
-            const auto gradient = D2D1::LinearGradientBrushProperties(
-                D2D1::Point2F(left, 0.0f), D2D1::Point2F(right, 0.0f));
-            const HRESULT hr = rt->CreateLinearGradientBrush(gradient, collection.Get(),
-                                                             out.GetAddressOf());
-            return SUCCEEDED(hr) && out;
+            const auto gradient = D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f),
+                                                                      D2D1::Point2F(1.0f, 0.0f));
+            return SUCCEEDED(rt->CreateLinearGradientBrush(gradient, collection.Get(),
+                                                           out.GetAddressOf())) &&
+                   out;
         };
-        const bool createMediaFade = needsMedia && (createMedia || mediaTextEdgeFadeDirty);
-        const bool mediaFadeReady = createMediaFade && createTextEdgeFade(
-            kPopupTextLeftDip, kPopupWidthDip - mediaTextRightReserveDip(petVisible),
-            brushMediaTextEdgeFade);
-        if (createMediaFade)
-            mediaTextEdgeFadeDirty = false;
-        const bool idleFadeReady = createIdle && createTextEdgeFade(
-            20.0f, kPopupWidthDip - 20.0f, brushIdleTextEdgeFade);
-        if ((mediaFadeReady || idleFadeReady) && !textEdgeFadeLayer &&
-            FAILED(rt->CreateLayer(&textEdgeFadeLayer))) {
-            brushMediaTextEdgeFade.Reset();
-            brushIdleTextEdgeFade.Reset();
+        if (createMedia || createIdle) {
+            ensureEdgeFadeBrush(taskbar_detail::kEdgeFadeStopsStart, brushTextEdgeFadeStart);
+            ensureEdgeFadeBrush(taskbar_detail::kEdgeFadeStopsEnd, brushTextEdgeFadeEnd);
         }
 
         return true;
@@ -1260,10 +1316,12 @@ struct MediaPopup::Impl {
         SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, &animations, 0);
         clientAnimations = animations != FALSE;
         if (!clientAnimations) {
-            titleScrollOffset = 0.0f;
-            artistScrollOffset = 0.0f;
-            idleQuoteScrollOffset = 0.0f;
-            idleQuoteSourceScrollOffset = 0.0f;
+            titleScroll.reset();
+            artistScroll.reset();
+            idleQuoteScroll.reset();
+            idleQuoteSourceScroll.reset();
+            idleTaskTitleScroll.reset();
+            scrollAnyMoving = false;
             scrollTickMs = 0;
             stopCategoryTransition();
             categoryHoverEnvelopeActive = false;
@@ -1293,7 +1351,7 @@ struct MediaPopup::Impl {
             renderer.dwrite(), media.title, fmtTitle.Get(), 40.0f,
             titleLayout.ReleaseAndGetAddressOf(), titleWidth, titleHeight);
         media_popup_paint::createMeasuredTextLayout(
-            renderer.dwrite(), media.artist, fmtArtist.Get(), 40.0f,
+            renderer.dwrite(), mediaArtistAlbumText(media), fmtArtist.Get(), 40.0f,
             artistLayout.ReleaseAndGetAddressOf(), artistWidth, artistHeight);
     }
 
@@ -1358,95 +1416,165 @@ struct MediaPopup::Impl {
 
 
     float textAreaWidth(float popupWidth) const {
-        return std::max(1.0f,
-                        popupWidth - kPopupTextLeftDip - mediaTextRightReserveDip(petVisible));
+        return std::max(1.0f, popupWidth - kPopupTextLeftDip - kPopupTextRightPaddingDip);
     }
 
-    // 宠物状态由媒体快照驱动，弹窗隐藏期间也保持同步，暂停计时与 Dock 一致。
-    void syncPetMode(bool trackChanged) {
-        const ULONGLONG now = GetTickCount64();
-        const DockPetMode mode = !available || !petVisible ? DockPetMode::Hidden
-                                 : media.playing           ? DockPetMode::Listening
-                                                           : DockPetMode::Paused;
-        pet.setMode(mode, now);
-        if (trackChanged && mode == DockPetMode::Listening)
-            pet.hop(now);
+    float idleTaskDueWidth() const {
+        if (hoverIdleTask < 0 ||
+            static_cast<size_t>(hoverIdleTask) >= idle.todayTasks.size() || !renderer.dwrite() ||
+            !fmtTimeRight)
+            return 0.0f;
+        const std::wstring& due = idle.todayTasks[static_cast<size_t>(hoverIdleTask)].dueText;
+        if (due.empty())
+            return 0.0f;
+        IDWriteTextLayout* layout = nullptr;
+        float width = 0.0f;
+        float height = 0.0f;
+        if (!media_popup_paint::createMeasuredTextLayout(renderer.dwrite(), due, fmtTimeRight.Get(),
+                                                         kIdleTaskRowHeightDip, &layout, width,
+                                                         height))
+            return 0.0f;
+        layout->Release();
+        return width + kIdleTaskDueSlackDip;
+    }
+
+    float idleTaskTitleAreaWidth() const {
+        if (idleListRect.right <= idleListRect.left)
+            return 0.0f;
+        const float dueWidth = idleTaskDueWidth();
+        const float dueReserve = dueWidth > 0.0f ? dueWidth + 16.0f : 8.0f;
+        return std::max(1.0f, (idleListRect.right - dueReserve) - (idleListRect.left + 38.0f));
+    }
+
+    void refreshIdleTaskTitleLayout() {
+        std::wstring title;
+        std::wstring id;
+        if (hoverIdleTask >= 0 &&
+            static_cast<size_t>(hoverIdleTask) < idle.todayTasks.size()) {
+            const auto& task = idle.todayTasks[static_cast<size_t>(hoverIdleTask)];
+            title = task.title;
+            id = task.id;
+        }
+        // 同一条任务只是被再次同步时，保留已经滚过的位置，避免标题跳回开头。
+        const bool keepProgress = !id.empty() && id == idleTaskTitleId && title == idleTaskTitleText;
+        const auto keptScroll = idleTaskTitleScroll;
+        const bool keptPrimed = idleTaskScrollPrimed;
+        idleTaskTitleLayout.Reset();
+        idleTaskTitleWidth = 0.0f;
+        idleTaskTitleHeight = 0.0f;
+        if (keepProgress)
+            idleTaskTitleScroll = keptScroll;
+        else
+            idleTaskTitleScroll.reset();
+        idleTaskScrollPrimed = keepProgress && keptPrimed;
+        idleTaskTitleId = id;
+        idleTaskTitleText = title;
+        if (title.empty() || !renderer.dwrite() || !fmtSource)
+            return;
+        media_popup_paint::createMeasuredTextLayout(
+            renderer.dwrite(), title, fmtSource.Get(), kIdleTaskRowHeightDip - 6.0f,
+            idleTaskTitleLayout.ReleaseAndGetAddressOf(), idleTaskTitleWidth, idleTaskTitleHeight);
     }
 
     void updateScrollTimer(float areaWidth) {
         const float idleAreaWidth = idleQuoteAreaWidth();
         const bool idleQuoteOverflow = idleQuoteWidth > idleAreaWidth;
         const bool idleSourceOverflow = idleQuoteSourceWidth > idleAreaWidth;
-        const bool idleOverflow = idleQuoteOverflow || idleSourceOverflow;
+        const bool idleTaskOverflow =
+            hoverIdleTask >= 0 && idleTaskTitleWidth > idleTaskTitleAreaWidth();
+        const bool idleOverflow = idleQuoteOverflow || idleSourceOverflow || idleTaskOverflow;
         const bool mediaOverflow = titleWidth > areaWidth || artistWidth > areaWidth;
         const bool transitionDriving = idleContentTransition.active;
         const bool textDriving = transitionDriving || (idleMode && idleOverflow) ||
                                  (!idleMode && available && media.playing && mediaOverflow);
-        const bool petDriving = !idleMode && available && pet.animating();
         const bool shouldRun = visibility.visible() && !visibility.animating() && enabled &&
-                               clientAnimations && (textDriving || petDriving);
+                               clientAnimations && textDriving;
         if (shouldRun) {
-            // 短转场由这个定时器逐帧驱动，需要 60fps 级别才平滑；
-            // 纯文本跑马灯保持 32ms 即可。驱动目的变化时按新间隔重建定时器。
-            // （卡片 ⇄ 空闲面板的互切转场由 DComp 合成层执行，不走这里。）
-            const UINT interval = transitionDriving ? kTransitionFrameMs : kScrollTimerMs;
-            if (!scrollTimerRunning || scrollTimerInterval != interval) {
-                if (scrollTimerRunning)
-                    KillTimer(hwnd, kScrollTimer);
+            if (!scrollTimerRunning)
                 scrollTickMs = GetTickCount64();
-                SetTimer(hwnd, kScrollTimer, interval, nullptr);
-                scrollTimerRunning = true;
-                scrollTimerInterval = interval;
-            }
-            if (textDriving)
-                return;
+            scrollTimerRunning = true;
+            scrollTimerHighFreq = transitionDriving || scrollAnyMoving;
+            syncAnimationFrames();
+            return;
         } else if (scrollTimerRunning) {
-            KillTimer(hwnd, kScrollTimer);
             scrollTimerRunning = false;
-            scrollTimerInterval = 0;
+            scrollTimerHighFreq = false;
+            scrollAnyMoving = false;
+            syncAnimationFrames();
         }
         if (!idleMode || !idleOverflow || !clientAnimations)
-            idleQuoteScrollOffset = 0.0f;
+            idleQuoteScroll.reset();
         if (!idleMode || !idleOverflow || !clientAnimations)
-            idleQuoteSourceScrollOffset = 0.0f;
+            idleQuoteSourceScroll.reset();
+        if (!clientAnimations || hoverIdleTask < 0 ||
+            idleTaskTitleWidth <= idleTaskTitleAreaWidth())
+            idleTaskTitleScroll.reset();
         if (idleMode || !mediaOverflow || !clientAnimations || !media.playing) {
-            titleScrollOffset = 0.0f;
-            artistScrollOffset = 0.0f;
+            titleScroll.reset();
+            artistScroll.reset();
         }
     }
 
-    void advanceTextScroll() {
+    struct ScrollStep {
+        bool anyMoved = false;
+        bool anyMoving = false;
+        bool quoteMoved = false;
+        bool taskMoved = false;
+    };
+
+    ScrollStep advanceTextScroll() {
+        ScrollStep result;
         const ULONGLONG now = GetTickCount64();
         if (scrollTickMs == 0) {
             scrollTickMs = now;
-            return;
+            return result;
         }
         const float dt = static_cast<float>(now - scrollTickMs) / 1000.0f;
         scrollTickMs = now;
         const bool scrollingIdleQuote = idleMode;
         if (!clientAnimations || (!scrollingIdleQuote && !media.playing))
-            return;
+            return result;
 
         const float mediaAreaWidth = textAreaWidth(kPopupWidthDip);
         const float idleAreaWidth = idleQuoteAreaWidth();
-        auto marquee = [&](float textWidth, float areaWidth, float& offset) {
-            if (textWidth <= areaWidth) {
-                offset = 0.0f;
-                return;
-            }
-            const float loopWidth = textWidth + kPopupTextPaddingDip * 2.0f;
-            offset = std::fmod(offset + kPopupInfoScrollSpeed * std::max(dt, 0.0f),
-                               loopWidth);
-            if (offset < 0.0f)
-                offset += loopWidth;
-        };
+        taskbar_detail::MarqueeConfig infoCfg;
+        infoCfg.speed = kPopupInfoScrollSpeed;
+        infoCfg.returnSpeedScale = 1.35f;
+        infoCfg.holdStartSec = 1.4f;
+        infoCfg.holdEndSec = 1.1f;
+        infoCfg.rampSec = 0.5f;
+        infoCfg.loopGap = kPopupTextPaddingDip * 2.0f;
+        infoCfg.loopRatioThreshold = 2.5f;
+        infoCfg.mode = taskbar_detail::MarqueeMode::Auto;
+
+        taskbar_detail::MarqueeConfig taskCfg = infoCfg;
+        taskCfg.speed = kIdleTaskTitleScrollSpeed;
+        taskCfg.holdStartSec = 0.35f;
+        taskCfg.holdEndSec = 0.85f;
+        taskCfg.rampSec = 0.4f;
+
         if (scrollingIdleQuote) {
-            marquee(idleQuoteWidth, idleAreaWidth, idleQuoteScrollOffset);
-            marquee(idleQuoteSourceWidth, idleAreaWidth, idleQuoteSourceScrollOffset);
+            const auto quoteStep =
+                idleQuoteScroll.advance(idleQuoteWidth, idleAreaWidth, dt, true, infoCfg);
+            const auto sourceStep = idleQuoteSourceScroll.advance(
+                idleQuoteSourceWidth, idleAreaWidth, dt, true, infoCfg);
+            // 启动后的第一帧可能隔了一次较慢的整卡绘制。限制步长，避免标题突然跳一段。
+            const auto taskStep = idleTaskTitleScroll.advance(
+                idleTaskTitleWidth, idleTaskTitleAreaWidth(), std::min(dt, 0.02f),
+                hoverIdleTask >= 0, taskCfg);
+            result.quoteMoved = quoteStep.moved || sourceStep.moved;
+            result.taskMoved = taskStep.moved;
+            result.anyMoved = result.quoteMoved || result.taskMoved;
+            result.anyMoving = quoteStep.moving || sourceStep.moving || taskStep.moving;
         } else {
-            marquee(titleWidth, mediaAreaWidth, titleScrollOffset);
-            marquee(artistWidth, mediaAreaWidth, artistScrollOffset);
+            const auto titleStep =
+                titleScroll.advance(titleWidth, mediaAreaWidth, dt, true, infoCfg);
+            const auto artistStep =
+                artistScroll.advance(artistWidth, mediaAreaWidth, dt, true, infoCfg);
+            result.anyMoved = titleStep.moved || artistStep.moved;
+            result.anyMoving = titleStep.moving || artistStep.moving;
         }
+        return result;
     }
 
     void decodeCover() {
@@ -1620,6 +1748,12 @@ struct MediaPopup::Impl {
         if (!idleScrollView.animating())
             idleScrollView.setOffset(idleScrollOffset);
         idleScrollOffset = idleScrollView.offset();
+        paintIdleScrollView(sync.widthDip);
+    }
+
+    void paintIdleScrollView(float widthDip) {
+        const float offsetXDip = dip(cardOffsetXPx);
+        const float offsetYDip = dip(cardOffsetYPx);
         idleScrollView.paint([&](fluent::FluentDialogSurface::Painter& painter,
                                  const D2D1_RECT_F& bounds, float position) {
             auto* target = static_cast<ID2D1DeviceContext*>(painter.target());
@@ -1632,8 +1766,8 @@ struct MediaPopup::Impl {
                 bounds.right - offsetXDip, bounds.bottom - cardOriginDip - offsetYDip);
             const float previous = idleScrollOffset;
             idleScrollOffset = position;
-            media_popup_paint::drawIdleQuickListContent(pagePaintContext(), target, sync.widthDip,
-                                                        idle, &localBounds);
+            media_popup_paint::drawIdleQuickListContent(pagePaintContext(), target, widthDip, idle,
+                                                        &localBounds);
             idleScrollOffset = previous;
             target->SetTransform(saved);
         });
@@ -2210,41 +2344,63 @@ struct MediaPopup::Impl {
         startPanelScrollFrames();
     }
 
-    // 滚动节拍跟随卡片所在显示器的刷新率；读取失败时按 60Hz。
+    // 帧节拍跟随卡片所在显示器的真实刷新率；读取失败时按 60Hz。
     double panelScrollFrameInterval() {
         if (panelScrollFrameMs > 0.0)
             return panelScrollFrameMs;
-        panelScrollFrameMs = 1000.0 / 60.0;
-        MONITORINFOEXW info{};
-        info.cbSize = sizeof(info);
-        DEVMODEW mode{};
-        mode.dmSize = sizeof(mode);
-        if (hwnd &&
-            GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &info) &&
-            EnumDisplaySettingsW(info.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
-            (mode.dmFields & DM_DISPLAYFREQUENCY) && mode.dmDisplayFrequency >= 24)
-            panelScrollFrameMs = 1000.0 / static_cast<double>(mode.dmDisplayFrequency);
+        double hz = 60.0;
+        if (hwnd)
+            hz = taskbar_detail::queryDisplayRefreshHz(
+                MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST));
+        panelScrollFrameMs = 1000.0 / std::max(24.0, hz);
         return panelScrollFrameMs;
     }
 
-    void startPanelScrollFrames() {
-        if (!hwnd)
-            return;
-        if (panelScrollFramesRunning) {
-            panelScrollFrames.setInterval(panelScrollFrameInterval());
+    bool anyPanelScrollAnimating() const {
+        return lyricScrollStartMs != 0 || volumePanelScrollStartMs != 0;
+    }
+
+    void syncAnimationFrames() {
+        if (!hwnd || !visibility.visible() || visibility.animating()) {
+            stopPanelScrollFrames();
             return;
         }
-        panelScrollFramesRunning = panelScrollFrames.start(hwnd, kPanelScrollFrameMessage,
-                                                           panelScrollFrameInterval());
+        const bool panelScrolling = anyPanelScrollAnimating();
+        const bool highFreq =
+            panelScrolling || volumeSliderAnimating || (scrollTimerRunning && scrollTimerHighFreq);
+        const bool anyActive = highFreq || scrollTimerRunning || albumGlowTimerRunning;
+        if (!anyActive) {
+            stopPanelScrollFrames();
+            return;
+        }
+        const double targetMs =
+            highFreq ? panelScrollFrameInterval() : static_cast<double>(kScrollTimerMs);
+        if (panelScrollFramesRunning) {
+            panelScrollFrames.setSchedule(targetMs, true);
+            return;
+        }
+        panelScrollFramesRunning =
+            panelScrollFrames.start(hwnd, kPanelScrollFrameMessage, targetMs, true);
         if (!panelScrollFramesRunning) {
-            // 高精度定时器不可用时直接落到目标位置，不退回低精度动画。
+            // 帧调度器不可用时直接落到目标位置，不退回低精度动画。
             if (lyricScrollStartMs != 0) {
                 lyricScroll = lyricScrollTo;
                 lyricScrollStartMs = 0;
             }
             finishVolumePanelScroll();
+            if (volumeSliderAnimating) {
+                volumeSliderT = volumeSliderOpening ? 1.0f : 0.0f;
+                volumeSliderAnimating = false;
+                volumeSliderTickMs = 0;
+            }
+            scrollTimerRunning = false;
+            scrollTimerHighFreq = false;
+            scrollAnyMoving = false;
+            albumGlowTimerRunning = false;
         }
     }
+
+    void startPanelScrollFrames() { syncAnimationFrames(); }
 
     void stopPanelScrollFrames() {
         if (!panelScrollFramesRunning)
@@ -2257,11 +2413,8 @@ struct MediaPopup::Impl {
         }
     }
 
-    // 两个面板的滚动动画都结束后才停止帧调度。
-    void stopPanelScrollFramesIfIdle() {
-        if (lyricScrollStartMs == 0 && volumePanelScrollStartMs == 0)
-            stopPanelScrollFrames();
-    }
+    // 全部动画结束后停止统一帧调度。
+    void stopPanelScrollFramesIfIdle() { syncAnimationFrames(); }
 
     // 返回本帧滚动位置是否推进。
     bool advanceLyricScroll() {
@@ -2466,8 +2619,10 @@ struct MediaPopup::Impl {
             media_popup_paint::drawIdleQuoteText(
                 pagePaintContext(), rt, w, content, quoteHeight, snapshotQuoteLayout.Get(),
                 snapshotQuoteWidth, snapshotQuoteHeight, categorySnapshot.idleQuoteScrollOffset,
-                snapshotSourceLayout.Get(), snapshotSourceWidth, snapshotSourceHeight,
-                categorySnapshot.idleQuoteSourceScrollOffset);
+                categorySnapshot.idleQuoteScrollDualCopy, snapshotSourceLayout.Get(),
+                snapshotSourceWidth, snapshotSourceHeight,
+                categorySnapshot.idleQuoteSourceScrollOffset,
+                categorySnapshot.idleQuoteSourceScrollDualCopy);
             media_popup_paint::drawIdleCopyButton(pagePaintContext(), rt, w, content, false);
             rt->PopAxisAlignedClip();
         }
@@ -2571,12 +2726,22 @@ struct MediaPopup::Impl {
         D2D1_COLOR_F previousText{};
         D2D1_COLOR_F previousSecondary{};
         D2D1_COLOR_F previousDisabled{};
+        D2D1_COLOR_F previousAccent{};
+        D2D1_COLOR_F previousAccentHover{};
+        D2D1_COLOR_F previousTextOnAccent{};
         if (brushText)
             previousText = brushText->GetColor();
         if (brushSecondary)
             previousSecondary = brushSecondary->GetColor();
         if (brushDisabled)
             previousDisabled = brushDisabled->GetColor();
+        if (brushAccent)
+            previousAccent = brushAccent->GetColor();
+        if (brushAccentHover)
+            previousAccentHover = brushAccentHover->GetColor();
+        if (brushTextOnAccent)
+            previousTextOnAccent = brushTextOnAccent->GetColor();
+        const auto previousPreferDark = lastPreferDarkText;
 
         applyTextContrastForPage(page);
 
@@ -2595,6 +2760,13 @@ struct MediaPopup::Impl {
             brushSecondary->SetColor(previousSecondary);
         if (brushDisabled)
             brushDisabled->SetColor(previousDisabled);
+        if (brushAccent)
+            brushAccent->SetColor(previousAccent);
+        if (brushAccentHover)
+            brushAccentHover->SetColor(previousAccentHover);
+        if (brushTextOnAccent)
+            brushTextOnAccent->SetColor(previousTextOnAccent);
+        lastPreferDarkText = previousPreferDark;
     }
 
     void drawCategoryContent(ID2D1DeviceContext* rt, float w, float cardH) {
@@ -3051,6 +3223,16 @@ struct MediaPopup::Impl {
             (categoryTransition.active() && categorySnapshot.from == PopupPage::Idle);
         if (!createPageResources(needsMedia, needsIdle))
             return false;
+        // 空闲卡片尺寸取决于文字量测结果，必须在抓取背景和绘制之前确定。
+        if (idleMode)
+            buildIdleTextLayout();
+        if (syncCardSize())
+            return render();
+        if (!backdrop.ensureGeometryAndLayer(renderer.d2d(), renderer.renderTarget(),
+                                             cardWidthDip(), popupHeightDip(), kPopupCornerDip)) {
+            releaseDrawingResources(L"backdrop-geometry-failed");
+            return false;
+        }
         const auto resourcesReady = runtime_log::uiTimeMs();
         const bool categoryTransitionNeedsBackdrop =
             categoryTransition.active() &&
@@ -3070,11 +3252,8 @@ struct MediaPopup::Impl {
             if (sourceIconDirty)
                 decodeSourceIcon();
         }
-        if (needsIdle) {
-            if (idleMode)
-                buildIdleTextLayout();
+        if (needsIdle)
             decodeIdleIcons();
-        }
         const auto contentReady = runtime_log::uiTimeMs();
 
         const float w = dip(pxW);
@@ -3082,7 +3261,7 @@ struct MediaPopup::Impl {
         const float infoW = textAreaWidth(w);
         updateScrollTimer(infoW);
         mediaLayout_ = media_popup_detail::mediaPageLayout(
-            w, cardOriginDip, media.durationMs > 0, !media.artist.empty(), petVisible);
+            w, cardOriginDip, media.durationMs > 0, !mediaArtistAlbumText(media).empty());
 
         // 页面互切：把固定圆角底板、两页内容和横向位移动画一次性提交到
         // DComp。主表面保留上一张完整卡片，切换期间不再重绘。
@@ -3183,6 +3362,12 @@ struct MediaPopup::Impl {
             return render();
         if (showIdleScrollView)
             idleScrollView.setVisible(true);
+        // 悬停开始滚动的这一帧已经画完。从这里重新计时，下一帧只走正常步长。
+        if (scrollTimerRunning && hoverIdleTask >= 0 &&
+            idleTaskTitleWidth > idleTaskTitleAreaWidth()) {
+            idleTaskScrollPrimed = true;
+            scrollTickMs = GetTickCount64();
+        }
         updateAlbumGlowTimer();
         const auto renderPresented = runtime_log::uiTimeMs();
         if (renderPresented - renderStarted >= 24) {
@@ -3278,6 +3463,36 @@ struct MediaPopup::Impl {
         }
     }
 
+    int targetCardHeightPx() const {
+        return static_cast<int>(std::lround(popupHeightDip() * scale()));
+    }
+
+    int targetCardWidthPx() const {
+        return static_cast<int>(std::lround(popupContentWidthDip() * scale()));
+    }
+
+    // 卡片尺寸随内容或播放会话变化时重新定位，返回 true 表示尺寸已变，需要按新尺寸重画。
+    // 合成层转场按固定卡片尺寸制作，尺寸不同时撤掉转场，直接切换到新内容。
+    bool syncCardSize() {
+        const int previousWidth = cardWidthPx;
+        const int previousHeight = cardHeightPx;
+        if (targetCardWidthPx() == previousWidth && targetCardHeightPx() == previousHeight)
+            return false;
+        const RECT previousRect = popupCardScreenRect();
+        stopCategoryTransition();
+        stopQuickExpandTransition();
+        reposition();
+        if (cardWidthPx == previousWidth && cardHeightPx == previousHeight)
+            return false;
+        // 卡片变小后鼠标可能落在原来的范围内，沿用翻页时的连续悬浮判定，避免立即收起。
+        if (visibility.visible() && !visibility.animating()) {
+            categoryHoverEnvelope = mergeScreenRects(previousRect, popupCardScreenRect());
+            categoryHoverEnvelopeActive = true;
+            refreshPopupHoverAfterTransition();
+        }
+        return true;
+    }
+
     void reposition() {
         // 卡片可能换到刷新率不同的显示器，下次滚动重新读取帧间隔。
         panelScrollFrameMs = 0.0;
@@ -3290,8 +3505,8 @@ struct MediaPopup::Impl {
         if (dpi == 0)
             dpi = GetDpiForSystem();
         const float s = scale();
-        const int popupW = static_cast<int>(std::lround(kPopupWidthDip * s));
-        const int popupH = static_cast<int>(std::lround(popupHeightDip() * s));
+        const int popupW = targetCardWidthPx();
+        const int popupH = targetCardHeightPx();
         const int padding = shadowPaddingPx();
         const int gap = static_cast<int>(std::lround(kPopupGapDip * s));
         // 卡片与工作区四边保留安全边距，避免贴屏幕边缘或任务栏。
@@ -3540,6 +3755,7 @@ struct MediaPopup::Impl {
         pressedIdleQuickExpand = false;
         hoverIdleTask = -1;
         hoverIdleTaskCheckbox = -1;
+        refreshIdleTaskTitleLayout();
         pressedIdleTask = -1;
         pressedIdleTaskCheckbox = -1;
         idleQuickExpandRect = {};
@@ -3584,17 +3800,22 @@ struct MediaPopup::Impl {
             categorySnapshot.idle =
                 idleContentTransition.active ? idleContentTransition.from : idle;
             categorySnapshot.media = media;
-            categorySnapshot.titleScrollOffset = titleScrollOffset;
-            categorySnapshot.artistScrollOffset = artistScrollOffset;
-            categorySnapshot.idleQuoteScrollOffset = idleQuoteScrollOffset;
-            categorySnapshot.idleQuoteSourceScrollOffset = idleQuoteSourceScrollOffset;
+            categorySnapshot.titleScrollOffset = titleScroll.offset();
+            categorySnapshot.titleScrollDualCopy = titleScroll.dualCopy();
+            categorySnapshot.artistScrollOffset = artistScroll.offset();
+            categorySnapshot.artistScrollDualCopy = artistScroll.dualCopy();
+            categorySnapshot.idleQuoteScrollOffset = idleQuoteScroll.offset();
+            categorySnapshot.idleQuoteScrollDualCopy = idleQuoteScroll.dualCopy();
+            categorySnapshot.idleQuoteSourceScrollOffset = idleQuoteSourceScroll.offset();
+            categorySnapshot.idleQuoteSourceScrollDualCopy = idleQuoteSourceScroll.dualCopy();
             categorySnapshot.idleScrollOffset = idleScrollOffset;
             categorySnapshot.direction = categoryDirection(from, target);
         }
         idleContentTransition.active = false;
         idleScrollOffset = 0.0f;
-        idleQuoteScrollOffset = 0.0f;
-        idleQuoteSourceScrollOffset = 0.0f;
+        idleQuoteScroll.reset();
+        idleQuoteSourceScroll.reset();
+        scrollAnyMoving = false;
         scrollTickMs = 0;
         // 类别转场优先于歌曲横向转场；后续完整帧仍会按最新歌曲状态继续更新。
         songTransitionPending = false;
@@ -3604,8 +3825,8 @@ struct MediaPopup::Impl {
         resetPageInteractionState();
         idleMode = target != PopupPage::Media;
         resetRootVisual();
-        // 两个页面的外层尺寸已经统一；切换时保持 HWND 的位置和大小，
-        // 避免 SetWindowPos 在内容转场之外再触发一次窗口级重绘。
+        // 播放中两个页面的外层尺寸相同，切换时保持 HWND 的位置和大小；
+        // 播放会话开始或结束使尺寸变化时，由 render() 中的 syncCardSize 重新定位。
         if (categoryTransition.active() && hasFromCardRect) {
             categoryHoverEnvelope = mergeScreenRects(fromCardRect, popupCardScreenRect());
             categoryHoverEnvelopeActive = true;
@@ -3712,9 +3933,10 @@ struct MediaPopup::Impl {
                                  (kIdleTaskRowHeightDip + kIdleTaskRowGapDip) -
                              idleScrollOffset;
         // 可点击区域比视觉复选框稍大，降低精确点击成本，但仍限制在任务行左侧。
+        const float checkboxTop = rowTop + (kIdleTaskRowHeightDip - 14.0f) * 0.5f;
         const D2D1_RECT_F checkboxHit =
-            D2D1::RectF(idleListRect.left + 6.0f, rowTop + 3.0f,
-                        idleListRect.left + 32.0f, rowTop + 25.0f);
+            D2D1::RectF(idleListRect.left + 6.0f, checkboxTop - 4.0f,
+                        idleListRect.left + 32.0f, checkboxTop + 18.0f);
         return contains(checkboxHit, x, localY) ? rowIndex : -1;
     }
 
@@ -3789,11 +4011,16 @@ struct MediaPopup::Impl {
         volumeSliderOn = !volumeSliderOn;
         if (!clientAnimations) {
             volumeSliderT = volumeSliderOn ? 1.0f : 0.0f;
+            volumeSliderAnimating = false;
+            volumeSliderTickMs = 0;
+            syncAnimationFrames();
             renderOrDefer();
             return;
         }
         volumeSliderOpening = volumeSliderOn;
-        SetTimer(hwnd, kVolumeTimer, 16, nullptr);
+        volumeSliderAnimating = true;
+        volumeSliderTickMs = runtime_log::uiTimeMs();
+        syncAnimationFrames();
     }
 
     void toggleIdleQuickExpand() {
@@ -3820,17 +4047,27 @@ struct MediaPopup::Impl {
         render();
     }
 
-    void advanceVolumeSlider() {
-        const float step = 16.0f / kVolumeSliderMs;
+    bool advanceVolumeSlider() {
+        if (!volumeSliderAnimating)
+            return false;
+        const uint64_t now = runtime_log::uiTimeMs();
+        const float dtMs =
+            volumeSliderTickMs != 0 && now > volumeSliderTickMs
+                ? std::min(64.0f, static_cast<float>(now - volumeSliderTickMs))
+                : static_cast<float>(kTransitionFrameMs);
+        volumeSliderTickMs = now;
+        const float step = dtMs / kVolumeSliderMs;
         volumeSliderT += volumeSliderOpening ? step : -step;
         if (volumeSliderT >= 1.0f) {
             volumeSliderT = 1.0f;
-            KillTimer(hwnd, kVolumeTimer);
+            volumeSliderAnimating = false;
+            volumeSliderTickMs = 0;
         } else if (volumeSliderT <= 0.0f) {
             volumeSliderT = 0.0f;
-            KillTimer(hwnd, kVolumeTimer);
+            volumeSliderAnimating = false;
+            volumeSliderTickMs = 0;
         }
-        renderOrDefer();
+        return true;
     }
 
     bool hitSource(float x, float y) const {
@@ -3933,6 +4170,7 @@ struct MediaPopup::Impl {
         if (!hwnd || !enabled || !available)
             return;
         suppressCloseReopen = false;
+        cancelDeviceIdleRelease();
         const auto showStarted = runtime_log::uiTimeMs();
         const bool wasVisible = visibility.visible();
         if (visibility.closing()) {
@@ -3963,16 +4201,18 @@ struct MediaPopup::Impl {
         KillTimer(hwnd, kShowTimer);
         KillTimer(hwnd, kHideTimer);
         KillTimer(hwnd, kCloseTimer);
-        KillTimer(hwnd, kScrollTimer);
         KillTimer(hwnd, kEnterTimer);
-        KillTimer(hwnd, kVolumeTimer);
         KillTimer(hwnd, kVolumePanelTimer);
         KillTimer(hwnd, kIdleQuickExpandTimer);
-        KillTimer(hwnd, kAlbumGlowTimer);
         KillTimer(hwnd, kBackdropTimer);
         albumGlowTimerRunning = false;
         backdropTimerRunning = false;
         scrollTimerRunning = false;
+        scrollTimerHighFreq = false;
+        scrollAnyMoving = false;
+        volumeSliderAnimating = false;
+        volumeSliderTickMs = 0;
+        stopPanelScrollFrames();
         deferredRender = false;
         visibility.beginOpen();
         reposition();
@@ -4007,6 +4247,7 @@ struct MediaPopup::Impl {
         renderer.commit();
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         visibility.markVisible();
+        onScreen = true;
         updateBackdropTimer();
         runtime_log::writef(L"[action][media-popup] shown trigger=%s",
                             opensOnHover() ? L"hover" : L"click");
@@ -4033,15 +4274,17 @@ struct MediaPopup::Impl {
         idleScrollView.setVisible(false);
         KillTimer(hwnd, kHideTimer);
         KillTimer(hwnd, kEnterTimer);
-        KillTimer(hwnd, kScrollTimer);
-        KillTimer(hwnd, kVolumeTimer);
         KillTimer(hwnd, kVolumePanelTimer);
         KillTimer(hwnd, kIdleQuickExpandTimer);
-        KillTimer(hwnd, kAlbumGlowTimer);
         KillTimer(hwnd, kBackdropTimer);
         albumGlowTimerRunning = false;
         backdropTimerRunning = false;
         scrollTimerRunning = false;
+        scrollTimerHighFreq = false;
+        scrollAnyMoving = false;
+        volumeSliderAnimating = false;
+        volumeSliderTickMs = 0;
+        stopPanelScrollFrames();
         deferredRender = false;
         visibility.beginClose();
         if (!render()) {
@@ -4119,6 +4362,7 @@ struct MediaPopup::Impl {
 
     void hideImmediate() {
         hasUnifiedAnchorPoint = false;
+        const bool wasVisible = visibility.visible();
         idleScrollOffset = idleScrollView.offset();
         idleScrollView.stop();
         idleScrollView.setVisible(false);
@@ -4127,6 +4371,7 @@ struct MediaPopup::Impl {
         idlePanelManual = false;
         visibility.hide();
         suppressCloseReopen = false;
+        onScreen = false;
         stopCategoryTransition();
         stopQuickExpandTransition();
         stopVolumePanelTransition();
@@ -4162,10 +4407,23 @@ struct MediaPopup::Impl {
         killTimers();
         clearCaptureExclusionForHide();
         ShowWindow(hwnd, SW_HIDE);
-        resetRootVisual();
-        renderer.commit();
-        // 关闭动画已经结束；先隐藏窗口并撤除转场，再回收卡片专属资源。
-        releaseAll();
+        // 无可见画面时可能重复请求隐藏，不延后已经安排好的设备链空闲回收；
+        // 已经彻底释放过设备时也不再重复执行空释放与空提交。
+        if ((wasVisible || deviceGeneration != 0) && deviceReleaseAt == 0) {
+            resetRootVisual();
+            // 画面与合成表面立即回收；短时间连续开关复用设备链，闲置后再释放底层设备。
+            releaseDeviceResources();
+            idleScrollView.discardDeviceResources();
+            renderer.releaseWindowResources();
+            renderer.commit();
+        }
+        if (deviceGeneration != 0 && deviceReleaseAt == 0) {
+            deviceReleaseAt = GetTickCount64() + kDeviceIdleMs;
+            if (!SetTimer(hwnd, kDeviceIdleTimer, kDeviceIdleMs, nullptr)) {
+                deviceReleaseAt = 0;
+                releaseDrawingResources();
+            }
+        }
     }
 
     LRESULT handle(UINT msg, WPARAM wp, LPARAM lp) {
@@ -4176,21 +4434,69 @@ struct MediaPopup::Impl {
             panelScrollFrames.acknowledge();
             if (!panelScrollFramesRunning)
                 return 0;
-            // 开合动画或隐藏时直接落到目标位置；层转场期间等待撤层后继续推进。
+            // 开合动画或隐藏时直接落到目标位置并停止调度；层转场期间冻结视觉进度并同步基准。
             if (visibility.animating() || !visibility.visible()) {
                 if (lyricScrollStartMs != 0) {
                     lyricScroll = lyricScrollTo;
                     lyricScrollStartMs = 0;
                 }
                 finishVolumePanelScroll();
+                if (volumeSliderAnimating) {
+                    volumeSliderT = volumeSliderOpening ? 1.0f : 0.0f;
+                    volumeSliderAnimating = false;
+                    volumeSliderTickMs = 0;
+                }
+                scrollTimerRunning = false;
+                scrollTimerHighFreq = false;
+                scrollAnyMoving = false;
+                albumGlowTimerRunning = false;
                 stopPanelScrollFrames();
                 return 0;
             }
-            if (!layerTransitionActive()) {
-                const bool lyricAdvanced = advanceLyricScroll();
-                const bool volumeAdvanced = advanceVolumePanelScroll();
-                stopPanelScrollFramesIfIdle();
-                if (lyricAdvanced || volumeAdvanced)
+            if (layerTransitionActive()) {
+                if (scrollTimerRunning)
+                    scrollTickMs = GetTickCount64();
+                if (volumeSliderAnimating)
+                    volumeSliderTickMs = runtime_log::uiTimeMs();
+                if (albumGlowTimerRunning)
+                    albumGlow.advance(false);
+                return 0;
+            }
+            {
+                bool needsRender = false;
+                if (advanceLyricScroll())
+                    needsRender = true;
+                if (advanceVolumePanelScroll())
+                    needsRender = true;
+                if (advanceVolumeSlider())
+                    needsRender = true;
+                if (scrollTimerRunning) {
+                    const auto scrollStep = advanceTextScroll();
+                    scrollAnyMoving = scrollStep.anyMoving;
+                    scrollTimerHighFreq = idleContentTransition.active || scrollAnyMoving;
+                    const bool taskTitleScrolling =
+                        idleMode && hoverIdleTask >= 0 &&
+                        idleTaskTitleWidth > idleTaskTitleAreaWidth();
+                    if (scrollStep.anyMoved || idleContentTransition.active) {
+                        // 只有任务标题在滚时，列表层自己重画即可，避免整张卡片反复清屏造成闪烁。
+                        if (taskTitleScrolling && scrollStep.taskMoved && !scrollStep.quoteMoved &&
+                            !idleContentTransition.active && !layerTransitionActive() &&
+                            idleTaskScrollPrimed) {
+                            paintIdleScrollView(cardWidthDip());
+                        } else {
+                            // 第一次滚动先整卡提交一帧，让列表层和卡片在同一帧接上，避免闪一下。
+                            idleTaskScrollPrimed = taskTitleScrolling;
+                            needsRender = true;
+                        }
+                    }
+                }
+                if (albumGlowTimerRunning) {
+                    albumGlow.advance(albumGlowFlowing());
+                    needsRender = true;
+                    updateAlbumGlowTimer();
+                }
+                syncAnimationFrames();
+                if (needsRender)
                     renderOrDefer();
             }
             return 0;
@@ -4241,7 +4547,10 @@ struct MediaPopup::Impl {
                     quickExpand != hoverIdleQuickExpand || quickTab != hoverIdleQuickTab ||
                     hoverVolume) {
                     hoverIdleApp = idleApp;
-                    hoverIdleTask = idleTask;
+                    if (idleTask != hoverIdleTask) {
+                        hoverIdleTask = idleTask;
+                        refreshIdleTaskTitleLayout();
+                    }
                     hoverIdleTaskCheckbox = idleTaskCheckbox;
                     hoverPageArrow = arrow;
                     hoverCopy = copy;
@@ -4286,6 +4595,7 @@ struct MediaPopup::Impl {
             hoverIdleApp = -1;
             hoverIdleTask = -1;
             hoverIdleTaskCheckbox = -1;
+            refreshIdleTaskTitleLayout();
             hoverPageArrow = false;
             hoverCopy = false;
             hoverIdleQuickExpand = false;
@@ -4455,6 +4765,7 @@ struct MediaPopup::Impl {
                     hoverIdleApp = -1;
                     hoverIdleTask = -1;
                     hoverIdleTaskCheckbox = -1;
+                    refreshIdleTaskTitleLayout();
                     renderOrDefer();
                     return 0;
                 }
@@ -4687,7 +4998,7 @@ struct MediaPopup::Impl {
             ScreenToClient(hwnd, &point);
             const float x = clientDipX(point.x);
             const float y = clientDipY(point.y);
-            if (x < 0.0f || x > kPopupWidthDip || y < cardOriginDip ||
+            if (x < 0.0f || x > cardWidthDip() || y < cardOriginDip ||
                 y > cardOriginDip + popupHeightDip())
                 return HTTRANSPARENT;
             return HTCLIENT;
@@ -4695,7 +5006,13 @@ struct MediaPopup::Impl {
         case WM_TIMER:
             if (idleScrollView.tick(wp))
                 return 0;
-            if (wp == kShowTimer) {
+            if (wp == kDeviceIdleTimer) {
+                if (!visibility.visible() && deviceReleaseAt != 0 &&
+                    GetTickCount64() >= deviceReleaseAt) {
+                    releaseDrawingResources();
+                    runtime_log::writef(L"[ui][media-popup] idle device released");
+                }
+            } else if (wp == kShowTimer) {
                 KillTimer(hwnd, kShowTimer);
                 if (anchorHover && opensOnHover())
                     showPopup();
@@ -4747,28 +5064,6 @@ struct MediaPopup::Impl {
                     updateAlbumGlowTimer();
                     updateBackdropTimer();
                 }
-            } else if (wp == kScrollTimer) {
-                if (visibility.animating() || !visibility.visible())
-                    return 0;
-                // 层转场期间内容承载在静态合成层快照上，滚动偏移必须保持冻结；
-                // 否则收尾帧用推进后的偏移重绘，交接瞬间文字横向跳变。
-                // 冻结只停偏移、计时基准照常推进，避免收尾后第一帧把转场
-                // 时长一次性补进偏移造成二次跳动。
-                if (layerTransitionActive()) {
-                    scrollTickMs = GetTickCount64();
-                    return 0;
-                }
-                advanceTextScroll();
-                renderOrDefer();
-            } else if (wp == kVolumeTimer) {
-                if (visibility.animating() || !visibility.visible()) {
-                    KillTimer(hwnd, kVolumeTimer);
-                    return 0;
-                }
-                // 与文本滚动同理：层转场期间冻结滑块展开进度，保持与层内快照一致。
-                if (layerTransitionActive())
-                    return 0;
-                advanceVolumeSlider();
             } else if (wp == kCopyFeedbackTimer) {
                 KillTimer(hwnd, kCopyFeedbackTimer);
                 copySucceeded = false;
@@ -4787,20 +5082,6 @@ struct MediaPopup::Impl {
                 }
                 backdrop.markDirty();
                 renderOrDefer();
-            } else if (wp == kAlbumGlowTimer) {
-                if (visibility.animating() || !visibility.visible()) {
-                    KillTimer(hwnd, kAlbumGlowTimer);
-                    albumGlowTimerRunning = false;
-                    return 0;
-                }
-                // 层转场期间冻结流动，保持与合成层快照一致；只同步时间基准避免收尾后跳变。
-                if (layerTransitionActive()) {
-                    albumGlow.advance(false);
-                    return 0;
-                }
-                albumGlow.advance(albumGlowFlowing());
-                renderOrDefer();
-                updateAlbumGlowTimer();
             } else if (wp == kIdleQuickExpandTimer || wp == kCategoryTimer ||
                        wp == kVolumePanelTimer || wp == kLyricPanelTimer) {
                 // 合成器动画已到终点并静止：先隐藏着预绘制最终页面，再撤层完成交接。
@@ -4821,11 +5102,14 @@ struct MediaPopup::Impl {
             dpi = GetDpiForWindow(hwnd);
             releaseDrawingResources();
             reposition();
+            syncAnimationFrames();
             if (visibility.visible())
                 render();
             return 0;
         case WM_DISPLAYCHANGE:
+            panelScrollFrameMs = 0.0;
             reposition();
+            syncAnimationFrames();
             if (visibility.visible())
                 renderOrDefer();
             return 0;
@@ -4849,9 +5133,10 @@ struct MediaPopup::Impl {
             hideImmediate();
             return 0;
         case WM_DESTROY:
+            cancelDeviceIdleRelease();
             idleScrollView.reset();
             killTimers();
-            releaseDrawingResources();
+            releaseAll();
             hwnd = nullptr;
             return 0;
         }
@@ -4979,13 +5264,14 @@ void MediaPopup::setAppVolume(const AppVolumeState& state) {
         impl_->volume = state;
         if (!state.available && impl_->volumePanelDrag == kVolumeRowCurrent)
             impl_->cancelVolumeDrag();
-        if (!state.available && impl_->volumeSliderOn) {
+        if (!state.available && (impl_->volumeSliderOn || impl_->volumeSliderAnimating)) {
             // 会话消失：直接收起滑块，不走过渡动画
             impl_->volumeSliderOn = false;
             impl_->volumeSliderT = 0.0f;
+            impl_->volumeSliderAnimating = false;
+            impl_->volumeSliderTickMs = 0;
             impl_->cancelVolumeDrag();
-            if (impl_->hwnd)
-                KillTimer(impl_->hwnd, kVolumeTimer);
+            impl_->syncAnimationFrames();
         }
         if (changed && impl_->visibility.visible())
             impl_->renderOrDefer();
@@ -5007,7 +5293,7 @@ void MediaPopup::setAudioMixer(const AudioMixerState& state) {
                 impl.closeVolumePanelImmediate();
                 changed = true;
             }
-        } else if (impl.volumeSliderOn) {
+        } else if (impl.volumeSliderOn || impl.volumeSliderAnimating) {
             // 开启其他应用后音量图标改为打开面板，直接收起已展开的卡内滑块。
             if (impl.volumeDragging && impl.volumePanelDrag == kVolumeRowNone) {
                 impl.volumeDragging = false;
@@ -5016,8 +5302,9 @@ void MediaPopup::setAudioMixer(const AudioMixerState& state) {
             }
             impl.volumeSliderOn = false;
             impl.volumeSliderT = 0.0f;
-            if (impl.hwnd)
-                KillTimer(impl.hwnd, kVolumeTimer);
+            impl.volumeSliderAnimating = false;
+            impl.volumeSliderTickMs = 0;
+            impl.syncAnimationFrames();
             changed = true;
         }
         if (impl.volumePanelDrag >= 0 && !impl.volumePanelRowEnabled(impl.volumePanelDrag))
@@ -5184,22 +5471,6 @@ void MediaPopup::setLyricPanelEnabled(bool enabled) {
     });
 }
 
-void MediaPopup::setPetVisible(bool on) {
-    enqueue([=, this] {
-        auto& impl = *impl_;
-        if (impl.petVisible == on)
-            return;
-        impl.petVisible = on;
-        impl.syncPetMode(false);
-        impl.mediaTextEdgeFadeDirty = true;
-        impl.titleScrollOffset = 0.0f;
-        impl.artistScrollOffset = 0.0f;
-        impl.scrollTickMs = 0;
-        if (impl.visibility.visible() && !impl.idleMode)
-            impl.renderOrDefer();
-    });
-}
-
 void MediaPopup::setRenderMode(int mode) {
     enqueue([this, mode] {
         if (impl_->renderMode == mode)
@@ -5235,7 +5506,9 @@ void MediaPopup::setMedia(const OverlayMediaInfo& info, bool available,
     enqueue([=, this]() mutable {
         const bool coverChanged = info.thumbnail != impl_->media.thumbnail;
         const bool sourceChanged = info.sourceAppUserModelId != impl_->media.sourceAppUserModelId;
-        const bool textChanged = info.title != impl_->media.title || info.artist != impl_->media.artist;
+        const bool textChanged = info.title != impl_->media.title ||
+                                 info.artist != impl_->media.artist ||
+                                 info.album != impl_->media.album;
         const bool dominantColorChanged =
             info.hasDominantColor != impl_->media.hasDominantColor ||
             (info.hasDominantColor && (info.dominantColor != impl_->media.dominantColor ||
@@ -5247,6 +5520,7 @@ void MediaPopup::setMedia(const OverlayMediaInfo& info, bool available,
                                        impl_->albumGlowActiveForPage(impl_->currentPage()));
         const bool changed = coverChanged || info.title != impl_->media.title ||
                              info.artist != impl_->media.artist ||
+                             info.album != impl_->media.album ||
                              sourceChanged ||
                              dominantColorChanged ||
                              info.durationMs != impl_->media.durationMs ||
@@ -5266,7 +5540,6 @@ void MediaPopup::setMedia(const OverlayMediaInfo& info, bool available,
             if (impl_->pressedButton == 3)
                 impl_->pressedButton = -1;
         }
-        impl_->syncPetMode(textChanged);
         if (!impl_->lyricSeekAvailable()) {
             impl_->hoverLyricLine = -1;
             impl_->pressedLyricLine = -1;
@@ -5279,8 +5552,9 @@ void MediaPopup::setMedia(const OverlayMediaInfo& info, bool available,
             impl_->themeDirty = true;
         if (textChanged) {
             impl_->textDirty = true;
-            impl_->titleScrollOffset = 0.0f;
-            impl_->artistScrollOffset = 0.0f;
+            impl_->titleScroll.reset();
+            impl_->artistScroll.reset();
+            impl_->scrollAnyMoving = false;
             impl_->scrollTickMs = 0;
         }
         if (!available) {
@@ -5384,7 +5658,8 @@ void MediaPopup::setIdleContent(const IdlePresentation& content, bool available)
         }
         impl_->idle = content;
         impl_->available = available;
-        impl_->syncPetMode(false);
+        if (tasksChanged)
+            impl_->refreshIdleTaskTitleLayout();
         if (!content.todayTasksEnabled) {
             impl_->idleQuickTab = IdleQuickTab::QuickStart;
             impl_->hoverIdleQuickTab = -1;
@@ -5393,6 +5668,7 @@ void MediaPopup::setIdleContent(const IdlePresentation& content, bool available)
             impl_->idleQuickTabRects[1] = {};
             impl_->hoverIdleTask = -1;
             impl_->hoverIdleTaskCheckbox = -1;
+            impl_->refreshIdleTaskTitleLayout();
             impl_->pressedIdleTask = -1;
             impl_->pressedIdleTaskCheckbox = -1;
             impl_->idleScrollOffset = 0.0f;
@@ -5424,15 +5700,18 @@ void MediaPopup::setIdleContent(const IdlePresentation& content, bool available)
         }
         if (changed) {
             if (quoteChanged) {
-                impl_->idleQuoteScrollOffset = 0.0f;
-                impl_->idleQuoteSourceScrollOffset = 0.0f;
+                impl_->idleQuoteScroll.reset();
+                impl_->idleQuoteSourceScroll.reset();
+                impl_->scrollAnyMoving = false;
                 impl_->scrollTickMs = 0;
             }
             if (quoteContentChanged)
                 impl_->idleTextDirty = true;
             if (appIconsChanged)
                 impl_->idleIconsDirty = true;
-            if (impl_->visibility.visible() && impl_->idleMode)
+            // 动画和转场期间不改窗口尺寸，结束后的重绘会同步卡片高度。
+            if (impl_->visibility.visible() && impl_->idleMode &&
+                !impl_->visibility.animating() && !impl_->layerTransitionActive())
                 impl_->reposition();
         }
         if (!available) {
@@ -5475,7 +5754,6 @@ void MediaPopup::setPresentationMode(DisplayScene scene, bool available, bool in
 
         if (!available) {
             impl_->available = false;
-            impl_->syncPetMode(false);
             impl_->playbackScene = false;
             impl_->idlePanelManual = false;
             impl_->idleContentTransition.active = false;
@@ -5484,7 +5762,6 @@ void MediaPopup::setPresentationMode(DisplayScene scene, bool available, bool in
         }
 
         impl_->available = true;
-        impl_->syncPetMode(false);
         const bool noPlayback = scene == DisplayScene::Idle || scene == DisplayScene::NoPlayback;
         impl_->playbackScene = !noPlayback;
         if (noPlayback || inlineControls)
@@ -5497,6 +5774,11 @@ void MediaPopup::setPresentationMode(DisplayScene scene, bool available, bool in
             noPlayback || keepManualIdle || inlineControls ? MediaPopup::Impl::PopupPage::Idle
                                                             : MediaPopup::Impl::PopupPage::Media;
         impl_->setPage(target);
+        // 页面未变但播放会话开始或结束时，空闲页也要在固定尺寸与内容尺寸之间切换。
+        if (impl_->visibility.visible() &&
+            (impl_->targetCardHeightPx() != impl_->cardHeightPx ||
+             impl_->targetCardWidthPx() != impl_->cardWidthPx))
+            impl_->renderOrDefer();
     });
 }
 
@@ -5576,3 +5858,5 @@ void MediaPopup::hideImmediate() {
         impl_->hideImmediate();
     });
 }
+
+bool MediaPopup::isVisible() const { return impl_ && impl_->onScreen; }

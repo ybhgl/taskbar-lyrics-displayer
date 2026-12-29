@@ -1,12 +1,14 @@
 #pragma once
 
+#include "util/cache_cleanup.h"
+
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
 #include <vector>
 
-// 专辑封面下载：当 SMTC 没有提供有效缩略图时，从在线来源获取。
+// 专辑封面下载：当 SMTC 没有提供有效缩略图时，从在线来源获取并落盘缓存。
 class CoverProvider {
 public:
     using ReadyCallback = std::function<void(std::shared_ptr<const std::vector<uint8_t>>)>;
@@ -16,6 +18,12 @@ public:
 
     CoverProvider(const CoverProvider&) = delete;
     CoverProvider& operator=(const CoverProvider&) = delete;
+
+    // 设置封面磁盘缓存目录；空路径表示不落盘。
+    void setCacheDir(const std::wstring& dir);
+    cache_cleanup::FileRule cacheFileRule() const;
+    // 清理封面磁盘缓存前调用：阻止已在途的旧下载在删盘后回写缓存。
+    void invalidateCacheWrites();
 
     // QQ 音乐：按 albummid 异步下载封面；callback 在工作线程触发（失败时返回 nullptr）
     void requestAsync(const std::wstring& albummid, ReadyCallback cb);

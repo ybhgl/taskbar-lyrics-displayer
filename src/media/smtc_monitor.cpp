@@ -782,6 +782,10 @@ SmtcSourceSelection SmtcMonitor::sourceSelection() const {
     return impl_->sourceSelection;
 }
 
+SmtcHostDiagnostics SmtcMonitor::hostDiagnostics() const {
+    return impl_->host.diagnostics();
+}
+
 void SmtcMonitor::selectSource(std::wstring appUserModelId) {
     {
         std::lock_guard<std::mutex> lk(impl_->mtx);

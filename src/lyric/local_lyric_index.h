@@ -23,12 +23,18 @@ struct LocalLyricBundle {
     std::filesystem::path orderPath;
     std::wstring artist;
     std::wstring artistKey;
+    std::vector<std::wstring> artistTokens;
+    std::wstring joinedArtists;
     std::vector<std::wstring> titles;
+    std::vector<std::wstring> normalizedTitles;
 };
 
 struct LocalLyricIndex {
     std::vector<LocalLyricBundle> bundles;
     std::unordered_map<std::wstring, std::vector<size_t>> byArtist;
+    std::unordered_map<std::wstring, std::vector<size_t>> byTitle;
+    std::filesystem::file_time_type rootWriteTime{};
+    bool hasRootWriteTime = false;
 };
 
 struct LocalLyricMetadata {

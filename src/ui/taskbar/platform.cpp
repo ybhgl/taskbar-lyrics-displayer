@@ -305,61 +305,220 @@ IUIAutomationCondition* combineOrCondition(IUIAutomation* uia, IUIAutomationCond
     second->Release();
     return SUCCEEDED(hr) ? combined : nullptr;
 }
+
+bool isSelfProcessWindow(HWND window, DWORD selfPid) {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(window, &pid);
+    return pid != 0 && pid == selfPid;
+}
+
+bool readWindowClassName(HWND window, wchar_t (&buffer)[128]) {
+    buffer[0] = L'\0';
+    return GetClassNameW(window, buffer, static_cast<int>(std::size(buffer))) > 0;
+}
+
+bool appendClippedOccupiedRect(const RECT& rect, const RECT& clipRect, bool vertical, int maxMajor,
+                               std::vector<RECT>& out) {
+    RECT clipped{};
+    if (!IntersectRect(&clipped, &rect, &clipRect))
+        return false;
+    const int major = vertical ? (clipped.bottom - clipped.top) : (clipped.right - clipped.left);
+    if (major <= 0 || (maxMajor > 0 && major >= maxMajor))
+        return false;
+    out.push_back(clipped);
+    return true;
+}
+
+// Windows 10 经典任务栏的 MSTaskListWClass 客户区通常会撑满中间剩余区域，不能整块当成占用区；
+// 通过其 UIA 直接子元素读取各个已固定/运行中的应用按钮实际矩形，仅把真实图标范围计入占用。
+void collectTaskListButtonsUia(IUIAutomation* uia, HWND taskList, const RECT& taskbarRect,
+                               bool vertical, int maxMajor, std::vector<RECT>& out) {
+    if (!uia || !taskList || !IsWindowVisible(taskList))
+        return;
+    RECT listRect{};
+    RECT listClip{};
+    if (!GetWindowRect(taskList, &listRect) || !IntersectRect(&listClip, &listRect, &taskbarRect))
+        return;
+
+    IUIAutomationElement* listElem = nullptr;
+    if (FAILED(uia->ElementFromHandle(taskList, &listElem)) || !listElem)
+        return;
+
+    IUIAutomationCondition* trueCond = nullptr;
+    uia->CreateTrueCondition(&trueCond);
+    IUIAutomationElementArray* arr = nullptr;
+    if (trueCond) {
+        listElem->FindAll(TreeScope_Children, trueCond, &arr);
+        trueCond->Release();
+    }
+    listElem->Release();
+    if (!arr)
+        return;
+
+    int count = 0;
+    arr->get_Length(&count);
+    for (int i = 0; i < count; ++i) {
+        IUIAutomationElement* el = nullptr;
+        arr->GetElement(i, &el);
+        if (!el)
+            continue;
+        BOOL offscreen = FALSE;
+        RECT rc{};
+        el->get_CurrentIsOffscreen(&offscreen);
+        el->get_CurrentBoundingRectangle(&rc);
+        el->Release();
+        if (!offscreen && rc.right > rc.left && rc.bottom > rc.top)
+            appendClippedOccupiedRect(rc, listClip, vertical, maxMajor, out);
+    }
+    arr->Release();
+}
+
+void collectTaskSwButtonsUia(IUIAutomation* uia, HWND container, const RECT& taskbarRect,
+                             bool vertical, int maxMajor, std::vector<RECT>& out) {
+    HWND taskList = nullptr;
+    while ((taskList = FindWindowExW(container, taskList, L"MSTaskListWClass", nullptr)) != nullptr)
+        collectTaskListButtonsUia(uia, taskList, taskbarRect, vertical, maxMajor, out);
+    HWND nestedTaskSw = nullptr;
+    while ((nestedTaskSw = FindWindowExW(container, nestedTaskSw, L"MSTaskSwWClass", nullptr)) !=
+           nullptr) {
+        HWND nestedList = nullptr;
+        while ((nestedList = FindWindowExW(nestedTaskSw, nestedList, L"MSTaskListWClass",
+                                           nullptr)) != nullptr)
+            collectTaskListButtonsUia(uia, nestedList, taskbarRect, vertical, maxMajor, out);
+    }
+}
+
+void collectClassicReBarOccupied(IUIAutomation* uia, HWND rebar, const RECT& taskbarRect,
+                                 bool vertical, int maxMajor, DWORD selfPid,
+                                 std::vector<RECT>& out) {
+    HWND child = nullptr;
+    while ((child = FindWindowExW(rebar, child, nullptr, nullptr)) != nullptr) {
+        if (!IsWindowVisible(child) || isSelfProcessWindow(child, selfPid))
+            continue;
+        wchar_t className[128]{};
+        if (!readWindowClassName(child, className))
+            continue;
+        if (wcscmp(className, L"MSTaskSwWClass") == 0) {
+            collectTaskSwButtonsUia(uia, child, taskbarRect, vertical, maxMajor, out);
+        } else if (wcscmp(className, L"MSTaskListWClass") == 0) {
+            collectTaskListButtonsUia(uia, child, taskbarRect, vertical, maxMajor, out);
+        } else {
+            RECT rc{};
+            if (GetWindowRect(child, &rc))
+                appendClippedOccupiedRect(rc, taskbarRect, vertical, maxMajor, out);
+        }
+    }
+}
+
+// 当 TaskbarFrame UIA 树未返回任何按钮时（如 Windows 10 22H2 经典 Win32 任务栏），
+// 回退遍历任务栏子窗口层级：直接收集开始、搜索、任务视图、新闻与兴趣、托盘与其他工具栏
+// 的窗口矩形，并对 ReBarWindow32 / WorkerW 下的 MSTaskListWClass 下钻采集真实应用按钮。
+void queryTaskbarButtonsClassicFallback(IUIAutomation* uia, HWND taskbar, std::vector<RECT>& out) {
+    RECT taskbarRect{};
+    if (!GetWindowRect(taskbar, &taskbarRect))
+        return;
+    const int tbW = taskbarRect.right - taskbarRect.left;
+    const int tbH = taskbarRect.bottom - taskbarRect.top;
+    if (tbW <= 0 || tbH <= 0)
+        return;
+
+    const bool vertical = tbH > tbW;
+    const int tbMajor = vertical ? tbH : tbW;
+    // 过滤占满整条任务栏的布局或透明承载窗口，避免误把整个主轴判为已占用。
+    const int maxStandaloneMajor = (tbMajor * 17) / 20;
+    const DWORD selfPid = GetCurrentProcessId();
+
+    HWND child = nullptr;
+    while ((child = FindWindowExW(taskbar, child, nullptr, nullptr)) != nullptr) {
+        if (!IsWindowVisible(child) || isSelfProcessWindow(child, selfPid))
+            continue;
+        wchar_t className[128]{};
+        if (!readWindowClassName(child, className))
+            continue;
+        // 跳过 Windows 11 XAML 承载窗，避免 Explorer 重启瞬间未就绪时误判。
+        if (wcscmp(className, L"Windows.UI.Composition.DesktopWindowContentBridge") == 0)
+            continue;
+        if (wcscmp(className, L"ReBarWindow32") == 0) {
+            collectClassicReBarOccupied(uia, child, taskbarRect, vertical, maxStandaloneMajor,
+                                        selfPid, out);
+        } else if (wcscmp(className, L"WorkerW") == 0) {
+            // Windows 10 副屏任务栏将 MSTaskListWClass 承载在 WorkerW 下；
+            // 空背景 WorkerW 不计入占用区。
+            collectTaskSwButtonsUia(uia, child, taskbarRect, vertical, maxStandaloneMajor, out);
+        } else if (wcscmp(className, L"MSTaskSwWClass") == 0) {
+            collectTaskSwButtonsUia(uia, child, taskbarRect, vertical, maxStandaloneMajor, out);
+        } else if (wcscmp(className, L"MSTaskListWClass") == 0) {
+            collectTaskListButtonsUia(uia, child, taskbarRect, vertical, maxStandaloneMajor, out);
+        } else {
+            RECT rc{};
+            if (GetWindowRect(child, &rc))
+                appendClippedOccupiedRect(rc, taskbarRect, vertical, maxStandaloneMajor, out);
+        }
+    }
+}
 } // namespace
 
 // 通过 UI Automation 取任务栏 XAML 部件（开始/搜索/任务视图/小组件/固定与运行中的
 // 应用图标）的屏幕包围矩形。这些按钮是 XAML 元素而非窗口，HWND 枚举看不到，
 // 但 UIA 的 TaskbarFrame 子树完整暴露；小组件等后续新增的按钮同样作为其子元素出现。
+// 在 Windows 10 经典任务栏等缺少 TaskbarFrame 按钮的环境下，回退到 Win32 子窗口层级
+// 与 MSTaskListWClass UIA 按钮探测推导占用区间。
 // 副屏任务栏（Shell_SecondaryTrayWnd）通常没有 TrayNotifyWnd 子窗口，因此在缺少
 // TrayNotifyWnd 时额外补查系统托盘/时钟 UIA 元素，避免内嵌歌词压住副屏时钟。
 // uia 实例由探测工作线程创建与持有
 void queryTaskbarButtonsUia(IUIAutomation* uia, HWND taskbar, std::vector<RECT>& out) {
     out.clear();
-    if (!taskbar || !uia)
-        return;
-    IUIAutomationElement* tb = nullptr;
-    if (FAILED(uia->ElementFromHandle(taskbar, &tb)) || !tb)
+    if (!taskbar)
         return;
 
-    IUIAutomationCondition* frameCond =
-        createStringPropertyCondition(uia, UIA_AutomationIdPropertyId, L"TaskbarFrame");
-    IUIAutomationElement* frame = nullptr;
-    if (frameCond) {
-        tb->FindFirst(TreeScope_Descendants, frameCond, &frame);
-        frameCond->Release();
-    }
-    if (frame) {
-        IUIAutomationCondition* trueCond = nullptr;
-        uia->CreateTrueCondition(&trueCond);
-        IUIAutomationElementArray* arr = nullptr;
-        if (trueCond) {
-            frame->FindAll(TreeScope_Children, trueCond, &arr);
-            trueCond->Release();
+    IUIAutomationElement* tb = nullptr;
+    bool foundFrameButtons = false;
+    if (uia && SUCCEEDED(uia->ElementFromHandle(taskbar, &tb)) && tb) {
+        IUIAutomationCondition* frameCond =
+            createStringPropertyCondition(uia, UIA_AutomationIdPropertyId, L"TaskbarFrame");
+        IUIAutomationElement* frame = nullptr;
+        if (frameCond) {
+            tb->FindFirst(TreeScope_Descendants, frameCond, &frame);
+            frameCond->Release();
         }
-        frame->Release();
-        if (arr) {
-            int n = 0;
-            arr->get_Length(&n);
-            for (int i = 0; i < n; ++i) {
-                IUIAutomationElement* el = nullptr;
-                arr->GetElement(i, &el);
-                if (!el)
-                    continue;
-                BOOL offscreen = FALSE;
-                RECT rc{};
-                el->get_CurrentIsOffscreen(&offscreen);
-                el->get_CurrentBoundingRectangle(&rc);
-                el->Release();
-                if (!offscreen && rc.right > rc.left && rc.bottom > rc.top)
-                    out.push_back(rc);
+        if (frame) {
+            IUIAutomationCondition* trueCond = nullptr;
+            uia->CreateTrueCondition(&trueCond);
+            IUIAutomationElementArray* arr = nullptr;
+            if (trueCond) {
+                frame->FindAll(TreeScope_Children, trueCond, &arr);
+                trueCond->Release();
             }
-            arr->Release();
+            frame->Release();
+            if (arr) {
+                int n = 0;
+                arr->get_Length(&n);
+                for (int i = 0; i < n; ++i) {
+                    IUIAutomationElement* el = nullptr;
+                    arr->GetElement(i, &el);
+                    if (!el)
+                        continue;
+                    BOOL offscreen = FALSE;
+                    RECT rc{};
+                    el->get_CurrentIsOffscreen(&offscreen);
+                    el->get_CurrentBoundingRectangle(&rc);
+                    el->Release();
+                    if (!offscreen && rc.right > rc.left && rc.bottom > rc.top) {
+                        out.push_back(rc);
+                        foundFrameButtons = true;
+                    }
+                }
+                arr->Release();
+            }
         }
     }
+
+    if (!foundFrameButtons)
+        queryTaskbarButtonsClassicFallback(uia, taskbar, out);
 
     // 副屏任务栏通常没有 TrayNotifyWnd，补充读取时钟/托盘按钮矩形；过滤掉占满整栏的布局容器。
     RECT taskbarRect{};
-    if (!FindWindowExW(taskbar, nullptr, L"TrayNotifyWnd", nullptr) &&
+    if (uia && tb && !FindWindowExW(taskbar, nullptr, L"TrayNotifyWnd", nullptr) &&
         GetWindowRect(taskbar, &taskbarRect)) {
         const int tbW = taskbarRect.right - taskbarRect.left;
         const int tbH = taskbarRect.bottom - taskbarRect.top;
@@ -408,7 +567,8 @@ void queryTaskbarButtonsUia(IUIAutomation* uia, HWND taskbar, std::vector<RECT>&
             }
         }
     }
-    tb->Release();
+    if (tb)
+        tb->Release();
 }
 
 std::vector<TaskbarDisplayInfo> enumerateDisplays() {

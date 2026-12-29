@@ -7,6 +7,10 @@
 namespace lyric_detail {
 
 constexpr int kScoreThreshold = 80;
+constexpr int kImmediateAcceptScore = 95;
+// 跨文字系统歌手（如纯拉丁 vs 纯 CJK）视为未验证的别名假设，封顶在立即录用线之下，
+// 避免其压过歌手证据确凿的同语言候选。
+constexpr int kCrossScriptArtistMaxScore = kImmediateAcceptScore - 1;
 
 struct MatchQuery {
     std::wstring title;
@@ -18,6 +22,33 @@ struct MatchQuery {
 struct SearchVariant {
     std::wstring title;
     std::wstring artist;
+};
+
+using ArtistAliases = std::vector<std::wstring>;
+
+enum class ArtistScriptKind {
+    None,
+    Latin,
+    Cjk,
+};
+
+struct PreparedArtistQuery {
+    std::wstring raw;
+    bool useful = false;
+    bool valid = false;
+    ArtistScriptKind pureScript = ArtistScriptKind::None;
+    std::wstring normalized;
+    std::wstring normalizedWithSlashes;
+    std::vector<ArtistAliases> entries;
+    std::vector<std::wstring> flatAliases; // 排序去重，用于零交集快速剪枝
+};
+
+struct PreparedMatchQuery {
+    MatchQuery raw;
+    bool validTitle = false;
+    std::wstring normalizedTitle;
+    std::vector<std::wstring> sortedVersionTags;
+    PreparedArtistQuery artist;
 };
 
 std::wstring trimW(const std::wstring& s);
@@ -34,7 +65,11 @@ bool titleEndsWithArtist(const std::wstring& title, const std::wstring& artist);
 
 double jaroWinkler(const std::wstring& a, const std::wstring& b);
 int titleSimilarity(const std::wstring& a, const std::wstring& b);
+int titleSimilarityNormalized(const std::wstring& na, const std::wstring& nb);
 int singerSimilarity(const std::wstring& a, const std::wstring& b);
+PreparedArtistQuery prepareArtistQuery(const std::wstring& artist);
+PreparedMatchQuery prepareMatchQuery(const MatchQuery& q);
+int singerSimilarityPrepared(const PreparedArtistQuery& left, const std::wstring& right);
 double durationSimilarity(int64_t queryMs, int64_t candMs);
 
 void addSearchVariant(std::vector<SearchVariant>& variants, std::wstring title,
@@ -45,5 +80,10 @@ std::wstring makeSearchQuery(const SearchVariant& variant);
 
 int scoreCandidate(const MatchQuery& q, const std::wstring& name, const std::wstring& singer,
                    int64_t candDurationMs);
+int scoreCandidate(const PreparedMatchQuery& q, const std::wstring& name,
+                   const std::wstring& singer, int64_t candDurationMs);
+int scoreCandidatePrepared(const PreparedMatchQuery& q, const std::wstring& candNormalizedTitle,
+                           const std::vector<std::wstring>& candSortedVersionTags,
+                           const std::wstring& singer, int64_t candDurationMs);
 
 } // namespace lyric_detail

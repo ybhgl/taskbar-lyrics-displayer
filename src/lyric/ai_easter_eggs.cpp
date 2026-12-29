@@ -2,8 +2,9 @@
 
 #include "logging/runtime_logger.h"
 #include "lyric/ai_chat_client.h"
+#include "lyric/ai_request_scheduler.h"
 #include "lyric/lyric_http.h"
-#include "util/background_threads.h"
+#include "util/cache_cleanup.h"
 
 #include <algorithm>
 #include <atomic>
@@ -150,8 +151,11 @@ bool loadCache(const std::wstring& path, const AiEasterEggRequest& request,
             value.value("version", 0) != kCacheVersion || !value.contains("content") ||
             !value["content"].is_string())
             return false;
-        return ai_easter_eggs::parseResponse(value["content"].get<std::string>(), request.lines,
-                                             result.cues);
+        if (!ai_easter_eggs::parseResponse(value["content"].get<std::string>(), request.lines,
+                                           result.cues))
+            return false;
+        cache_cleanup::touchFileMtimeIfStale(path);
+        return true;
     } catch (...) {
         return false;
     }
@@ -170,11 +174,10 @@ void saveCache(const std::wstring& path, const AiEasterEggRequest& request,
     }
 }
 
-constexpr char kSystemPrompt[] =
-    "你为歌词软件判断哪些歌词片段应触发背景彩蛋动画。输入包含歌名 title、歌手 artist、"
-    "全部歌词 lines（行号 i 与原文 text），以及按关键词初筛出的候选 candidates（行号 i、片段 "
-    "text、建议类别 kind 和城市 city）。候选只是字面初筛，建议类别可能不准，可以舍弃或改判类别。"
-    "请先通读整首歌，理解歌名、歌曲背景、主题和每段的情绪，再逐条判断，需同时满足："
+constexpr char kEasterEggRuleBody[] =
+    "判断哪些歌词片段应触发背景彩蛋动画。candidates / eggCandidates 是按关键词初筛出的候选"
+    "（行号 i、片段 text、建议类别 kind 和城市 city），只是字面初筛，建议类别可能不准，可以舍弃"
+    "或改判类别。逐条判断需同时满足："
     "一、片段在该行中确实描写或指代对应的景物、天气、自然意象或地点；比喻、成语、引申义、人名、"
     "品牌以及与景象无关的用法不触发，例如「人山人海」「脑海」「风格」「雪上加霜」「花了很多钱」。"
     "二、彩蛋画面与该行的情绪和意境一致。花、蝴蝶、爱心、气球、烟花、彩虹、阳光、灯笼是明亮温暖"
@@ -201,13 +204,18 @@ constexpr char kSystemPrompt[] =
     "sanfrancisco、losangeles、miami，城市的别称、地标和以其为原型的游戏城市也算（例如东方明珠为 "
     "shanghai，洛圣都为 losangeles，罪恶都市为 miami），其他城市不输出。text 必须逐字复制该行原文"
     "中连续的一段，不要改写、翻译或补全；同一行同一片段出现多次且都应触发时，按出现顺序重复列出。"
-    "只输出 JSON 对象，格式为 {\"eggs\":[{\"i\":行号,\"text\":\"原文片段\",\"kind\":\"类别\","
-    "\"city\":\"城市\"}]}，非城市类别省略 city，没有需要触发的片段时输出 {\"eggs\":[]}，"
-    "不要输出 Markdown 代码块或其他说明。";
+    "eggs 字段为数组，元素格式为 {\"i\":行号,\"text\":\"原文片段\",\"kind\":\"类别\","
+    "\"city\":\"城市\"}，非城市类别省略 city，没有需要触发的片段时输出空数组 []。";
 
-void fetchFromService(const AiEasterEggRequest& request, std::atomic<bool>& shutdown,
-                      const std::atomic<bool>& cancel, AiEasterEggResult& result,
-                      std::string& content) {
+constexpr char kSystemPrompt[] =
+    "你为歌词软件判断哪些歌词片段应触发背景彩蛋动画。输入包含歌名 title、歌手 artist、"
+    "全部歌词 lines（行号 i 与原文 text），以及按关键词初筛出的候选 candidates。"
+    "请先通读整首歌，理解歌名、歌曲背景、主题和每段的情绪，再按以下规则输出 JSON 对象"
+    "（格式为 {\"eggs\":[...]}，不要输出 Markdown 代码块或其他说明）：";
+
+int64_t fetchFromService(const AiEasterEggRequest& request, std::atomic<bool>& shutdown,
+                         const std::atomic<bool>& cancel, AiEasterEggResult& result,
+                         std::string& content) {
     json lines = json::array();
     json candidates = json::array();
     for (size_t i = 0; i < request.lines.size(); ++i) {
@@ -232,7 +240,7 @@ void fetchFromService(const AiEasterEggRequest& request, std::atomic<bool>& shut
 
     json systemMessage;
     systemMessage["role"] = "system";
-    systemMessage["content"] = kSystemPrompt;
+    systemMessage["content"] = std::string(kSystemPrompt) + kEasterEggRuleBody;
     json userMessage;
     userMessage["role"] = "user";
     userMessage["content"] = input.dump(-1, ' ', false, json::error_handler_t::replace);
@@ -248,17 +256,36 @@ void fetchFromService(const AiEasterEggRequest& request, std::atomic<bool>& shut
     result.networkError = static_cast<int>(response.curlResult);
     result.error = ai_chat::responseContent(response, content);
     if (!result.error.empty())
-        return;
+        return response.retryAfterMs;
     if (!ai_easter_eggs::parseResponse(content, request.lines, result.cues)) {
         result.error = L"AI 返回的歌词彩蛋格式无法识别";
-        return;
+        return response.retryAfterMs;
     }
     result.ok = true;
+    return response.retryAfterMs;
 }
 
 } // namespace
 
 namespace ai_easter_eggs {
+
+const char* kindCode(LyricEggKind kind) { return ::kindCode(kind); }
+const char* cityCode(LyricEggCity city) { return ::cityCode(city); }
+std::wstring cachePath(const AiEasterEggRequest& request) { return ::cachePath(request); }
+bool loadCache(const std::wstring& path, const AiEasterEggRequest& request,
+               AiEasterEggResult& result) {
+    return ::loadCache(path, request, result);
+}
+void saveCache(const std::wstring& path, const AiEasterEggRequest& request,
+               const std::string& content) {
+    ::saveCache(path, request, content);
+}
+const char* bundlePromptRule() { return kEasterEggRuleBody; }
+int64_t fetchSingle(const AiEasterEggRequest& request, std::atomic<bool>& shutdown,
+                    const std::atomic<bool>& cancel, AiEasterEggResult& result,
+                    std::string& content) {
+    return ::fetchFromService(request, shutdown, cancel, result, content);
+}
 
 std::vector<LyricEggCue> keywordCandidates(const std::wstring& raw) {
     struct Keyword {
@@ -552,61 +579,101 @@ bool parseResponse(const std::string& content, const std::vector<std::wstring>& 
 } // namespace ai_easter_eggs
 
 struct AiEasterEggProvider::Impl {
-    std::atomic<bool> shutdown{false};
-    BackgroundThreads threads;
+    std::unique_ptr<AiRequestScheduler> ownedScheduler;
+    AiRequestScheduler* scheduler = nullptr;
 
-    ~Impl() {
-        shutdown.store(true);
-        threads.stopAndJoin();
+    explicit Impl(AiRequestScheduler* shared) {
+        if (shared) {
+            scheduler = shared;
+        } else {
+            ownedScheduler = std::make_unique<AiRequestScheduler>();
+            scheduler = ownedScheduler.get();
+        }
     }
 };
 
-AiEasterEggProvider::AiEasterEggProvider() : impl_(std::make_unique<Impl>()) {
+AiEasterEggProvider::AiEasterEggProvider(AiRequestScheduler* scheduler)
+    : impl_(std::make_unique<Impl>(scheduler)) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
 AiEasterEggProvider::~AiEasterEggProvider() = default;
 
 void AiEasterEggProvider::cancelRequest(uint64_t id) {
-    if (impl_)
-        impl_->threads.cancel(id);
+    if (impl_ && impl_->scheduler)
+        impl_->scheduler->cancel(id);
 }
 
 uint64_t AiEasterEggProvider::requestAsync(AiEasterEggRequest request, ResultCallback cb) {
-    Impl* impl = impl_.get();
-    return impl->threads.start([impl, request = std::move(request), cb = std::move(cb)](
-                                   const std::atomic<bool>& cancel) mutable {
-        const auto started = std::chrono::steady_clock::now();
-        AiEasterEggResult result;
+    AiRequestScheduler* scheduler = impl_->scheduler;
+    auto sharedReq = std::make_shared<AiEasterEggRequest>(std::move(request));
+    auto sharedCb = std::make_shared<ResultCallback>(std::move(cb));
+    const auto started = std::chrono::steady_clock::now();
+    return scheduler->submit([scheduler, sharedReq, sharedCb, started](
+                                 uint64_t, const std::atomic<bool>& cancel)
+                                 -> std::optional<AiScheduledTask> {
+        auto logAndEmit = [&](AiEasterEggResult result) {
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            size_t eggs = 0;
+            for (const auto& line : result.cues)
+                eggs += line.size();
+            runtime_log::writef(L"[lyric][ai-easter-eggs] result=%ls source=%ls eggs=%zu "
+                                L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", eggs,
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            if (!scheduler->shutdownFlag().load() && !cancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+        };
+        const std::wstring path = ai_easter_eggs::cachePath(*sharedReq);
         try {
-            const std::wstring path = cachePath(request);
-            if (!path.empty() && loadCache(path, request, result)) {
-                result.ok = true;
-                result.fromCache = true;
-            } else {
-                result = {};
-                std::string content;
-                fetchFromService(request, impl->shutdown, cancel, result, content);
-                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel.load())
-                    saveCache(path, request, content);
+            AiEasterEggResult cached;
+            if (!path.empty() && ai_easter_eggs::loadCache(path, *sharedReq, cached)) {
+                cached.ok = true;
+                cached.fromCache = true;
+                logAndEmit(std::move(cached));
+                return std::nullopt;
             }
         } catch (...) {
-            result = {};
-            result.error = L"AI 歌词彩蛋判定失败";
         }
-        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now() - started)
-                               .count();
-        size_t eggs = 0;
-        for (const auto& line : result.cues)
-            eggs += line.size();
-        runtime_log::writef(L"[lyric][ai-easter-eggs] result=%ls source=%ls eggs=%zu "
-                            L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
-                            result.ok ? L"success" : L"failed",
-                            result.fromCache ? L"cache" : L"service", eggs,
-                            static_cast<long long>(result.elapsedMs), result.httpStatus,
-                            result.networkError, result.error.c_str());
-        if (!impl->shutdown.load() && !cancel.load() && cb)
-            cb(std::move(result));
+        AiScheduledTask task;
+        task.priority = AiRequestPriority::Low;
+        task.serviceKey = ai_chat::normalizeServiceKey(sharedReq->service.baseUrl);
+        task.run = [scheduler, sharedReq, sharedCb, path,
+                    started](const std::atomic<bool>& taskCancel, bool) -> AiScheduledOutcome {
+            AiEasterEggResult result;
+            int64_t retryAfterMs = 0;
+            try {
+                std::string content;
+                retryAfterMs = ai_easter_eggs::fetchSingle(
+                    *sharedReq, scheduler->shutdownFlag(), taskCancel, result, content);
+                if (result.ok && !path.empty() && !scheduler->shutdownFlag().load() &&
+                    !taskCancel.load())
+                    ai_easter_eggs::saveCache(path, *sharedReq, content);
+            } catch (...) {
+                result = {};
+                result.error = L"AI 歌词彩蛋判定失败";
+            }
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            size_t eggs = 0;
+            for (const auto& line : result.cues)
+                eggs += line.size();
+            runtime_log::writef(L"[lyric][ai-easter-eggs] result=%ls source=%ls eggs=%zu "
+                                L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", eggs,
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            const AiScheduledOutcome outcome{result.httpStatus, retryAfterMs};
+            if (!scheduler->shutdownFlag().load() && !taskCancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+            return outcome;
+        };
+        return task;
     });
 }

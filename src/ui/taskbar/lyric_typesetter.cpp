@@ -496,7 +496,8 @@ LyricTextMetrics LyricTypesetter::buildContent(const LyricTextInput& source) {
     if (input.vertical && !input.lyric.empty()) {
         buildVerticalContent(input, metrics);
         metrics.verticalColumns.primaryScrollUp = input.verticalPrimaryScrollUp;
-        // 单段和混排的前奏文案共用分段绘制器的向上滚动、渐显和循环副本。
+        // 非逐字的整行文本（逐行歌词、前奏与状态文案、每日一言）共用分段绘制器的
+        // 向上滚动、渐显和循环副本。
         if (input.verticalPrimaryScrollUp && resources_.verticalLyricLayout_) {
             resources_.verticalLyricParts_.push_back(
                 {std::move(resources_.verticalLyricLayout_), metrics.verticalWidth,
@@ -585,7 +586,7 @@ bool LyricTypesetter::ensureResourceFormat(const std::wstring& family, LyricFont
 
 SongTextMetrics LyricTypesetter::buildSongInfo(const std::wstring& title,
                                                const std::wstring& artist, bool visible,
-                                               float verticalColumnWidth) {
+                                               float verticalColumnWidth, bool singleLine) {
     resources_.titleLayout_.Reset();
     resources_.artistLayout_.Reset();
     resources_.verticalTitleParts_.clear();
@@ -593,6 +594,38 @@ SongTextMetrics LyricTypesetter::buildSongInfo(const std::wstring& title,
     SongTextMetrics result;
     if (!factory_ || !visible)
         return result;
+    if (singleLine) {
+        IDWriteTextFormat* format = resources_.fmtArtist_.Get();
+        const std::wstring text = title.empty()    ? artist
+                                  : artist.empty() ? title
+                                                   : title + L" - " + artist;
+        if (text.empty() || !format)
+            return result;
+        if (verticalColumnWidth > 0.0f) {
+            float layoutWidth = 0.0f;
+            createMixedVerticalLyricLayout(text, format, verticalColumnWidth,
+                                           resources_.verticalTitleParts_, layoutWidth,
+                                           result.titleHeight, result.titleWidth);
+            result.titleWidth = std::min(result.titleWidth, verticalColumnWidth);
+            return result;
+        }
+        factory_->CreateTextLayout(text.c_str(), static_cast<UINT32>(text.size()), format,
+                                   100000.0f, 40.0f,
+                                   resources_.titleLayout_.ReleaseAndGetAddressOf());
+        if (auto* layout = resources_.titleLayout_.Get()) {
+            // 歌名无论是否带副标题都加粗，切换歌曲信息内容时歌名字重保持一致。
+            if (!title.empty()) {
+                const DWRITE_FONT_WEIGHT weight =
+                    std::max(DWRITE_FONT_WEIGHT_SEMI_BOLD, format->GetFontWeight());
+                layout->SetFontWeight(weight, {0, static_cast<UINT32>(title.size())});
+            }
+            DWRITE_TEXT_METRICS metrics{};
+            layout->GetMetrics(&metrics);
+            result.titleWidth = metrics.width;
+            result.titleHeight = metrics.height;
+        }
+        return result;
+    }
     if (verticalColumnWidth > 0.0f) {
         float layoutWidth = 0.0f;
         createMixedVerticalLyricLayout(title, resources_.fmtTitle_.Get(), verticalColumnWidth,

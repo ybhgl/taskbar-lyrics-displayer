@@ -21,18 +21,11 @@ float smoothstep(float t) {
 float LyricEffectsRenderer::starRadius(float fontSize) {
     return std::clamp(fontSize * 0.40f, 5.5f, 8.5f);
 }
-void LyricEffectsRenderer::createBrushes() {
-    auto* rt = drawTarget();
+void LyricEffectsRenderer::rebuildFollowBrush(ID2D1DeviceContext* rt, const D2D1_COLOR_F& base) {
+    brushLyricFollow_.Reset();
+    followBrushDirty_ = false;
     if (!rt)
         return;
-    brushLyricFx_.Reset();
-    brushLyricFollow_.Reset();
-    const auto rgb = [](COLORREF c, float alpha) {
-        return D2D1::ColorF(GetRValue(c) / 255.0f, GetGValue(c) / 255.0f, GetBValue(c) / 255.0f,
-                            alpha);
-    };
-    rt->CreateSolidColorBrush(rgb(context_.color, 1.00f), brushLyricFx_.ReleaseAndGetAddressOf());
-    const auto base = rgb(context_.color, 1.0f);
     const auto dark = D2D1::ColorF(base.r * 0.30f, base.g * 0.30f, base.b * 0.30f, 0.85f);
     const auto bright = D2D1::ColorF(base.r + (1 - base.r) * 0.85f, base.g + (1 - base.g) * 0.85f,
                                      base.b + (1 - base.b) * 0.85f, 1.0f);
@@ -49,6 +42,14 @@ void LyricEffectsRenderer::createBrushes() {
             followCollection, brushLyricFollow_.ReleaseAndGetAddressOf());
         followCollection->Release();
     }
+}
+
+void LyricEffectsRenderer::rebuildSpotlightBrush(ID2D1DeviceContext* rt,
+                                                 const D2D1_COLOR_F& base) {
+    brushSpotlight_.Reset();
+    spotlightBrushDirty_ = false;
+    if (!rt)
+        return;
     // 唱词聚光：中心为提亮的已播放色，向外柔和透明。
     const auto glow = D2D1::ColorF(base.r + (1 - base.r) * 0.5f, base.g + (1 - base.g) * 0.5f,
                                    base.b + (1 - base.b) * 0.5f, 1.0f);
@@ -57,13 +58,23 @@ void LyricEffectsRenderer::createBrushes() {
         {0.45f, D2D1::ColorF(glow.r, glow.g, glow.b, 0.55f)},
         {1.0f, D2D1::ColorF(glow.r, glow.g, glow.b, 0.0f)}};
     Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> spotlightCollection;
-    brushSpotlight_.Reset();
     if (SUCCEEDED(rt->CreateGradientStopCollection(spotlightStops, _countof(spotlightStops),
                                                    spotlightCollection.GetAddressOf()))) {
         rt->CreateRadialGradientBrush(
             D2D1::RadialGradientBrushProperties(D2D1::Point2F(0, 0), D2D1::Point2F(0, 0), 1, 1),
             spotlightCollection.Get(), brushSpotlight_.ReleaseAndGetAddressOf());
     }
+}
+
+void LyricEffectsRenderer::createBrushes() {
+    auto* rt = drawTarget();
+    if (!rt)
+        return;
+    brushLyricFx_.Reset();
+    const auto base = D2D1::ColorF(context_.color.r, context_.color.g, context_.color.b, 1.0f);
+    rt->CreateSolidColorBrush(base, brushLyricFx_.ReleaseAndGetAddressOf());
+    rebuildFollowBrush(rt, base);
+    rebuildSpotlightBrush(rt, base);
     const D2D1_GRADIENT_STOP glowFadeStops[] = {{0.0f, D2D1::ColorF(1, 1, 1, 0)},
                                                 {1.0f, D2D1::ColorF(1, 1, 1, 1)}};
     Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> glowFadeCollection;
@@ -79,11 +90,23 @@ void LyricEffectsRenderer::createBrushes() {
                                       brushGlowFadeOut_.ReleaseAndGetAddressOf());
     }
 }
+
+void LyricEffectsRenderer::updateColor(const D2D1_COLOR_F& color) {
+    const auto base = D2D1::ColorF(color.r, color.g, color.b, 1.0f);
+    context_.color = base;
+    if (brushLyricFx_)
+        brushLyricFx_->SetColor(base);
+    followBrushDirty_ = true;
+    spotlightBrushDirty_ = true;
+}
+
 void LyricEffectsRenderer::discardDeviceResources() {
     clearLyricEffectGeometry();
     brushLyricFx_.Reset();
     brushLyricFollow_.Reset();
     brushSpotlight_.Reset();
+    followBrushDirty_ = false;
+    spotlightBrushDirty_ = false;
     brushGlowFadeIn_.Reset();
     brushGlowFadeOut_.Reset();
     lyricStar_.reset();
@@ -220,6 +243,7 @@ bool LyricEffectsRenderer::lyricStarEnabled(int lineIndex) const {
            static_cast<size_t>(lineIndex) < context_.lines->size() &&
            !(*context_.lines)[lineIndex].chars.empty() && singleLine &&
            context_.compactHeight <= 0.0f && (!context_.doubleLineEnabled || context_.vertical) &&
+           !context_.songInfoAbove &&
            context_.animations && !context_.minimal && !context_.stopped &&
            context_.scene == DisplayScene::Lyrics && lyricEffectEnabled(LyricEffect::Stardust);
 }
@@ -402,8 +426,7 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
     const float pauseAge = lyricFxPauseMs_ == 0 ? 0.0f : static_cast<float>(now - lyricFxPauseMs_);
     const float liveAlpha = context_.playing ? 1.0f : std::max(0.0f, 1.0f - pauseAge / 300.0f);
     const auto baseColor =
-        D2D1::ColorF(GetRValue(context_.color) / 255.0f, GetGValue(context_.color) / 255.0f,
-                     GetBValue(context_.color) / 255.0f, 1.0f);
+        D2D1::ColorF(context_.color.r, context_.color.g, context_.color.b, 1.0f);
     auto color = [&](float alpha, bool light = false) {
         auto value = baseColor;
         if (light) {
@@ -418,9 +441,13 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
     const float localProgress = std::clamp((progress - rangeStart) / rangeSize, 0.0f, 1.0f);
     if (!foreground) {
         // 背景层只画唱词聚光，位于文字下方，随逐字进度移动，换字后 180ms 内由拉长恢复。
-        if (!lyricEffectEnabled(LyricEffect::Spotlight) || !brushSpotlight_ || tokens.empty() ||
+        if (!lyricEffectEnabled(LyricEffect::Spotlight) || tokens.empty() ||
             upper == tokens.begin() || liveAlpha <= 0.0f || context_.positionMs < line.ms ||
             progress < rangeStart || progress > rangeStart + rangeSize)
+            return;
+        if (spotlightBrushDirty_)
+            rebuildSpotlightBrush(rt, baseColor);
+        if (!brushSpotlight_)
             return;
         const auto& active = *std::prev(upper);
         const int64_t lineEnd = tokens.back().endMs;
@@ -581,30 +608,34 @@ void LyricEffectsRenderer::drawLyricOverlay(IDWriteTextLayout* layout, int lineI
     }
     if (hasTiming && lyricEffectEnabled(LyricEffect::FollowLight) &&
         context_.positionMs < line.chars.back().endMs && progress > rangeStart &&
-        progress <= rangeStart + rangeSize && liveAlpha > 0 && brushLyricFollow_.Get()) {
-        const bool wave = !vertical && prepareWordWave(layout, lineIndex);
-        if (!wave)
-            ensureLyricGlyphMask(layout, geometry);
-        const float axis = vertical ? y + localProgress * height : x + localProgress * width;
-        const float halfWidth = std::clamp(context_.fontSize * 0.65f, 7.0f, 18.0f);
-        brushLyricFollow_->SetStartPoint(vertical ? D2D1::Point2F(x, axis - halfWidth)
-                                                  : D2D1::Point2F(axis - halfWidth, y));
-        brushLyricFollow_->SetEndPoint(vertical ? D2D1::Point2F(x, axis + halfWidth)
-                                                : D2D1::Point2F(axis + halfWidth, y));
-        const float previous = brushLyricFollow_->GetOpacity();
-        brushLyricFollow_->SetOpacity(liveAlpha * opacity);
-        if (wave) {
-            drawWordWaveText(D2D1::Point2F(x, y), brushLyricFollow_.Get());
-        } else if (geometry.glyphMask.Get()) {
-            const auto destination = D2D1::RectF(x, y, x + width, y + height);
-            const auto source = D2D1::RectF(0, 0, width, height);
-            const auto antialias = rt->GetAntialiasMode();
-            rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
-            rt->FillOpacityMask(geometry.glyphMask.Get(), brushLyricFollow_.Get(), &destination,
-                                &source);
-            rt->SetAntialiasMode(antialias);
+        progress <= rangeStart + rangeSize && liveAlpha > 0) {
+        if (followBrushDirty_)
+            rebuildFollowBrush(rt, baseColor);
+        if (brushLyricFollow_.Get()) {
+            const bool wave = !vertical && prepareWordWave(layout, lineIndex);
+            if (!wave)
+                ensureLyricGlyphMask(layout, geometry);
+            const float axis = vertical ? y + localProgress * height : x + localProgress * width;
+            const float halfWidth = std::clamp(context_.fontSize * 0.65f, 7.0f, 18.0f);
+            brushLyricFollow_->SetStartPoint(vertical ? D2D1::Point2F(x, axis - halfWidth)
+                                                      : D2D1::Point2F(axis - halfWidth, y));
+            brushLyricFollow_->SetEndPoint(vertical ? D2D1::Point2F(x, axis + halfWidth)
+                                                    : D2D1::Point2F(axis + halfWidth, y));
+            const float previous = brushLyricFollow_->GetOpacity();
+            brushLyricFollow_->SetOpacity(liveAlpha * opacity);
+            if (wave) {
+                drawWordWaveText(D2D1::Point2F(x, y), brushLyricFollow_.Get());
+            } else if (geometry.glyphMask.Get()) {
+                const auto destination = D2D1::RectF(x, y, x + width, y + height);
+                const auto source = D2D1::RectF(0, 0, width, height);
+                const auto antialias = rt->GetAntialiasMode();
+                rt->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+                rt->FillOpacityMask(geometry.glyphMask.Get(), brushLyricFollow_.Get(), &destination,
+                                    &source);
+                rt->SetAntialiasMode(antialias);
+            }
+            brushLyricFollow_->SetOpacity(previous);
         }
-        brushLyricFollow_->SetOpacity(previous);
     }
     const bool longNote =
         hasTiming && liveAlpha > 0.0f && lyricEffectEnabled(LyricEffect::LongNoteGlow);

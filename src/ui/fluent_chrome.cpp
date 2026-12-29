@@ -110,6 +110,59 @@ void drawToggleSwitch(FluentDialogSurface::Painter& painter, const D2D1_RECT_F& 
     }
 }
 
+void drawCheckBox(FluentDialogSurface::Painter& painter, const D2D1_RECT_F& boxRect, bool checked,
+                  bool enabled, float hover, bool pressed, bool focused) {
+    const auto& p = painter.colors();
+    const float hoverAmount = enabled ? std::clamp(hover, 0.0f, 1.0f) : 0.0f;
+    const float w = std::max(1.0f, boxRect.right - boxRect.left);
+    const float h = std::max(1.0f, boxRect.bottom - boxRect.top);
+    const float radius = std::min(3.5f, std::min(w, h) * 0.25f);
+
+    if (!enabled) {
+        painter.fillRoundRect(checked ? p.disabled : p.listHover, boxRect, radius);
+        if (!checked)
+            painter.strokeRoundRect(p.controlStroke, boxRect, 1.0f, radius);
+    } else if (checked) {
+        const D2D1_COLOR_F fill =
+            pressed ? p.accentPressed : mixColor(p.accent, p.accentHover, hoverAmount);
+        painter.fillRoundRect(fill, boxRect, radius);
+    } else {
+        const D2D1_COLOR_F fill =
+            pressed ? p.controlPressed : mixColor(p.controlFill, p.controlHover, hoverAmount);
+        painter.fillRoundRect(fill, boxRect, radius);
+        painter.strokeRoundRect(p.textSecondary, boxRect, 1.0f, radius);
+    }
+
+    if (checked) {
+        if (auto* target = painter.target()) {
+            const D2D1_COLOR_F checkColor = enabled ? p.textOnAccent : p.cardFill;
+            if (auto* brush = painter.brush(checkColor)) {
+                Microsoft::WRL::ComPtr<ID2D1Factory> factory;
+                target->GetFactory(&factory);
+                Microsoft::WRL::ComPtr<ID2D1StrokeStyle> strokeStyle;
+                if (factory) {
+                    const D2D1_STROKE_STYLE_PROPERTIES props = D2D1::StrokeStyleProperties(
+                        D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_ROUND, D2D1_CAP_STYLE_FLAT,
+                        D2D1_LINE_JOIN_ROUND);
+                    factory->CreateStrokeStyle(props, nullptr, 0, &strokeStyle);
+                }
+                const D2D1_POINT_2F p0{boxRect.left + w * 0.22f, boxRect.top + h * 0.52f};
+                const D2D1_POINT_2F p1{boxRect.left + w * 0.43f, boxRect.top + h * 0.72f};
+                const D2D1_POINT_2F p2{boxRect.left + w * 0.79f, boxRect.top + h * 0.29f};
+                target->DrawLine(p0, p1, brush, 1.7f, strokeStyle.Get());
+                target->DrawLine(p1, p2, brush, 1.7f, strokeStyle.Get());
+            }
+        }
+    }
+
+    if (focused && enabled) {
+        painter.strokeRoundRect(p.accent,
+                                D2D1::RectF(boxRect.left - 2.0f, boxRect.top - 2.0f,
+                                            boxRect.right + 2.0f, boxRect.bottom + 2.0f),
+                                1.5f, radius + 1.5f);
+    }
+}
+
 D2D1_RECT_F segmentedOptionRect(const D2D1_RECT_F& track, size_t count, size_t index) {
     const float width =
         (track.right - track.left) / static_cast<float>(std::max<size_t>(1, count));

@@ -63,6 +63,8 @@ constexpr UINT_PTR kNoticeTimer = 6;
 constexpr UINT kNoticeDurationMs = 5000;
 constexpr UINT_PTR kMotionTimer = 7;
 constexpr UINT_PTR kNavScrollTimer = 8;
+constexpr UINT_PTR kIdleReleaseTimer = 9;
+constexpr UINT kIdleReleaseMs = 20000;
 using fluent::kHoverFadeMs;
 using fluent::kSegmentMotionMs;
 using fluent::kToggleMotionMs;
@@ -265,6 +267,7 @@ struct SettingsDialog::Impl {
     bool backdrop = false;
     // 关闭收尾期间忽略缩放/移动触发的重排，只让窗口先缩到 1×1 再销毁。
     bool closing = false;
+    bool idleResourcesReleased = false;
     // 仅在 Mica 生效时隐藏系统标题栏，标题栏按钮与窗口菜单由 CaptionBar 负责。
     fluent::CaptionBar caption_;
     bool customFrame() const { return caption_.active(); }
@@ -562,11 +565,48 @@ struct SettingsDialog::Impl {
         dirty.top = static_cast<LONG>(std::floor(contentViewportRect.top * scale));
         surface.invalidate(&dirty);
     }
+    void cancelIdleRelease() {
+        if (hwnd)
+            KillTimer(hwnd, kIdleReleaseTimer);
+    }
+
+    void scheduleIdleRelease() {
+        if (!hwnd || closing || idleResourcesReleased)
+            return;
+        SetTimer(hwnd, kIdleReleaseTimer, kIdleReleaseMs, nullptr);
+    }
+
+    // 最小化闲置超时后回收合成表面、主线程 D3D/D2D 设备链与文本排版缓存，恢复显示时懒重建。
+    void releaseIdleResources() {
+        cancelIdleRelease();
+        if (!hwnd || closing || !IsIconic(hwnd) || idleResourcesReleased)
+            return;
+        stopContentScroll();
+        stopNavIndicator();
+        finishMotion();
+        pageEnterPending = false;
+        stopSearchLocateHighlight();
+        navView.discardDeviceResources();
+        contentRenderer.discard();
+        contentTextCache.clear();
+        contentLayerReady = false;
+        contentCacheTop = contentCacheHeight = 0.0f;
+        contentCachePixelWidth = contentCachePixelHeight = 0;
+        surface.releaseResources();
+        idleResourcesReleased = true;
+        runtime_log::writef(L"[ui][settings] idle resources released while minimized");
+    }
+
     void updateState(const SettingsState& s) {
         if (slider_.state().open)
             commitSliderEditor();
         resetIdleAppDrag();
         sections_.update(s);
+        if (hwnd && IsIconic(hwnd)) {
+            hintHeightsDirty = true;
+            contentTextCache.clear();
+            return;
+        }
         // 状态同步会把部分行高重置为最小值；先按真实内容量测再排版，
         // 避免滚动位置被临时变矮的页面截断，量测完成后行高又恢复而形成上滑。
         measureContentRows();
@@ -1480,8 +1520,9 @@ struct SettingsDialog::Impl {
 
     static bool isSegmentedChoice(const Row& row) {
         return row.kind == ControlKind::Radio && row.id != kIdCoverEffect &&
-               row.id != kIdSpectrumStyle && row.id != kIdHoverControlStyle &&
-               row.id != kIdSongToastPosition && row.id != kIdBatteryAlertPosition &&
+               row.id != kIdSpectrumStyle && row.id != kIdInterludeIndicatorStyle &&
+               row.id != kIdHoverControlStyle && row.id != kIdSongToastPosition &&
+               row.id != kIdBatteryAlertPosition &&
                row.id != kIdIdleQuoteBackground;
     }
 
@@ -1587,6 +1628,11 @@ struct SettingsDialog::Impl {
                         requiredHeight = std::max(
                             requiredHeight, kTitleTopPadding + titleHeight + kModeGridTopGap +
                                                 kHoverControlStyleCardH + kModeGridNoteGap +
+                                                hintHeight + kHintBottomPadding);
+                    } else if (row.id == kIdInterludeIndicatorStyle) {
+                        requiredHeight = std::max(
+                            requiredHeight, kTitleTopPadding + titleHeight + kModeGridTopGap +
+                                                kInterludeStyleCardH + kModeGridNoteGap +
                                                 hintHeight + kHintBottomPadding);
                     } else {
                         requiredHeight = std::max(
@@ -2092,6 +2138,32 @@ struct SettingsDialog::Impl {
                 y += rowH + row.gapAfter;
                 continue;
             }
+            if (row.id == kIdCacheList) {
+                const float titleTop = y + kTitleTopPadding;
+                placeIcon(titleTop);
+                row.labelRect = D2D1::RectF(labelX, titleTop, innerRight,
+                                            titleTop + row.titleHeight);
+                const float hintTop = titleTop + row.titleHeight + kTitleHintGap;
+                row.hintRect = D2D1::RectF(labelX, hintTop, innerRight, hintTop + 30.0f);
+                const float listTop = y + kIdleAppsListTop;
+                const auto& items = sections_.state.cacheItems;
+                row.appItemRects.reserve(items.size());
+                row.appDeleteRects.reserve(items.size());
+                float itemTop = listTop;
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (i > 0 && items[i].protectedAsset && !items[i - 1].protectedAsset)
+                        itemTop += kCacheProtectedGap;
+                    const float actionLeft = innerRight - kPluginActionW - 12.0f;
+                    row.appItemRects.push_back(
+                        D2D1::RectF(innerX, itemTop, innerRight, itemTop + 44.0f));
+                    row.appDeleteRects.push_back(
+                        D2D1::RectF(actionLeft, itemTop + 7.0f, innerRight - 12.0f,
+                                    itemTop + 37.0f));
+                    itemTop += kIdleAppItemH;
+                }
+                y += rowH + row.gapAfter;
+                continue;
+            }
             if (row.id == kIdGenericSmtcApps || row.id == kIdCustomLocalLyricsPlayers ||
                 row.id == kIdAiTrackMatchFirstPlayers || row.id == kIdPlayerOpenRules ||
                 row.id == kIdPlaybackPriority) {
@@ -2197,7 +2269,8 @@ struct SettingsDialog::Impl {
 
                 const float gridTop = titleTop + row.titleHeight + kModeGridTopGap;
                 row.controlRect = D2D1::RectF(
-                    innerX, gridTop, innerRight, gridTop + kSongToastPositionCardH);
+                    innerX, gridTop, innerRight,
+                    gridTop + kSongToastPositionCardH * 2.0f + kSongToastPositionCardGap);
                 y += rowH + row.gapAfter;
                 continue;
             }
@@ -2211,6 +2284,23 @@ struct SettingsDialog::Impl {
                 row.controlRect = D2D1::RectF(
                     innerX, gridTop, innerRight,
                     gridTop + kSpectrumStyleCardH * 2.0f + kSpectrumStyleCardGap);
+                y += rowH + row.gapAfter;
+                continue;
+            }
+            if (row.id == kIdInterludeIndicatorStyle) {
+                const float titleTop = y + kTitleTopPadding;
+                placeIcon(titleTop);
+                row.labelRect = D2D1::RectF(labelX, titleTop, innerRight,
+                                            titleTop + row.titleHeight);
+
+                const float gridTop = titleTop + row.titleHeight + kModeGridTopGap;
+                row.controlRect = D2D1::RectF(innerX, gridTop, innerRight,
+                                              gridTop + kInterludeStyleCardH);
+                if (row.showHint) {
+                    const float hintTop = row.controlRect.bottom + kModeGridNoteGap;
+                    row.hintRect = D2D1::RectF(labelX, hintTop, innerRight,
+                                               y + rowH - kHintBottomPadding);
+                }
                 y += rowH + row.gapAfter;
                 continue;
             }
@@ -2582,6 +2672,8 @@ struct SettingsDialog::Impl {
         groupBanners.clear();
         layout();
         revealActiveNavItem();
+        if (activePage == kPerformancePage && sections_.actions.onRefreshCacheUsage)
+            sections_.actions.onRefreshCacheUsage();
         if (hwnd)
             surface.invalidate();
     }
@@ -2756,6 +2848,7 @@ struct SettingsDialog::Impl {
         };
         ctx.hoverAmount = hoverAmount();
         ctx.plugins = sections_.state.plugins;
+        ctx.cacheItems = sections_.state.cacheItems;
         ctx.playerOpenRules = sections_.state.playerOpenRules;
         ctx.playbackPriorities = sections_.state.playbackPriorities;
         ctx.leaveId = leaveId;
@@ -3108,6 +3201,10 @@ struct SettingsDialog::Impl {
                 row_painters::drawPluginList(painter, rowCtx, row);
                 continue;
             }
+            if (row.id == kIdCacheList) {
+                row_painters::drawCacheList(painter, rowCtx, row);
+                continue;
+            }
             if (row.kind == ControlKind::AppList) {
                 row_painters::drawAppList(painter, rowCtx, row);
                 continue;
@@ -3157,6 +3254,8 @@ struct SettingsDialog::Impl {
     void renderContentLayer() {
         if (!contentWindow)
             return;
+        if (contentTextCache.layouts.size() > 512)
+            contentTextCache.layouts.clear();
         // 局部重绘和滚动也可能首次提交内容；先完成量测，再计算缓存几何。
         if (hintHeightsDirty && !measureContentRows())
             return;
@@ -3352,6 +3451,19 @@ struct SettingsDialog::Impl {
                 }
                 continue;
             }
+            if (row.id == kIdCacheList) {
+                const auto& items = sections_.state.cacheItems;
+                for (size_t i = 0; i < items.size(); ++i) {
+                    if (i < row.appDeleteRects.size() && contains(row.appDeleteRects[i], x, y)) {
+                        if (!cacheItemActionEnabled(items[i]))
+                            return 0;
+                        if (option)
+                            *option = static_cast<int>(i);
+                        return row.id;
+                    }
+                }
+                continue;
+            }
             if (row.kind == ControlKind::AppList) {
                 if (row.id == kIdPlaybackPriority) {
                     const size_t count = sections_.state.playbackPriorities.size();
@@ -3511,6 +3623,11 @@ struct SettingsDialog::Impl {
             row->showHint = true;
             row->minHeight = kRowTallH;
             row->height = row->minHeight;
+            if (hwnd && IsIconic(hwnd)) {
+                hintHeightsDirty = true;
+                contentTextCache.clear();
+                return;
+            }
             layout();
             surface.invalidate();
         }
@@ -3569,6 +3686,10 @@ struct SettingsDialog::Impl {
                 UpdateWindow(hwnd);
                 return 0;
             }
+            if (wp == kIdleReleaseTimer) {
+                releaseIdleResources();
+                return 0;
+            }
             break;
         case WM_CREATE:
             search_.resetResults();
@@ -3604,7 +3725,15 @@ struct SettingsDialog::Impl {
                 return 0;
             if (wp == SIZE_MINIMIZED) {
                 closeSearchPalette(false, true);
+                scheduleIdleRelease();
                 return 0;
+            }
+            cancelIdleRelease();
+            if (idleResourcesReleased) {
+                idleResourcesReleased = false;
+                // 最小化空闲回收隐藏了导航滚动子窗；若窗口尺寸未变，layout() 不会重新显窗，需显式恢复。
+                navView.setVisible(navViewport.right > navViewport.left &&
+                                   navViewport.bottom > navViewport.top);
             }
             stopContentScroll();
             layout();
@@ -3648,13 +3777,18 @@ struct SettingsDialog::Impl {
             surface.setBackdrop(backdrop);
             caption_.update(backdrop);
             search_.refreshTheme();
+            if (IsIconic(hwnd)) {
+                hintHeightsDirty = true;
+                contentTextCache.clear();
+                return 0;
+            }
             layout();
             surface.invalidate();
             return 0;
         case WM_PAINT: {
             PAINTSTRUCT ps{};
             HDC hdc = BeginPaint(hwnd, &ps);
-            if (closing) {
+            if (closing || IsIconic(hwnd)) {
                 EndPaint(hwnd, &ps);
                 return 0;
             }
@@ -4134,6 +4268,8 @@ struct SettingsDialog::Impl {
         case WM_DESTROY:
             // 销毁期间只结束时钟；不再为临时扩大的缓存提交收缩帧。
             contentLayerReady = false;
+            cancelIdleRelease();
+            idleResourcesReleased = false;
             KillTimer(hwnd, kNoticeTimer);
             noticeText.clear();
             KillTimer(hwnd, kSliderCaretTimer);

@@ -20,6 +20,7 @@
 #include <memory>
 #include <string>
 #include <tuple>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -71,6 +72,11 @@ constexpr UINT kMsgAiSecondaryReady = WM_APP + 12;
 constexpr UINT kMsgAiTrackMatchReady = WM_APP + 13;
 constexpr UINT kMsgAiMenuCommand = WM_APP + 14;
 
+struct CandidatesBatchPayload {
+    std::vector<SearchCandidate> candidates;
+    bool done = true;
+};
+
 struct AiSecondaryPayload {
     UINT_PTR previewGeneration = 0;
     uint64_t aiGeneration = 0;
@@ -85,9 +91,38 @@ struct AiTrackMatchPayload {
     AiTrackMatchResult result;
 };
 
+std::wstring candidateDedupKey(const SearchCandidate& candidate) {
+    std::wstring id;
+    switch (candidate.source) {
+    case LyricSource::Krc:
+        id = candidate.kugouHash;
+        break;
+    case LyricSource::Qrc:
+        id = candidate.songid;
+        break;
+    case LyricSource::Lrc:
+        id = candidate.songmid;
+        break;
+    case LyricSource::Yrc:
+        id = candidate.neteaseSongId;
+        break;
+    case LyricSource::Soda:
+        id = candidate.sodaSongId;
+        break;
+    case LyricSource::Lrclib:
+        id = std::to_wstring(candidate.lrclibId);
+        break;
+    case LyricSource::LocalLrc:
+    case LyricSource::LocalAudio:
+        id = candidate.localPath;
+        break;
+    }
+    return std::to_wstring(static_cast<int>(candidate.source)) + L"|" + id;
+}
+
 void releaseResultPayload(const MSG& msg) {
     if (msg.message == kMsgCandidatesReady) {
-        delete reinterpret_cast<std::vector<SearchCandidate>*>(msg.lParam);
+        delete reinterpret_cast<CandidatesBatchPayload*>(msg.lParam);
     } else if (msg.message == kMsgPreviewLyricReady) {
         delete reinterpret_cast<std::tuple<int, bool, std::vector<LyricLine>, SongInfo>*>(
             msg.lParam);
@@ -174,6 +209,7 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
     bool targetIsNetease() const { return targetPlayer == SmtcPlayerType::NetEase; }
 
     std::vector<SearchCandidate> candidates;
+    std::unordered_set<std::wstring> candidateKeys;
     std::vector<CandidateItem> candidateItems;
     int selectedItemRow = -1;
     int selectedIdx = -1;
@@ -409,7 +445,11 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
                    aiTranslationStyleLabel(aiTranslationRequestStyle) + L"）…";
         if (aiRomanizationRequest != 0)
             return L"正在生成 AI 罗马音…";
-        return aiMessage;
+        if (!aiMessage.empty())
+            return aiMessage;
+        if (searching && !candidates.empty())
+            return L"正在继续加载更多来源…";
+        return {};
     }
 
     std::optional<ManualSearchAiService> loadAiService() {
@@ -695,7 +735,8 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
             return;
 
         AiTrackMatchRequest request;
-        request.service = service->service;
+        request.service = service->trackMatchService.model.empty() ? service->service
+                                                                   : service->trackMatchService;
         request.title = titleEdit.buffer.text;
         request.artist = artistEdit.buffer.text;
         request.album = targetAlbum;
@@ -1042,7 +1083,7 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
 
     bool isEnabled(int id) const {
         if (id == kIdSearchButton)
-            return !searching;
+            return hasVisibleText(titleEdit.buffer.text) || hasVisibleText(artistEdit.buffer.text);
         if (id == kIdAiFillButton)
             return aiFillVisible() && aiFillRequest == 0 &&
                    hasVisibleText(titleEdit.buffer.text);
@@ -1351,6 +1392,7 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
     void doSearch() {
         if (!provider)
             return;
+        provider->cancelSearchCandidates();
         const UINT_PTR generation = ++searchGeneration;
         ++previewGeneration;
         searching = true;
@@ -1361,6 +1403,7 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
         preview.setState(ManualSearchPreviewState::Empty, hwnd);
         candidateItems.clear();
         candidates.clear();
+        candidateKeys.clear();
         selectedItemRow = -1;
         selectedIdx = -1;
         hoverItemRow = -1;
@@ -1374,72 +1417,88 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
         const std::wstring artist = artistEdit.buffer.text;
         HWND hwndCopy = hwnd;
         auto aliveFlag = alive;
-        provider->searchCandidatesAsync(title, artist,
-            [hwndCopy, aliveFlag, generation](const std::vector<SearchCandidate>& result) {
+        provider->searchCandidatesStreamAsync(
+            title, artist,
+            [hwndCopy, aliveFlag, generation](const std::vector<SearchCandidate>& batch,
+                                              bool done) {
                 if (!aliveFlag->load())
                     return;
-                auto* payload = new std::vector<SearchCandidate>(result);
+                auto* payload = new CandidatesBatchPayload{batch, done};
                 if (!PostMessageW(hwndCopy, kMsgCandidatesReady, generation,
                                   reinterpret_cast<LPARAM>(payload)))
                     delete payload;
-            }, targetPlayer, targetSourceAppId);
+            },
+            targetPlayer, targetSourceAppId);
     }
 
-    void handleCandidatesReady(const std::vector<SearchCandidate>& result) {
-        candidates = result;
-        candidateContentDirty = true;
-        candidateItems.clear();
-        selectedItemRow = -1;
-        selectedIdx = -1;
-        hoverItemRow = -1;
-        candidateScroll = 0.0f;
-        candidateScrollView.setOffset(0.0f);
-        candidateWheelAccum = 0;
-        searching = false;
-        setPreviewLines({});
-
-        auto addCandidate = [this](int index) {
-            candidateItems.push_back({{}, index, false});
-        };
-        auto addGroup = [&](const wchar_t* header, LyricSource source, bool wordSync = false) {
-            bool hasHeader = false;
-            for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
-                const auto& candidate = candidates[i];
-                if (candidate.source != source ||
-                    (source == LyricSource::Lrclib && candidate.lrclibWordSync != wordSync))
-                    continue;
-                if (!hasHeader) {
-                    candidateItems.push_back({header, -1, true});
-                    hasHeader = true;
-                }
-                addCandidate(i);
+    void handleCandidatesBatch(const std::vector<SearchCandidate>& batch, bool done) {
+        const int prevSelectedIdx = selectedIdx;
+        bool added = false;
+        for (const auto& candidate : batch) {
+            if (candidateKeys.insert(candidateDedupKey(candidate)).second) {
+                candidates.push_back(candidate);
+                added = true;
             }
-        };
-        addGroup(L"本地目录歌词（LRC）", LyricSource::LocalLrc);
-        addGroup(L"本地音频内嵌歌词", LyricSource::LocalAudio);
-        if (targetIsSoda())
-            addGroup(L"汽水音乐歌词（逐字／LRC）", LyricSource::Soda);
-        if (targetIsNetease())
-            addGroup(L"网易云歌词（YRC/LRC）", LyricSource::Yrc);
-        addGroup(L"酷狗逐字歌词（KRC）", LyricSource::Krc);
-        addGroup(L"QQ 音乐逐字歌词（QRC）", LyricSource::Qrc);
-        addGroup(L"QQ 音乐逐行歌词（LRC）", LyricSource::Lrc);
-        addGroup(L"LRCLIB 逐字歌词", LyricSource::Lrclib, true);
-        addGroup(L"LRCLIB 逐行歌词（LRC）", LyricSource::Lrclib);
-        if (!targetIsNetease())
-            addGroup(L"网易云歌词（YRC/LRC）", LyricSource::Yrc);
-        if (!targetIsSoda())
-            addGroup(L"汽水音乐歌词（逐字／LRC）", LyricSource::Soda);
+        }
+        if (added) {
+            candidateContentDirty = true;
+            candidateItems.clear();
 
-        if (candidates.empty()) {
-            preview.setState(ManualSearchPreviewState::NoCandidates, hwnd);
-        } else {
-            for (int row = 0; row < static_cast<int>(candidateItems.size()); ++row) {
-                if (!candidateItems[row].header) {
-                    selectCandidateRow(row);
-                    break;
+            auto addCandidate = [this](int index) {
+                candidateItems.push_back({{}, index, false});
+            };
+            auto addGroup = [&](const wchar_t* header, LyricSource source, bool wordSync = false) {
+                bool hasHeader = false;
+                for (int i = 0; i < static_cast<int>(candidates.size()); ++i) {
+                    const auto& candidate = candidates[i];
+                    if (candidate.source != source ||
+                        (source == LyricSource::Lrclib && candidate.lrclibWordSync != wordSync))
+                        continue;
+                    if (!hasHeader) {
+                        candidateItems.push_back({header, -1, true});
+                        hasHeader = true;
+                    }
+                    addCandidate(i);
+                }
+            };
+            addGroup(L"本地目录歌词（LRC）", LyricSource::LocalLrc);
+            addGroup(L"本地音频内嵌歌词", LyricSource::LocalAudio);
+            if (targetIsSoda())
+                addGroup(L"汽水音乐歌词（逐字／LRC）", LyricSource::Soda);
+            if (targetIsNetease())
+                addGroup(L"网易云歌词（YRC/LRC）", LyricSource::Yrc);
+            addGroup(L"酷狗逐字歌词（KRC）", LyricSource::Krc);
+            addGroup(L"QQ 音乐逐字歌词（QRC）", LyricSource::Qrc);
+            addGroup(L"QQ 音乐逐行歌词（LRC）", LyricSource::Lrc);
+            addGroup(L"LRCLIB 逐字歌词", LyricSource::Lrclib, true);
+            addGroup(L"LRCLIB 逐行歌词（LRC）", LyricSource::Lrclib);
+            if (!targetIsNetease())
+                addGroup(L"网易云歌词（YRC/LRC）", LyricSource::Yrc);
+            if (!targetIsSoda())
+                addGroup(L"汽水音乐歌词（逐字／LRC）", LyricSource::Soda);
+
+            if (prevSelectedIdx >= 0) {
+                selectedItemRow = -1;
+                for (int row = 0; row < static_cast<int>(candidateItems.size()); ++row) {
+                    if (!candidateItems[row].header &&
+                        candidateItems[row].candidateIndex == prevSelectedIdx) {
+                        selectedItemRow = row;
+                        break;
+                    }
+                }
+            } else {
+                for (int row = 0; row < static_cast<int>(candidateItems.size()); ++row) {
+                    if (!candidateItems[row].header) {
+                        selectCandidateRow(row);
+                        break;
+                    }
                 }
             }
+        }
+        if (done) {
+            searching = false;
+            if (candidates.empty())
+                preview.setState(ManualSearchPreviewState::NoCandidates, hwnd);
         }
         surface.invalidate();
     }
@@ -1638,10 +1697,10 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
                 surface.invalidate();
             return 0;
         case kMsgCandidatesReady: {
-            auto* payload = reinterpret_cast<std::vector<SearchCandidate>*>(lp);
+            auto* payload = reinterpret_cast<CandidatesBatchPayload*>(lp);
             if (payload) {
                 if (wp == searchGeneration)
-                    handleCandidatesReady(*payload);
+                    handleCandidatesBatch(payload->candidates, payload->done);
                 delete payload;
             }
             return 0;
@@ -1885,6 +1944,8 @@ struct ManualSearchDialog::Impl : std::enable_shared_from_this<ManualSearchDialo
         case WM_DESTROY:
             motion.stop();
             alive->store(false);
+            if (provider)
+                provider->cancelSearchCandidates();
             dismissSecondaryMenu();
             cancelAiSecondary();
             cancelAiFill();
@@ -2034,14 +2095,18 @@ void ManualSearchDialog::setTargetSong(const std::wstring& title, const std::wst
     impl_->targetPlayer = player;
     impl_->targetAlbum = album;
     impl_->targetSourceAppId = sourceAppId;
+    if (impl_->provider)
+        impl_->provider->cancelSearchCandidates();
     ++impl_->searchGeneration;
     ++impl_->previewGeneration;
+    impl_->searching = false;
     impl_->cancelAiFill();
     impl_->cancelAiSecondary();
     impl_->dismissSecondaryMenu();
     impl_->aiMessage.clear();
     impl_->candidateItems.clear();
     impl_->candidates.clear();
+    impl_->candidateKeys.clear();
     impl_->selectedItemRow = -1;
     impl_->selectedIdx = -1;
     impl_->hoverItemRow = -1;

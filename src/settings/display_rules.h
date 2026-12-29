@@ -60,6 +60,8 @@ DisplayConstraints resolveConstraints(const AppSettings& settings, RenderMode mo
 // 悬浮窗口只承载歌词与歌曲信息，不显示频谱；频谱偏好保留，切回其他模式后恢复。
 bool spectrumRequested(const AppSettings& settings, RenderMode mode, bool vertical,
                        TaskbarViewMode viewMode);
+// 长间奏指示器选用音量律动时，仅在正常渲染模式下按需复用音频采集；不改变频谱可见性规则。
+bool interludeAudioRequested(const AppSettings& settings, RenderMode mode);
 
 // 后一次用户操作决定冲突双方的优先级；这里只修改配置，不发布界面或保存。
 enum class LyricPriority { Secondary, Effects };

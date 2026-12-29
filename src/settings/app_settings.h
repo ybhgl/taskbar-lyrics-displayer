@@ -36,7 +36,7 @@ struct MonitorTaskbarSettings {
     bool dockResourceDiskUsage = false;
     bool dockResourceBatteryUsage = false;
     bool dockResourceSmallFont = false;
-    bool dockResourceHideLabels = false;
+    ResourceLabelStyle dockResourceLabelStyle = ResourceLabelStyle::Text;
     ResourcePlacement dockResourcePlacement = ResourcePlacement::End;
     DockResourceOrder dockResourceOrder = defaultDockResourceOrder();
 
@@ -117,14 +117,15 @@ struct AppSettings {
     bool dockResourceDiskUsage_ = false;    // 磁盘利用率，默认关闭
     bool dockResourceBatteryUsage_ = false; // 电池电量，默认关闭
     bool dockResourceSmallFont_ = false; // 性能监测小字模式
-    bool dockResourceHideLabels_ = false; // 性能监测隐藏标签，仅翻页或悬停时短暂提示
+    ResourceLabelStyle dockResourceLabelStyle_ = ResourceLabelStyle::Text; // 性能监测标签样式：文字/图标/隐藏
     ResourcePlacement dockResourcePlacement_ = ResourcePlacement::End; // 仅内嵌模式生效
     DockResourceOrder dockResourceOrder_ = defaultDockResourceOrder(); // 指标显示顺序
     // 资源监视硬件选择：空串自动，否则为稳定硬件 ID；全局保存。
     ResourceHardwareSelection resourceHardwareSelection_;
     bool resourcePublicNetworkProbe_ = false; // 公网 IP 与公网延迟探测，默认关闭（会产生对外请求）
     bool taskbarContextMenuEnabled_ = true;
-    bool petVisible_ = false; // 伴听宠物：沉浸、Dock 任务栏与媒体卡片，默认关闭（本分支偏好）
+    bool petVisible_ = false; // 伴听宠物：沉浸、Dock 与内嵌任务栏，默认关闭（本分支偏好）
+    bool petEmbeddedVisible_ = false; // 内嵌模式任务栏歌词最右侧的伴听宠物，需同时开启 petVisible_
     bool hoverPlaybackControls_ = true;
     HoverControlStyle hoverControlStyle_ = HoverControlStyle::Inline;
     InlineControlDisplayMode inlineControlDisplayMode_ = InlineControlDisplayMode::Hover;
@@ -139,7 +140,7 @@ struct AppSettings {
     bool songToastEnabled_ = false;
     int songToastDurationSec_ = 4;
     bool songToastSkipFullscreen_ = true; // 前台有全屏应用时不弹出
-    bool songToastTop_ = false;           // true 中上，false 中下（默认）
+    SongToastPosition songToastPosition_ = SongToastPosition::BottomCenter;
     bool songToastFollowMouseMonitor_ = false;
     // 低电量提醒：独立于切歌弹窗的显示偏好，按设备保存阈值与是否启用。
     bool batteryAlertEnabled_ = false;
@@ -148,6 +149,7 @@ struct AppSettings {
     bool batteryAlertTop_ = false; // true 中上，false 中下（默认）
     bool batteryAlertFollowMouseMonitor_ = false;
     std::vector<battery_alert::DeviceRule> batteryAlertDevices_;
+    bool songToastInteractive_ = false; // false 鼠标穿透（默认），true 允许悬停暂停与切歌控制
     fluent::ThemeMode taskbarThemeMode_ = fluent::ThemeMode::FollowSystem;
     fluent::ThemeMode windowThemeMode_ = fluent::ThemeMode::FollowApp;
     bool spectrumOn_ = false;
@@ -182,23 +184,43 @@ struct AppSettings {
     bool aiTrackMatchEnabled_ = false; // 常规匹配失败后由 AI 识别歌名再检索
     bool aiSyllableTimingEnabled_ = false; // 逐行歌词模拟逐字时由 AI 估算音节数
     bool aiEasterEggsEnabled_ = false;     // 由 AI 结合歌词语境判定歌词彩蛋
+    bool aiPetChoreographyEnabled_ = false; // 由 AI 分析歌曲情绪编排伴听宠物的动作
+    bool aiPetRemarksEnabled_ = false;      // 由 AI 生成伴听宠物的歌曲评论
+    int petRemarkTone_ = 0;      // 0 随机，1~5 依次为温柔、俏皮、毒舌、文艺、中二
+    int petRemarkFrequency_ = 1; // 0 少、1 适中、2 多
     std::vector<GenericSmtcAppRule> aiTrackMatchFirstPlayers_; // 每首歌先由 AI 识别歌名的播放器
     AiTranslationStyle aiTranslationStyle_ = AiTranslationStyle::Standard;
     std::wstring aiBaseUrl_;
     std::wstring aiModel_;
+    // 按功能区分模型的可选覆盖；为空时跟随默认模型 aiModel_。
+    std::wstring aiSecondaryModel_;
+    std::wstring aiSyllableTimingModel_;
+    std::wstring aiEasterEggsModel_;
+    std::wstring aiPetChoreographyModel_;
+    std::wstring aiPetRemarksModel_;
+    std::wstring aiTrackMatchModel_;
     bool doubleLineLyricsEnabled_ = false;
     uint32_t lyricEffects_ = 0;
     bool lyricPlayedGradient_ = false;
     bool simulateWordByWordLyrics_ = false;
+    bool interludeIndicator_ = false; // 长前奏与长间奏期间显示进唱指示器
+    InterludeIndicatorStyle interludeIndicatorStyle_ = InterludeIndicatorStyle::Dots;
     bool convertTraditionalChinese_ = false; // 歌曲信息与歌词的繁体字转为简体显示
     LyricAlignment lyricAlignment_ = LyricAlignment::Left;
     LyricAlignment idleQuoteAlignment_ = LyricAlignment::Left;
     bool songInfoVisible_ = true;
+    SongInfoContent songInfoContent_ = SongInfoContent::TitleArtistAlbum;
+    SongInfoPosition songInfoPosition_ = SongInfoPosition::Column;
+    SongInfoAlignment songInfoAlignment_ = SongInfoAlignment::Center;
     bool albumCoverVisible_ = true;
     // 双击资源监视区域启动指定应用（默认关闭）。
     bool resourceDoubleClickLaunch_ = false;
     std::wstring resourceLaunchApp_;
     bool platformIconVisible_ = false;
+    // 暂停时隐藏的内容，仅内嵌模式生效
+    bool pauseHideLyrics_ = false;
+    bool pauseHideCover_ = false;
+    bool pauseHideSongInfo_ = false;
     AlbumCoverEffect albumCoverEffect_ = AlbumCoverEffect::Default;
     bool qqLocalLyricsEnabled_ = false;
     bool qqLocalLyricsPersistOrder_ = false;
@@ -222,12 +244,19 @@ struct AppSettings {
     bool kugouPluginEnablePrompted_ = false;
     std::wstring logDirectory_;
     int logRetentionDays_ = 30;
+    // 大类缓存容量上限（单位 MB，0 表示不限制）；内部按各桶权重与文件数护栏自动分配。
+    int mediaCacheLimitMb_ = 100;
+    int aiCacheLimitMb_ = 50;
     // 按显示器设备名保存的展示模式与模式专属效果；空时沿用上方全局字段向后兼容。
     std::vector<MonitorTaskbarSettings> monitorTaskbarSettings_;
 
     bool usesCustomPlaybackOrder() const noexcept {
         return !playbackLatestFirstOverride_ && !highPriorityPlaybackSources_.empty();
     }
+
+    const std::wstring& aiModelOverride(AiFeature feature) const;
+    std::wstring& aiModelOverrideMutable(AiFeature feature);
+    const std::wstring& effectiveAiModel(AiFeature feature) const;
 
     // 保留既有字段读取规则及主题初始化顺序；迁移标志在部分字段异常时仍保留。
     TaskbarAnchorSpec taskbarAnchor() const;

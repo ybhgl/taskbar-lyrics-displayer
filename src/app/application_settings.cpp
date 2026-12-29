@@ -1,4 +1,5 @@
 #include "app/application_internal.h"
+#include "diagnostics/self_healing.h"
 #include "graphics/composition_renderer.h"
 #include "plugins/kugou/kugou_timeline_protocol.h"
 #include "idle/holiday_festival.h"
@@ -38,6 +39,33 @@ void App::applySongInfoVisible(bool on) {
     commitAppearanceSettings();
 }
 
+void App::applySongInfoContent(int content) {
+    if (!editingMonitorScope().songInfoEditable)
+        return;
+    const int normalized = std::clamp(content, 0, 2);
+    settings_.songInfoContent_ = static_cast<SongInfoContent>(normalized);
+    logSettingInt(L"song-info-content", normalized);
+    commitAppearanceSettings();
+}
+
+void App::applySongInfoPosition(int position) {
+    if (!editingMonitorScope().songInfoPositionEditable)
+        return;
+    const int normalized = std::clamp(position, 0, 1);
+    settings_.songInfoPosition_ = static_cast<SongInfoPosition>(normalized);
+    logSettingInt(L"song-info-position", normalized);
+    commitAppearanceSettings();
+}
+
+void App::applySongInfoAlignment(int alignment) {
+    if (!editingMonitorScope().songInfoAlignmentEditable)
+        return;
+    const int normalized = std::clamp(alignment, 0, 3);
+    settings_.songInfoAlignment_ = static_cast<SongInfoAlignment>(normalized);
+    logSettingInt(L"song-info-alignment", normalized);
+    commitAppearanceSettings();
+}
+
 void App::applyAlbumCoverVisible(bool on) {
     if (!editingMonitorScope().songInfoEditable)
         return;
@@ -51,6 +79,30 @@ void App::applyPlatformIconVisible(bool on) {
         return;
     settings_.platformIconVisible_ = on;
     logSettingBool(L"platform-icon-visible", on);
+    commitAppearanceSettings();
+}
+
+void App::applyPauseHideLyrics(bool on) {
+    if (!editingMonitorScope().pauseContentEditable)
+        return;
+    settings_.pauseHideLyrics_ = on;
+    logSettingBool(L"pause-hide-lyrics", on);
+    commitAppearanceSettings();
+}
+
+void App::applyPauseHideCover(bool on) {
+    if (!editingMonitorScope().pauseContentEditable)
+        return;
+    settings_.pauseHideCover_ = on;
+    logSettingBool(L"pause-hide-cover", on);
+    commitAppearanceSettings();
+}
+
+void App::applyPauseHideSongInfo(bool on) {
+    if (!editingMonitorScope().pauseContentEditable)
+        return;
+    settings_.pauseHideSongInfo_ = on;
+    logSettingBool(L"pause-hide-song-info", on);
     commitAppearanceSettings();
 }
 
@@ -124,8 +176,18 @@ App::EditingMonitorScope App::editingMonitorScope() const {
                                                                floating.capsuleVertical,
                                                                verticalOrNoTaskbar);
     scope.songInfoEditable = scope.enabled && !floatingBar;
+    // 悬浮窗口固定按分栏显示；竖排布局（竖向任务栏、竖向胶囊）的歌曲信息不使用对齐设置。
+    scope.songInfoPositionEditable = scope.songInfoEditable && !floatingMode;
+    scope.songInfoAlignmentEditable = scope.songInfoEditable && !scope.layoutVertical;
+    scope.pauseContentEditable =
+        scope.enabled && mode == TaskbarViewMode::Embedded && scope.hasTaskbar;
+    // 与宿主一致：小任务栏退回分栏，不算歌词上方。竖向任务栏宽度不足的退回由宿主运行期判定。
+    scope.songInfoAbove = scope.songInfoPositionEditable && settings_.songInfoVisible_ &&
+                          settings_.songInfoPosition_ == SongInfoPosition::AboveLyrics &&
+                          !scope.compact;
     scope.doubleLineEditable =
-        scope.enabled && !scope.layoutVertical && !floatingPanel && !scope.compact;
+        scope.enabled && !scope.layoutVertical && !floatingPanel && !scope.compact &&
+        !scope.songInfoAbove;
     scope.idleQuoteAlignmentEditable =
         scope.enabled && !scope.layoutVertical && !floatingBar && !floatingPanel;
     scope.easterEggsAvailable = scope.enabled && !scope.layoutVertical && !scope.compact &&
@@ -213,7 +275,7 @@ void App::applyLyricEffect(int effect, bool on) {
     // 星尘跟唱需要歌词下方的空间：当前配置的显示器为胶囊或小任务栏时不调整。
     if (effect == static_cast<int>(LyricEffect::Stardust)) {
         const EditingMonitorScope scope = editingMonitorScope();
-        if (scope.floatingCapsule || scope.compact)
+        if (scope.floatingCapsule || scope.compact || scope.songInfoAbove)
             return;
     }
     settings_.lyricEffects_ = withLyricEffect(settings_.lyricEffects_,
@@ -381,7 +443,7 @@ void App::updateFloatingLayoutForMonitor(const std::wstring& deviceName,
         next.capsuleVertical != before.floating.capsuleVertical)
         syncTaskbarOrientation();
     if (next.style != before.floating.style)
-        syncAiEasterEggs();
+        syncAiSongAnalysis();
     if (next.ignoreFullscreenRenderMode != before.floating.ignoreFullscreenRenderMode)
         syncFullscreenRenderMode(true);
     if (continuous) {
@@ -519,6 +581,20 @@ void App::applyFloatingPanelFanCurvature(int percent) {
     updateFloatingLayoutForMonitor(
         {}, [value](FloatingLayout& layout) { layout.panelFanCurvature = value; },
         L"floating-panel-fan-curvature", value, true);
+}
+
+void App::applyFloatingPanelDepthBlur(bool on) {
+    updateFloatingLayoutForMonitor(
+        {}, [on](FloatingLayout& layout) { layout.panelDepthBlur = on; },
+        L"floating-panel-depth-blur", on ? 1 : 0);
+}
+
+void App::applyFloatingPanelDepthBlurStrength(int percent) {
+    const int value =
+        std::clamp(percent, kFloatingPanelDepthBlurMin, kFloatingPanelDepthBlurMax);
+    updateFloatingLayoutForMonitor(
+        {}, [value](FloatingLayout& layout) { layout.panelDepthBlurStrength = value; },
+        L"floating-panel-depth-blur-strength", value, true);
 }
 
 void App::applyEmbeddedLength(int percent) {
@@ -686,6 +762,7 @@ void App::flushBackgroundBlurSettingsSave() {
         logSettingInt(L"floating-panel-yaw", profile.floating.panelYaw);
         logSettingInt(L"floating-panel-opacity", profile.floating.panelBackgroundOpacity);
         logSettingInt(L"floating-panel-fan-curvature", profile.floating.panelFanCurvature);
+        logSettingInt(L"floating-panel-depth-blur-strength", profile.floating.panelDepthBlurStrength);
     }
     if (embeddedLengthLogPending_) {
         embeddedLengthLogPending_ = false;
@@ -908,14 +985,16 @@ void App::applyDockResourceSmallFont(bool on) {
     saveSettings();
 }
 
-void App::applyDockResourceHideLabels(bool on) {
+void App::applyDockResourceLabelStyle(int style) {
+    const int clamped = std::clamp(style, 0, 2);
+    const ResourceLabelStyle value = static_cast<ResourceLabelStyle>(clamped);
     const auto displays = enumerateTaskbarDisplays();
     const std::wstring targetId = resolveEditingMonitorDeviceName(displays);
-    updateMonitorSettings(targetId, [on](MonitorTaskbarSettings& profile) {
-        profile.dockResourceHideLabels = on;
+    updateMonitorSettings(targetId, [value](MonitorTaskbarSettings& profile) {
+        profile.dockResourceLabelStyle = value;
     });
     applyDockResourceVisibility();
-    logSettingBool(L"dock-resource-hide-labels", on);
+    logSettingInt(L"dock-resource-label-style", clamped);
     saveSettings();
 }
 
@@ -1041,6 +1120,8 @@ TaskbarAppearance App::appearanceForHost(bool vertical, RenderMode mode,
     context.playedColor = effectivePlayedColor(context.lyricAppearance);
     context.albumColor = playback_.state().albumColor_;
     context.albumColorAvailable = playback_.state().hasAlbumColor_;
+    context.lyricAlbumColorAvailable =
+        playback_.state().hasAlbumColor_ || playback_.state().hasRetainedAlbumColor_;
     context.floatingCardBackground = effectiveFloatingCardBackgroundColor();
     context.festival = lyricEggFestival_;
     return resolveTaskbarAppearance(settings_, context);
@@ -1079,7 +1160,7 @@ void App::syncLyricEggFestival() {
 void App::applyEffectiveTaskbarSettings() {
     publishTaskbarAppearance();
     syncTaskbarView(monitor.snapshot());
-    syncAiEasterEggs();
+    syncAiSongAnalysis();
 }
 
 bool App::hostIgnoresFullscreenRenderMode(const TaskbarHost* host) const {
@@ -1219,7 +1300,7 @@ void App::applyRenderMode(int mode) {
 void App::updateFullscreenCheckTimer() {
     if (!trayHwnd)
         return;
-    if (settings_.fullscreenRenderModeEnabled_ && !shutdownRequested_)
+    if (settings_.fullscreenRenderModeEnabled_ && !shutdownRequested_ && !displaySuspended_)
         SetTimer(trayHwnd, kTimerFullscreenCheck, kFullscreenCheckMs, nullptr);
     else
         KillTimer(trayHwnd, kTimerFullscreenCheck);
@@ -1298,6 +1379,16 @@ void App::applyPetVisible(bool on) {
     settings_.petVisible_ = on;
     logSettingBool(L"pet-visible", on);
     commitAppearanceSettings();
+    syncAiSongAnalysis();
+}
+
+void App::applyPetEmbeddedVisible(bool on) {
+    if (!settings_.petVisible_)
+        return;
+    settings_.petEmbeddedVisible_ = on;
+    logSettingBool(L"pet-embedded-visible", on);
+    commitAppearanceSettings();
+    syncAiSongAnalysis();
 }
 
 void App::applyHoverControlStyle(int style) {
@@ -1413,10 +1504,19 @@ void App::applySongToastFollowMouseMonitor(bool follow) {
 }
 
 void App::applySongToastPosition(int position) {
-    settings_.songToastTop_ = position == 0;
+    const int clamped = std::clamp(position, 0, static_cast<int>(SongToastPosition::BottomRight));
+    settings_.songToastPosition_ = static_cast<SongToastPosition>(clamped);
     if (songToast_)
-        songToast_->setPlacementTop(settings_.songToastTop_);
-    logSettingInt(L"song-toast-position", settings_.songToastTop_ ? 0 : 1);
+        songToast_->setPosition(settings_.songToastPosition_);
+    logSettingInt(L"song-toast-position", clamped);
+    saveSettings();
+}
+
+void App::applySongToastInteractive(bool interactive) {
+    settings_.songToastInteractive_ = interactive;
+    if (songToast_)
+        songToast_->setInteractive(interactive);
+    logSettingBool(L"song-toast-interactive", interactive);
     saveSettings();
 }
 
@@ -1548,7 +1648,7 @@ void App::syncToastCardThemes() {
 }
 
 void App::notifySongToast() {
-    if (isMinimalRenderMode() || !settings_.songToastEnabled_ ||
+    if (displaySuspended_ || isMinimalRenderMode() || !settings_.songToastEnabled_ ||
         presentation_.frame().media.title.empty())
         return;
     if (settings_.songToastSkipFullscreen_ && foregroundFullscreen())
@@ -1559,8 +1659,12 @@ void App::notifySongToast() {
             return;
         toast->setEnabled(true);
         toast->setDurationSec(settings_.songToastDurationSec_);
-        toast->setPlacementTop(settings_.songToastTop_);
+        toast->setPosition(settings_.songToastPosition_);
         toast->setFollowMouseMonitor(settings_.songToastFollowMouseMonitor_);
+        toast->setInteractive(settings_.songToastInteractive_);
+        toast->setControlCallback([this](MediaControl c, uint64_t sessionGeneration) {
+            onControl(c, sessionGeneration, 0);
+        });
         songToast_ = std::move(toast);
     }
     songToast_->setCardTheme(toastCardTheme());
@@ -2071,7 +2175,7 @@ void App::applyAiServiceEnabled(bool on) {
     publishTaskbarAppearance();
     syncAiSecondary();
     syncAiSyllables();
-    syncAiEasterEggs();
+    syncAiSongAnalysis();
     if (on)
         playback_.startAiTrackMatch();
     else
@@ -2122,6 +2226,22 @@ void App::applyAiSyllableTimingEnabled(bool on) {
     refreshSettingsDialog(true);
 }
 
+bool App::resolveAiServiceConfig(AiFeature feature, AiServiceConfig& out) {
+    out = {};
+    if (!aiServiceActive())
+        return false;
+    out.baseUrl = settings_.aiBaseUrl_;
+    out.model = settings_.effectiveAiModel(feature);
+    if (out.model.empty())
+        return false;
+    if (!ai_secondary::loadApiKey(out.apiKey)) {
+        aiApiKeyConfigured_ = false;
+        refreshSettingsDialog(true);
+        return false;
+    }
+    return true;
+}
+
 void App::syncAiSyllables() {
     if (!settings_.simulateWordByWordLyrics_ || !settings_.aiSyllableTimingEnabled_ ||
         !aiServiceActive()) {
@@ -2130,12 +2250,9 @@ void App::syncAiSyllables() {
     }
     if (!playback_.aiSyllablesRequestable())
         return;
-    AiServiceConfig service{settings_.aiBaseUrl_, settings_.aiModel_, {}};
-    if (!ai_secondary::loadApiKey(service.apiKey)) {
-        aiApiKeyConfigured_ = false;
-        refreshSettingsDialog(true);
+    AiServiceConfig service;
+    if (!resolveAiServiceConfig(AiFeature::SyllableTiming, service))
         return;
-    }
     playback_.requestAiSyllables(service, aiSyllableTimingCacheDir());
 }
 
@@ -2145,7 +2262,7 @@ void App::applyAiEasterEggsEnabled(bool on) {
     settings_.aiEasterEggsEnabled_ = on;
     logSettingBool(L"ai-easter-eggs", on);
     commitAppearanceSettings();
-    syncAiEasterEggs();
+    syncAiSongAnalysis();
 }
 
 bool App::anyHostDisplaysLyricEasterEggs() const {
@@ -2164,26 +2281,188 @@ bool App::anyHostDisplaysLyricEasterEggs() const {
     return supported;
 }
 
-void App::syncAiEasterEggs() {
-    if (!settings_.aiEasterEggsEnabled_ || !aiServiceActive()) {
-        playback_.clearAiEasterEggs();
+void App::applyAiPetChoreographyEnabled(bool on) {
+    settings_.aiPetChoreographyEnabled_ = on;
+    logSettingBool(L"ai-pet-choreography", on);
+    saveSettings();
+    syncAiSongAnalysis();
+    refreshSettingsDialog(true);
+}
+
+bool App::anyHostShowsPet() const {
+    if (!settings_.petVisible_)
+        return false;
+    bool shown = false;
+    forEachHost([&](const TaskbarHost* host) {
+        if (shown)
+            return;
+        const RenderMode mode = effectiveRenderModeForHost(host);
+        if (mode == RenderMode::Minimal || mode == RenderMode::Stopped)
+            return;
+        const bool vertical = host->isVerticalTaskbar();
+        if (vertical)
+            return;
+        // 宠物出现在横向的沉浸与 Dock 模式，以及开启内嵌宠物的标准高度内嵌任务栏。
+        const TaskbarViewMode view = display_rules::effectiveTaskbarViewMode(
+            monitorSettingsForHost(host).viewMode, vertical);
+        if (view == TaskbarViewMode::Immersive || view == TaskbarViewMode::AppBar)
+            shown = true;
+        else if (view == TaskbarViewMode::Embedded && settings_.petEmbeddedVisible_ &&
+                 !host->isCompactTaskbar())
+            shown = true;
+    });
+    return shown;
+}
+
+void App::applyAiPetRemarksEnabled(bool on) {
+    settings_.aiPetRemarksEnabled_ = on;
+    logSettingBool(L"ai-pet-remarks", on);
+    saveSettings();
+    syncAiSongAnalysis();
+    refreshSettingsDialog(true);
+}
+
+void App::applyPetRemarkTone(int tone) {
+    tone = std::clamp(tone, 0, kPetRemarkToneCount);
+    if (tone == settings_.petRemarkTone_)
         return;
+    settings_.petRemarkTone_ = tone;
+    logSettingInt(L"pet-remark-tone", tone);
+    saveSettings();
+    // 已收到的评论属于旧语气，撤下后按新语气重新请求。
+    playback_.clearAiPetRemarks();
+    syncAiSongAnalysis();
+    refreshSettingsDialog(true);
+}
+
+void App::applyPetRemarkFrequency(int frequency) {
+    frequency = std::clamp(frequency, 0, 2);
+    if (frequency == settings_.petRemarkFrequency_)
+        return;
+    settings_.petRemarkFrequency_ = frequency;
+    logSettingInt(L"pet-remark-frequency", frequency);
+    commitAppearanceSettings();
+}
+
+PetRemarkContext App::petRemarkContext() const {
+    static constexpr const wchar_t* kWeekdays[] = {L"周日", L"周一", L"周二", L"周三",
+                                                   L"周四", L"周五", L"周六"};
+    const std::time_t now = std::time(nullptr);
+    std::tm local{};
+    localtime_s(&local, &now);
+    PetRemarkContext context;
+    const int hour = local.tm_hour;
+    context.daypart = hour < 5    ? L"深夜"
+                      : hour < 8  ? L"清晨"
+                      : hour < 11 ? L"上午"
+                      : hour < 13 ? L"中午"
+                      : hour < 17 ? L"下午"
+                      : hour < 19 ? L"傍晚"
+                      : hour < 23 ? L"晚上"
+                                  : L"深夜";
+    context.weekday = kWeekdays[std::clamp(local.tm_wday, 0, 6)];
+    switch (lyricEggFestival_) {
+    case LyricEggFestival::NewYear:
+        context.festival = L"元旦";
+        break;
+    case LyricEggFestival::SpringFestival:
+        context.festival = L"春节";
+        break;
+    case LyricEggFestival::Qingming:
+        context.festival = L"清明节";
+        break;
+    case LyricEggFestival::LabourDay:
+        context.festival = L"劳动节";
+        break;
+    case LyricEggFestival::DragonBoat:
+        context.festival = L"端午节";
+        break;
+    case LyricEggFestival::MidAutumn:
+        context.festival = L"中秋节";
+        break;
+    case LyricEggFestival::NationalDay:
+        context.festival = L"国庆节";
+        break;
+    case LyricEggFestival::None:
+    default:
+        break;
     }
-    if (!anyHostDisplaysLyricEasterEggs() || !playback_.aiEasterEggsRequestable())
+    return context;
+}
+
+void App::syncAiSongAnalysis() {
+    const bool serviceOn = aiServiceActive();
+
+    const bool eggsEnabled = settings_.aiEasterEggsEnabled_ && serviceOn;
+    if (!eggsEnabled)
+        playback_.clearAiEasterEggs();
+    const bool choreoEnabled =
+        settings_.aiPetChoreographyEnabled_ && settings_.petVisible_ && serviceOn;
+    if (!choreoEnabled)
+        playback_.clearAiPetChoreography();
+    const bool remarksEnabled =
+        settings_.aiPetRemarksEnabled_ && settings_.petVisible_ && serviceOn;
+    if (!remarksEnabled)
+        playback_.clearAiPetRemarks();
+
+    bool wantEggs = false;
+    if (eggsEnabled && anyHostDisplaysLyricEasterEggs() && playback_.aiEasterEggsRequestable()) {
+        const auto& lines = playback_.state().currentLyrics_;
+        wantEggs = settings_.simulateWordByWordLyrics_ ||
+                   std::any_of(lines.begin(), lines.end(),
+                               [](const LyricLine& line) { return !line.chars.empty(); });
+    }
+    const bool hostShowsPet = (choreoEnabled || remarksEnabled) && anyHostShowsPet();
+    const bool wantChoreo = choreoEnabled && hostShowsPet && playback_.aiPetChoreographyRequestable();
+    const bool wantRemarks = remarksEnabled && hostShowsPet && playback_.aiPetRemarksRequestable();
+
+    if (!wantEggs && !wantChoreo && !wantRemarks)
         return;
-    // 彩蛋按逐字时间触发，逐行歌词未开启模拟逐字时不请求。
-    const auto& lines = playback_.state().currentLyrics_;
-    if (!settings_.simulateWordByWordLyrics_ &&
-        std::none_of(lines.begin(), lines.end(),
-                     [](const LyricLine& line) { return !line.chars.empty(); }))
-        return;
-    AiServiceConfig service{settings_.aiBaseUrl_, settings_.aiModel_, {}};
-    if (!ai_secondary::loadApiKey(service.apiKey)) {
+
+    std::wstring apiKey;
+    if (!ai_secondary::loadApiKey(apiKey)) {
         aiApiKeyConfigured_ = false;
         refreshSettingsDialog(true);
         return;
     }
-    playback_.requestAiEasterEggs(service, aiEasterEggsCacheDir());
+
+    // 按实际生效的模型归组：使用同一模型的彩蛋、宠物编排与评论自动合并为单次请求。
+    std::vector<AiSongAnalysisBatchOptions> batches;
+    auto bucketFor = [&](AiFeature feature) -> AiSongAnalysisBatchOptions& {
+        const std::wstring& model = settings_.effectiveAiModel(feature);
+        for (auto& batch : batches) {
+            if (batch.service.model == model)
+                return batch;
+        }
+        AiSongAnalysisBatchOptions batch;
+        batch.service = AiServiceConfig{settings_.aiBaseUrl_, model, apiKey};
+        batches.push_back(std::move(batch));
+        return batches.back();
+    };
+
+    if (wantEggs) {
+        auto& batch = bucketFor(AiFeature::EasterEggs);
+        batch.wantEasterEggs = true;
+        batch.easterEggsCacheDir = aiEasterEggsCacheDir();
+    }
+    if (wantChoreo) {
+        auto& batch = bucketFor(AiFeature::PetChoreography);
+        batch.wantPetChoreography = true;
+        batch.petChoreographyCacheDir = aiPetChoreographyCacheDir();
+    }
+    if (wantRemarks) {
+        auto& batch = bucketFor(AiFeature::PetRemarks);
+        batch.wantPetRemarks = true;
+        if (settings_.petRemarkTone_ > 0) {
+            batch.petRemarkTone = static_cast<PetRemarkTone>(
+                std::clamp(settings_.petRemarkTone_ - 1, 0, kPetRemarkToneCount - 1));
+        }
+        batch.petRemarkContext = petRemarkContext();
+        batch.petRemarksCacheDir = aiPetRemarksCacheDir();
+    }
+
+    for (const auto& batch : batches)
+        playback_.requestAiSongAnalysis(batch);
 }
 
 void App::applyOnboardingPreset(int preset) {
@@ -2230,14 +2509,20 @@ std::optional<AiTrackMatchOptions> App::aiTrackMatchOptions(const SmtcSnapshot& 
         (identifyFirst && !aiTrackMatchIdentifiesFirst(snap)))
         return std::nullopt;
     AiTrackMatchOptions options;
-    options.service = {settings_.aiBaseUrl_, settings_.aiModel_, {}};
-    if (!ai_secondary::loadApiKey(options.service.apiKey)) {
-        aiApiKeyConfigured_ = false;
-        refreshSettingsDialog(true);
+    if (!resolveAiServiceConfig(AiFeature::TrackMatch, options.service))
         return std::nullopt;
-    }
     options.cacheDir = aiTrackMatchCacheDir();
     return options;
+}
+
+std::wstring App::onlineLyricsCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\online_lyrics";
+}
+
+std::wstring App::coverCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\cover_cache";
 }
 
 std::wstring App::aiSecondaryCacheDir() const {
@@ -2258,6 +2543,16 @@ std::wstring App::aiSyllableTimingCacheDir() const {
 std::wstring App::aiEasterEggsCacheDir() const {
     const std::wstring dir = configDir();
     return dir.empty() ? std::wstring() : dir + L"\\ai_easter_eggs";
+}
+
+std::wstring App::aiPetChoreographyCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\ai_pet_choreography";
+}
+
+std::wstring App::aiPetRemarksCacheDir() const {
+    const std::wstring dir = configDir();
+    return dir.empty() ? std::wstring() : dir + L"\\ai_pet_remarks";
 }
 
 std::vector<fluent::FluentMenuItem> App::aiTranslationStyleMenuItems(int idBase) const {
@@ -2307,12 +2602,10 @@ std::optional<ManualSearchAiService> App::manualSearchAiService() {
     if (!aiServiceActive())
         return std::nullopt;
     ManualSearchAiService value;
-    value.service = {settings_.aiBaseUrl_, settings_.aiModel_, {}};
-    if (!ai_secondary::loadApiKey(value.service.apiKey)) {
-        aiApiKeyConfigured_ = false;
-        refreshSettingsDialog(true);
+    if (!resolveAiServiceConfig(AiFeature::Secondary, value.service))
         return std::nullopt;
-    }
+    value.trackMatchService = value.service;
+    value.trackMatchService.model = settings_.effectiveAiModel(AiFeature::TrackMatch);
     value.secondaryCacheDir = aiSecondaryCacheDir();
     value.trackMatchCacheDir = aiTrackMatchCacheDir();
     return value;
@@ -2377,13 +2670,10 @@ void App::syncAiSecondary(bool userInitiated) {
             continue;
         }
         if (!service) {
-            service = AiServiceConfig{settings_.aiBaseUrl_, settings_.aiModel_, {}};
-            if (!ai_secondary::loadApiKey(service->apiKey)) {
-                aiApiKeyConfigured_ = false;
-                service.reset();
-                refreshSettingsDialog(true);
+            AiServiceConfig resolved;
+            if (!resolveAiServiceConfig(AiFeature::Secondary, resolved))
                 continue;
-            }
+            service = std::move(resolved);
         }
         started = playback_.requestAiSecondary(kind, *service, target, aiSecondaryCacheDir(),
                                                userInitiated) ||
@@ -2466,11 +2756,15 @@ void App::editAiServiceField(int field) {
             runtime_log::writef(L"[settings] ai-api-key configured=%d", aiApiKeyConfigured_ ? 1 : 0);
         }
         resetAiServiceStatus();
+        aiModelListCache_.clear();
+        aiModelListCachedBaseUrl_.clear();
         playback_.clearAiSyllables();
         playback_.clearAiEasterEggs();
+        playback_.clearAiPetChoreography();
+        playback_.clearAiPetRemarks();
         syncAiSecondary(true);
         syncAiSyllables();
-        syncAiEasterEggs();
+        syncAiSongAnalysis();
         syncManualSearchAi();
         refreshSettingsDialog(true);
     });
@@ -2487,17 +2781,35 @@ void App::resetAiServiceStatus() {
     aiModelStatus_.clear();
 }
 
-void App::fetchAiModels() {
+void App::pickAiModel(AiFeature target) {
     if (!settings_.aiServiceEnabled_ || aiModelsLoading_ || settings_.aiBaseUrl_.empty() ||
         !aiApiKeyConfigured_)
         return;
+    GetCursorPos(&aiModelMenuPoint_);
+    aiModelPickerTarget_ = target;
+    if (!aiModelListCache_.empty() && aiModelListCachedBaseUrl_ == settings_.aiBaseUrl_) {
+        showAiModelMenu(target);
+        return;
+    }
+    fetchAiModels(target, false);
+}
+
+void App::fetchAiModels(AiFeature target, bool forceRefresh) {
+    if (!settings_.aiServiceEnabled_ || aiModelsLoading_ || settings_.aiBaseUrl_.empty() ||
+        !aiApiKeyConfigured_)
+        return;
+    if (forceRefresh) {
+        aiModelListCache_.clear();
+        aiModelListCachedBaseUrl_.clear();
+    }
     AiServiceConfig service{settings_.aiBaseUrl_, {}, {}};
     if (!ai_secondary::loadApiKey(service.apiKey)) {
         aiApiKeyConfigured_ = false;
         refreshSettingsDialog(true);
         return;
     }
-    GetCursorPos(&aiModelMenuPoint_);
+    aiModelPickerTarget_ = target;
+    aiModelListRequestBaseUrl_ = settings_.aiBaseUrl_;
     aiModelsLoading_ = true;
     aiModelStatus_ = L"正在获取模型列表…";
     const uint64_t revision = ++aiModelListRevision_;
@@ -2520,15 +2832,27 @@ void App::onAiModelListReady(std::unique_ptr<AiModelListPayload> payload) {
         return;
     }
     aiModelStatus_.clear();
+    aiModelListCache_ = std::move(payload->result.models);
+    aiModelListCachedBaseUrl_ = aiModelListRequestBaseUrl_;
     refreshSettingsDialog(true);
     if (!settingsDialog || !settingsDialog->isOpen())
+        return;
+    showAiModelMenu(aiModelPickerTarget_);
+}
+
+void App::showAiModelMenu(AiFeature target) {
+    if (!settingsDialog || !settingsDialog->isOpen() || aiModelListCache_.empty())
         return;
 
     // 保留接口返回顺序。菜单没有滚动能力：总数超过 kMaxItems 时按服务商分组为子菜单，
     // 单个服务商仍超过上限时再按顺序拆成若干段。
     constexpr size_t kMaxItems = 20;
-    const auto models =
-        std::make_shared<const std::vector<AiModelInfo>>(std::move(payload->result.models));
+    const auto models = std::make_shared<const std::vector<AiModelInfo>>(aiModelListCache_);
+    const int kCmdFollowDefault = static_cast<int>(models->size()) + 1;
+    const int kCmdRefreshModels = static_cast<int>(models->size()) + 2;
+    const std::wstring currentValue =
+        target == AiFeature::Default ? settings_.aiModel_ : settings_.aiModelOverride(target);
+
     auto modelItems = [&](const std::vector<size_t>& indices) {
         std::vector<fluent::FluentMenuItem> items;
         for (const size_t i : indices) {
@@ -2542,14 +2866,15 @@ void App::onAiModelListReady(std::unique_ptr<AiModelListPayload> payload) {
             fluent::FluentMenuItem item;
             item.id = static_cast<int>(i) + 1;
             item.text = nameUnique ? model.name : model.id;
-            item.checked = model.id == settings_.aiModel_;
+            item.checked = !currentValue.empty() && model.id == currentValue;
             items.push_back(std::move(item));
         }
         return items;
     };
     auto anySelected = [&](const std::vector<size_t>& indices) {
-        return std::any_of(indices.begin(), indices.end(),
-                           [&](size_t i) { return (*models)[i].id == settings_.aiModel_; });
+        return !currentValue.empty() &&
+               std::any_of(indices.begin(), indices.end(),
+                           [&](size_t i) { return (*models)[i].id == currentValue; });
     };
     std::vector<std::pair<std::wstring, std::vector<size_t>>> groups;
     for (size_t i = 0; i < models->size(); ++i) {
@@ -2563,12 +2888,26 @@ void App::onAiModelListReady(std::unique_ptr<AiModelListPayload> payload) {
         it->second.push_back(i);
     }
     std::vector<fluent::FluentMenuItem> menu;
+    if (target != AiFeature::Default) {
+        fluent::FluentMenuItem follow;
+        follow.id = kCmdFollowDefault;
+        follow.text = settings_.aiModel_.empty()
+                          ? std::wstring(L"跟随默认模型")
+                          : L"跟随默认模型（" + settings_.aiModel_ + L"）";
+        follow.checked = currentValue.empty();
+        menu.push_back(std::move(follow));
+        fluent::FluentMenuItem sep;
+        sep.separator = true;
+        menu.push_back(std::move(sep));
+    }
     if (models->size() <= kMaxItems || groups.size() <= 1) {
         std::vector<size_t> all;
         for (const auto& group : groups)
             all.insert(all.end(), group.second.begin(), group.second.end());
         if (all.size() <= kMaxItems) {
-            menu = modelItems(all);
+            auto flat = modelItems(all);
+            menu.insert(menu.end(), std::make_move_iterator(flat.begin()),
+                        std::make_move_iterator(flat.end()));
             groups.clear();
         }
     }
@@ -2578,7 +2917,8 @@ void App::onAiModelListReady(std::unique_ptr<AiModelListPayload> payload) {
         for (size_t part = 0; part < parts; ++part) {
             const std::vector<size_t> slice(
                 indices.begin() + static_cast<ptrdiff_t>(part * kMaxItems),
-                indices.begin() + static_cast<ptrdiff_t>(std::min(indices.size(), (part + 1) * kMaxItems)));
+                indices.begin() +
+                    static_cast<ptrdiff_t>(std::min(indices.size(), (part + 1) * kMaxItems)));
             fluent::FluentMenuItem group;
             group.text = parts > 1 ? title + L"（" + std::to_wstring(part + 1) + L"）" : title;
             group.rightText = std::to_wstring(slice.size());
@@ -2587,27 +2927,118 @@ void App::onAiModelListReady(std::unique_ptr<AiModelListPayload> payload) {
             menu.push_back(std::move(group));
         }
     }
+    {
+        fluent::FluentMenuItem sep;
+        sep.separator = true;
+        menu.push_back(std::move(sep));
+        fluent::FluentMenuItem refresh;
+        refresh.id = kCmdRefreshModels;
+        refresh.text = L"刷新模型列表";
+        menu.push_back(std::move(refresh));
+    }
+
     fluent::FluentMenu::show(settingsDialog->hwnd(), aiModelMenuPoint_, std::move(menu),
-                             [this, models](int cmd) {
+                             [this, models, target, kCmdFollowDefault, kCmdRefreshModels](int cmd) {
+                                 if (cmd == kCmdRefreshModels) {
+                                     fetchAiModels(target, true);
+                                     return;
+                                 }
+                                 if (cmd == kCmdFollowDefault && target != AiFeature::Default) {
+                                     applyAiModel(target, L"");
+                                     return;
+                                 }
                                  if (cmd <= 0 || static_cast<size_t>(cmd) > models->size())
                                      return;
-                                 const std::wstring& model =
-                                     (*models)[static_cast<size_t>(cmd) - 1].id;
-                                 if (model == settings_.aiModel_)
-                                     return;
-                                 settings_.aiModel_ = model;
-                                 runtime_log::writef(L"[settings] ai-model=%s", model.c_str());
-                                 saveSettings();
-                                 ++aiConnectionTestRevision_;
-                                 aiConnectionTesting_ = false;
-                                 aiConnectionStatus_.clear();
-                                 playback_.clearAiSyllables();
-                                 playback_.clearAiEasterEggs();
-                                 syncAiSecondary(true);
-                                 syncAiSyllables();
-                                 syncAiEasterEggs();
-                                 refreshSettingsDialog(true);
+                                 applyAiModel(target, (*models)[static_cast<size_t>(cmd) - 1].id);
                              });
+}
+
+void App::applyAiModel(AiFeature target, const std::wstring& model) {
+    auto refreshSecondary = [this] {
+        // 已展示的旧模型 AI 辅助歌词先撤回接口内容，再按新模型重新同步。
+        playback_.showSourceSecondary(AiSecondaryKind::Translation);
+        playback_.showSourceSecondary(AiSecondaryKind::Romanization);
+        syncAiSecondary(true);
+    };
+
+    if (target == AiFeature::Default) {
+        if (model == settings_.aiModel_)
+            return;
+        settings_.aiModel_ = model;
+        runtime_log::writef(L"[settings] ai-model=%s", model.c_str());
+        saveSettings();
+        ++aiConnectionTestRevision_;
+        aiConnectionTesting_ = false;
+        aiConnectionStatus_.clear();
+        // 只刷新跟随默认模型的功能，已单独指定覆盖模型的功能不受影响。
+        if (settings_.aiSecondaryModel_.empty())
+            refreshSecondary();
+        if (settings_.aiSyllableTimingModel_.empty()) {
+            playback_.clearAiSyllables();
+            syncAiSyllables();
+        }
+        bool refreshAnalysis = false;
+        if (settings_.aiEasterEggsModel_.empty()) {
+            playback_.clearAiEasterEggs();
+            refreshAnalysis = true;
+        }
+        if (settings_.aiPetChoreographyModel_.empty()) {
+            playback_.clearAiPetChoreography();
+            refreshAnalysis = true;
+        }
+        if (settings_.aiPetRemarksModel_.empty()) {
+            playback_.clearAiPetRemarks();
+            refreshAnalysis = true;
+        }
+        if (refreshAnalysis)
+            syncAiSongAnalysis();
+        if (settings_.aiTrackMatchModel_.empty() && settings_.aiTrackMatchEnabled_) {
+            playback_.invalidateAiTrackMatchCacheState();
+            playback_.startAiTrackMatch();
+        }
+        syncManualSearchAi();
+        refreshSettingsDialog(true);
+        return;
+    }
+
+    std::wstring& slot = settings_.aiModelOverrideMutable(target);
+    if (slot == model)
+        return;
+    slot = model;
+    runtime_log::writef(L"[settings] ai-feature-model feature=%d model=%s",
+                        static_cast<int>(target), model.empty() ? L"<default>" : model.c_str());
+    saveSettings();
+    switch (target) {
+    case AiFeature::Secondary:
+        refreshSecondary();
+        break;
+    case AiFeature::SyllableTiming:
+        playback_.clearAiSyllables();
+        syncAiSyllables();
+        break;
+    case AiFeature::EasterEggs:
+        playback_.clearAiEasterEggs();
+        syncAiSongAnalysis();
+        break;
+    case AiFeature::PetChoreography:
+        playback_.clearAiPetChoreography();
+        syncAiSongAnalysis();
+        break;
+    case AiFeature::PetRemarks:
+        playback_.clearAiPetRemarks();
+        syncAiSongAnalysis();
+        break;
+    case AiFeature::TrackMatch:
+        playback_.invalidateAiTrackMatchCacheState();
+        if (settings_.aiTrackMatchEnabled_)
+            playback_.startAiTrackMatch();
+        break;
+    case AiFeature::Default:
+    default:
+        break;
+    }
+    syncManualSearchAi();
+    refreshSettingsDialog(true);
 }
 
 void App::testAiConnection() {
@@ -2803,6 +3234,8 @@ void App::loadSettings() {
     settings_.logDirectory_ = runtime_log::RuntimeLogger::defaultDirectory();
     bool migrateLegacyLogDirectory = false;
     playback_.lyricProvider().setManualOverrideDir(dir + L"\\manual_lyrics");
+    playback_.lyricProvider().setOnlineCacheDir(dir + L"\\online_lyrics");
+    playback_.cover().setCacheDir(dir + L"\\cover_cache");
     playback_.lyricProvider().setQqLyricOrderDir(dir + L"\\manual_lyrics_settings");
     playback_.lyricProvider().setCustomLocalLyricOrderDir(dir + L"\\local_lyrics_order");
     fluent::setThemeModes(settings_.taskbarThemeMode_, settings_.windowThemeMode_);
@@ -2813,6 +3246,9 @@ void App::loadSettings() {
             return;
         }
         if (loaded.status == settings_store::LoadStatus::OpenError) {
+            diagnostics::self_healing::record(diagnostics::HealingCategory::SettingsFallback,
+                                              diagnostics::HealingOutcome::Degraded,
+                                              "load_settings_open_error", "fallback_to_defaults");
             showSettingsError(L"load-open",
                               L"无法打开设置文件，可能是权限不足或文件正被其他程序占用。\n\n"
                               L"程序将继续使用当前可用设置。\n\n"
@@ -2822,6 +3258,9 @@ void App::loadSettings() {
             return;
         }
         if (loaded.status == settings_store::LoadStatus::ReadError) {
+            diagnostics::self_healing::record(diagnostics::HealingCategory::SettingsFallback,
+                                              diagnostics::HealingOutcome::Degraded,
+                                              "load_settings_read_error", "fallback_to_defaults");
             showSettingsError(L"load-read", L"读取设置文件时发生磁盘或文件系统错误。\n\n"
                                             L"程序将继续使用当前可用设置。\n\n"
                                             L"设置文件路径：\n" +
@@ -2829,6 +3268,9 @@ void App::loadSettings() {
             return;
         }
         if (loaded.status == settings_store::LoadStatus::ParseError) {
+            diagnostics::self_healing::record(diagnostics::HealingCategory::SettingsFallback,
+                                              diagnostics::HealingOutcome::Degraded,
+                                              "load_settings_parse_error", "fallback_to_defaults");
             showSettingsError(L"load-parse", L"设置文件内容无法解析，文件可能已经损坏。\n\n"
                                              L"程序将继续使用当前默认设置。\n\n"
                                              L"请修复或删除 settings.json 后重新启动。\n\n"
@@ -3098,7 +3540,8 @@ COLORREF App::effectivePlayedColor() const {
 }
 
 COLORREF App::effectivePlayedColor(const LyricAppearance& appearance) const {
-    return (settings_.lyricFollowAlbum_ && playback_.state().hasAlbumColor_)
+    return (settings_.lyricFollowAlbum_ &&
+            (playback_.state().hasAlbumColor_ || playback_.state().hasRetainedAlbumColor_))
                ? playback_.state().albumColor_
                : appearance.played;
 }
@@ -3215,6 +3658,10 @@ SettingsState App::currentSettingsState() const {
     st.editingMonitorAlignmentEditable = scope.alignmentEditable;
     st.editingMonitorLayoutVertical = scope.layoutVertical;
     st.editingMonitorSongInfoEditable = scope.songInfoEditable;
+    st.editingMonitorSongInfoPositionEditable = scope.songInfoPositionEditable;
+    st.editingMonitorSongInfoAlignmentEditable = scope.songInfoAlignmentEditable;
+    st.editingMonitorPauseContentEditable = scope.pauseContentEditable;
+    st.editingMonitorSongInfoAbove = scope.songInfoAbove;
     st.editingMonitorDoubleLineEditable = scope.doubleLineEditable;
     st.editingMonitorIdleQuoteAlignmentEditable = scope.idleQuoteAlignmentEditable;
     st.editingMonitorEasterEggsAvailable = scope.easterEggsAvailable;
@@ -3241,6 +3688,8 @@ SettingsState App::currentSettingsState() const {
     st.floatingPanelArrangement = static_cast<int>(editingProfile.floating.panelArrangement);
     st.floatingPanelControls = editingProfile.floating.panelControls;
     st.floatingPanelFanCurvature = editingProfile.floating.panelFanCurvature;
+    st.floatingPanelDepthBlur = editingProfile.floating.panelDepthBlur;
+    st.floatingPanelDepthBlurStrength = editingProfile.floating.panelDepthBlurStrength;
     st.embeddedWidthPercent = editingProfile.embeddedWidthPercent;
     st.embeddedVerticalLengthPercent = editingProfile.embeddedVerticalLengthPercent;
     st.floatingBackgroundOpacity =
@@ -3283,7 +3732,7 @@ SettingsState App::currentSettingsState() const {
     st.dockResourceDiskUsage = editingProfile.dockResourceDiskUsage;
     st.dockResourceBatteryUsage = editingProfile.dockResourceBatteryUsage;
     st.dockResourceSmallFont = editingProfile.dockResourceSmallFont;
-    st.dockResourceHideLabels = editingProfile.dockResourceHideLabels;
+    st.dockResourceLabelStyle = static_cast<int>(editingProfile.dockResourceLabelStyle);
     st.dockResourcePlacement =
         editingProfile.dockResourcePlacement == ResourcePlacement::Start ? 0 : 1;
     st.dockResourceOrder = editingProfile.dockResourceOrder;
@@ -3292,8 +3741,14 @@ SettingsState App::currentSettingsState() const {
     st.autoStartMode = static_cast<int>(autoStartMode());
     st.resourceHardwareCatalog = resourceHardwareCatalog_;
     st.songInfoVisible = view.songInfoVisible;
+    st.songInfoContent = static_cast<int>(settings_.songInfoContent_);
+    st.songInfoPosition = static_cast<int>(settings_.songInfoPosition_);
+    st.songInfoAlignment = static_cast<int>(settings_.songInfoAlignment_);
     st.albumCoverVisible = settings_.albumCoverVisible_;
     st.platformIconVisible = settings_.platformIconVisible_;
+    st.pauseHideLyrics = settings_.pauseHideLyrics_;
+    st.pauseHideCover = settings_.pauseHideCover_;
+    st.pauseHideSongInfo = settings_.pauseHideSongInfo_;
     st.coverEffect = settings_.albumCoverEffect_;
     st.spectrumOn = settings_.spectrumOn_;
     st.spectrumStyle = spectrumStyleIndex(settings_.spectrumStyle_);
@@ -3318,6 +3773,7 @@ SettingsState App::currentSettingsState() const {
     st.fullscreenRenderModeMonitorLabel = fullscreenRenderModeMonitorLabel();
     st.taskbarContextMenu = settings_.taskbarContextMenuEnabled_;
     st.petVisible = settings_.petVisible_;
+    st.petEmbeddedVisible = settings_.petEmbeddedVisible_;
     st.hoverControls = settings_.hoverPlaybackControls_;
     st.hoverControlStyle = settings_.hoverControlStyle_ == HoverControlStyle::Popup ? 1 : 0;
     st.inlineControlDisplayMode =
@@ -3332,8 +3788,9 @@ SettingsState App::currentSettingsState() const {
     st.songToastEnabled = settings_.songToastEnabled_;
     st.songToastDurationSec = settings_.songToastDurationSec_;
     st.songToastSkipFullscreen = settings_.songToastSkipFullscreen_;
-    st.songToastPosition = settings_.songToastTop_ ? 0 : 1;
+    st.songToastPosition = static_cast<int>(settings_.songToastPosition_);
     st.songToastFollowMouseMonitor = settings_.songToastFollowMouseMonitor_;
+    st.songToastInteractive = settings_.songToastInteractive_;
     st.songToastPreviewAvailable =
         st.mediaSessionAlive && !presentation_.frame().media.title.empty();
     st.batteryAlertEnabled = settings_.batteryAlertEnabled_;
@@ -3347,6 +3804,8 @@ SettingsState App::currentSettingsState() const {
     st.followAlbum = settings_.lyricFollowAlbum_;
     st.lyricPlayedGradient = settings_.lyricPlayedGradient_;
     st.simulateWordByWordLyrics = settings_.simulateWordByWordLyrics_;
+    st.interludeIndicator = settings_.interludeIndicator_;
+    st.interludeIndicatorStyle = static_cast<int>(settings_.interludeIndicatorStyle_);
     st.convertTraditionalChinese = settings_.convertTraditionalChinese_;
     // 双行与对齐展示保存的偏好，临时限制由设置页按当前配置显示器推导。
     st.doubleLineLyrics = settings_.doubleLineLyricsEnabled_;
@@ -3373,17 +3832,33 @@ SettingsState App::currentSettingsState() const {
     st.aiTrackMatchEnabled = settings_.aiTrackMatchEnabled_;
     st.aiSyllableTimingEnabled = settings_.aiSyllableTimingEnabled_;
     st.aiEasterEggsEnabled = settings_.aiEasterEggsEnabled_;
+    st.aiPetChoreographyEnabled = settings_.aiPetChoreographyEnabled_;
+    st.aiPetRemarksEnabled = settings_.aiPetRemarksEnabled_;
+    st.petRemarkTone = settings_.petRemarkTone_;
+    st.petRemarkFrequency = settings_.petRemarkFrequency_;
     st.aiTrackMatchFirstPlayers = settings_.aiTrackMatchFirstPlayers_;
     prepareGenericSmtcRuleIcons(st.aiTrackMatchFirstPlayers);
     st.aiBaseUrl = settings_.aiBaseUrl_;
     st.aiModel = settings_.aiModel_;
+    st.aiSecondaryModel = settings_.aiSecondaryModel_;
+    st.aiSyllableTimingModel = settings_.aiSyllableTimingModel_;
+    st.aiEasterEggsModel = settings_.aiEasterEggsModel_;
+    st.aiPetChoreographyModel = settings_.aiPetChoreographyModel_;
+    st.aiPetRemarksModel = settings_.aiPetRemarksModel_;
+    st.aiTrackMatchModel = settings_.aiTrackMatchModel_;
     st.aiModelsLoading = aiModelsLoading_;
     st.aiModelStatus = aiModelStatus_;
     st.aiApiKeyConfigured = aiApiKeyConfigured_;
     st.aiConnectionTesting = aiConnectionTesting_;
     st.aiConnectionStatus = aiConnectionStatus_;
+    st.mediaCacheLimitMb = settings_.mediaCacheLimitMb_;
+    st.aiCacheLimitMb = settings_.aiCacheLimitMb_;
+    st.cacheUsageLoading = cacheUsageLoading_ && !cacheUsageReady_;
+    st.cacheHasRenewableData = hasAnyRenewableCacheData();
     st.cacheCleanupRunning = cacheCleanupRunning_;
     st.cacheCleanupStatus = cacheCleanupStatus_;
+    st.cacheOverviewSummary = cacheOverviewSummary();
+    st.cacheItems = buildSettingsCacheItems();
     st.qqLocalLyricsEnabled = settings_.qqLocalLyricsEnabled_;
     st.qqLocalLyricsPersistOrder = settings_.qqLocalLyricsPersistOrder_;
     st.qqLocalLyricsPath = settings_.qqLocalLyricsPath_;
@@ -3468,8 +3943,14 @@ SettingsActions App::buildSettingsActions() {
             reorderIdleApps(fromIndex, toIndex);
     };
     act.onSongInfoVisible = [this](bool on) { applySongInfoVisible(on); };
+    act.onSongInfoContent = [this](int content) { applySongInfoContent(content); };
+    act.onSongInfoPosition = [this](int position) { applySongInfoPosition(position); };
+    act.onSongInfoAlignment = [this](int alignment) { applySongInfoAlignment(alignment); };
     act.onAlbumCoverVisible = [this](bool on) { applyAlbumCoverVisible(on); };
     act.onPlatformIconVisible = [this](bool on) { applyPlatformIconVisible(on); };
+    act.onPauseHideLyrics = [this](bool on) { applyPauseHideLyrics(on); };
+    act.onPauseHideCover = [this](bool on) { applyPauseHideCover(on); };
+    act.onPauseHideSongInfo = [this](bool on) { applyPauseHideSongInfo(on); };
     act.onCoverEffect = [this](AlbumCoverEffect effect) { applyCoverEffect(effect); };
     act.onTaskbarViewMode = [this](int mode) { applyTaskbarViewMode(mode); };
     act.onSongTransitionEnabled = [this](bool on) { applySongTransitionEnabled(on); };
@@ -3502,6 +3983,10 @@ SettingsActions App::buildSettingsActions() {
     act.onFloatingPanelControls = [this](bool on) { applyFloatingPanelControls(on); };
     act.onFloatingPanelFanCurvature = [this](int percent) {
         applyFloatingPanelFanCurvature(percent);
+    };
+    act.onFloatingPanelDepthBlur = [this](bool on) { applyFloatingPanelDepthBlur(on); };
+    act.onFloatingPanelDepthBlurStrength = [this](int percent) {
+        applyFloatingPanelDepthBlurStrength(percent);
     };
     act.onEmbeddedLength = [this](int percent) { applyEmbeddedLength(percent); };
     act.onFloatingBackgroundOpacity = [this](int percent) {
@@ -3544,7 +4029,7 @@ SettingsActions App::buildSettingsActions() {
         applyAutoStartModeSetting(static_cast<AutoStartMode>(mode));
     };
     act.onDockResourceSmallFont = [this](bool on) { applyDockResourceSmallFont(on); };
-    act.onDockResourceHideLabels = [this](bool on) { applyDockResourceHideLabels(on); };
+    act.onDockResourceLabelStyle = [this](int style) { applyDockResourceLabelStyle(style); };
     act.onDockResourcePlacement = [this](int placement) { applyDockResourcePlacement(placement); };
     act.onDockResourceReorder = [this](int metric, int targetIndex) {
         applyDockResourceReorder(metric, targetIndex);
@@ -3564,7 +4049,20 @@ SettingsActions App::buildSettingsActions() {
         logSettingBool(L"simulate-word-by-word-lyrics", on);
         commitAppearanceSettings();
         syncAiSyllables();
-        syncAiEasterEggs();
+        syncAiSongAnalysis();
+    };
+    act.onInterludeIndicator = [this](bool on) {
+        settings_.interludeIndicator_ = on;
+        logSettingBool(L"interlude-indicator", on);
+        commitAppearanceSettings();
+        syncSpectrumWithMode();
+    };
+    act.onInterludeIndicatorStyle = [this](int style) {
+        const int normalized = std::clamp(style, 0, 3);
+        settings_.interludeIndicatorStyle_ = static_cast<InterludeIndicatorStyle>(normalized);
+        logSettingInt(L"interlude-indicator-style", normalized);
+        commitAppearanceSettings();
+        syncSpectrumWithMode();
     };
     act.onConvertTraditionalChinese = [this](bool on) {
         settings_.convertTraditionalChinese_ = on;
@@ -3594,6 +4092,7 @@ SettingsActions App::buildSettingsActions() {
     act.onChooseFullscreenRenderModeMonitor = [this] { showFullscreenRenderModeMonitorMenu(); };
     act.onTaskbarContextMenu = [this](bool on) { applyTaskbarContextMenu(on); };
     act.onPetVisible = [this](bool on) { applyPetVisible(on); };
+    act.onPetEmbeddedVisible = [this](bool on) { applyPetEmbeddedVisible(on); };
     act.onHoverControls = [this](bool on) { applyHoverControls(on); };
     act.onHoverControlStyle = [this](int style) { applyHoverControlStyle(style); };
     act.onInlineControlDisplayMode = [this](int mode) { applyInlineControlDisplayMode(mode); };
@@ -3613,6 +4112,7 @@ SettingsActions App::buildSettingsActions() {
     act.onSongToastFollowMouseMonitor = [this](bool follow) {
         applySongToastFollowMouseMonitor(follow);
     };
+    act.onSongToastInteractive = [this](bool on) { applySongToastInteractive(on); };
     act.onPreviewSongToast = [this] { notifySongToast(); };
     act.onBatteryAlertEnabled = [this](bool on) { applyBatteryAlertEnabled(on); };
     act.onBatteryAlertDuration = [this](int seconds) { applyBatteryAlertDuration(seconds); };
@@ -3642,8 +4142,15 @@ SettingsActions App::buildSettingsActions() {
     act.onLyricEffect = [this](int effect, bool on) { applyLyricEffect(effect, on); };
     act.onLyricAlignment = [this](int a) { applyLyricAlignment(a); };
     act.onIdleQuoteAlignment = [this](int a) { applyIdleQuoteAlignment(a); };
-    act.onSecondaryEnabled = [this](bool on) { applySecondaryEnabled(on); };
-    act.onPreferRomanization = [this](bool on) { applyPreferRomanization(on); };
+    // 设置页的翻译与罗马音行在歌词上方模式下置灰，保存入口按同一条件拒绝。
+    act.onSecondaryEnabled = [this](bool on) {
+        if (!editingMonitorScope().songInfoAbove)
+            applySecondaryEnabled(on);
+    };
+    act.onPreferRomanization = [this](bool on) {
+        if (!editingMonitorScope().songInfoAbove)
+            applyPreferRomanization(on);
+    };
     act.onAiServiceEnabled = [this](bool on) { applyAiServiceEnabled(on); };
     act.onAiSecondaryEnabled = [this](bool on) { applyAiSecondaryEnabled(on); };
     act.onPickAiTranslationStyle = [this] { showAiTranslationStyleMenu(); };
@@ -3651,11 +4158,22 @@ SettingsActions App::buildSettingsActions() {
     act.onAiTrackMatchEnabled = [this](bool on) { applyAiTrackMatchEnabled(on); };
     act.onAiSyllableTimingEnabled = [this](bool on) { applyAiSyllableTimingEnabled(on); };
     act.onAiEasterEggsEnabled = [this](bool on) { applyAiEasterEggsEnabled(on); };
+    act.onAiPetChoreographyEnabled = [this](bool on) { applyAiPetChoreographyEnabled(on); };
+    act.onAiPetRemarksEnabled = [this](bool on) { applyAiPetRemarksEnabled(on); };
+    act.onPetRemarkTone = [this](int tone) { applyPetRemarkTone(tone); };
+    act.onPetRemarkFrequency = [this](int frequency) { applyPetRemarkFrequency(frequency); };
     act.onEditAiBaseUrl = [this] { editAiServiceField(0); };
-    act.onPickAiModel = [this] { fetchAiModels(); };
+    act.onPickAiModel = [this] { pickAiModel(AiFeature::Default); };
+    act.onPickAiFeatureModel = [this](int feature) {
+        pickAiModel(static_cast<AiFeature>(feature));
+    };
     act.onEditAiApiKey = [this] { editAiServiceField(1); };
     act.onTestAiConnection = [this] { testAiConnection(); };
-    act.onClearCache = [this] { showCacheCleanupMenu(); };
+    act.onClearCache = [this] { clearAllRenewableCaches(); };
+    act.onClearCacheCategory = [this](CacheCategory category) { clearCacheCategory(category); };
+    act.onMediaCacheLimit = [this](int option) { applyMediaCacheLimit(option); };
+    act.onAiCacheLimit = [this](int option) { applyAiCacheLimit(option); };
+    act.onRefreshCacheUsage = [this] { requestCacheUsage(); };
     act.onTickTickEnabled = [this](bool on) { applyTickTickEnabled(on); };
     act.onEditTickTickApiToken = [this] { editTickTickApiToken(); };
     act.onTickTickConnect = [this] { idle_.connectTickTick(); };

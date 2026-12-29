@@ -137,6 +137,34 @@ TEST_CASE("taskbar_layout.horizontal_vertical_and_dynamic_background_merging") {
     EXPECT_TRUE(sideDock.spectrumWidth > 0.0f);
 }
 
+TEST_CASE("taskbar_layout.paused_length_fits_controls_and_resources") {
+    using taskbar_detail::verticalPausedLength;
+    // 歌词隐藏后按所需长度排布，竖向控件与资源区都能完整放下
+    const float length = verticalPausedLength(48.0f, true, true, true, 60.0f, true);
+    const auto layout = verticalLayout(48.0f, length, DisplayScene::Lyrics, true, true, true, 60.0f,
+                                       false, ResourcePlacement::End, false, true, length, false);
+    EXPECT_TRUE(layout.showControls);
+    EXPECT_TRUE(layout.showProgressControl);
+    EXPECT_TRUE(layout.resources.bottom > layout.resources.top);
+
+    const float coverAndResource = verticalPausedLength(48.0f, true, false, false, 60.0f, false);
+    const auto compact =
+        verticalLayout(48.0f, coverAndResource, DisplayScene::Lyrics, true, false, false, 60.0f,
+                       false, ResourcePlacement::End, false, false, coverAndResource, false);
+    EXPECT_TRUE(compact.resources.top >= compact.coverY + compact.coverSize);
+
+    // 悬停控件在理想宽度内取最大按钮，两侧边距对称
+    const float width = taskbar_detail::inlineHoverControlsIdealWidth(48.0f, true, false, true);
+    float centers[taskbar_detail::kInlineControlCount]{};
+    float cy = 0.0f;
+    float radius = 0.0f;
+    taskbar_detail::layoutInlineHoverControls(0.0f, width, 48.0f, true, false, centers, cy, radius,
+                                              true);
+    EXPECT_NEAR(radius, 48.0f * 0.26f, 1e-3);
+    EXPECT_NEAR(centers[0] - radius, taskbar_detail::kInlineHoverMargin, 1e-2);
+    EXPECT_NEAR(width - centers[4] - radius, taskbar_detail::kInlineHoverMargin, 1e-2);
+}
+
 TEST_CASE("media_popup_layout.idle_and_media_geometry_and_scroll_bounds") {
     IdlePresentation content;
     content.showText = true;
@@ -166,10 +194,95 @@ TEST_CASE("media_popup_layout.idle_and_media_geometry_and_scroll_bounds") {
     EXPECT_TRUE(media.lyricButton.right < media.buttons[0].left);
     EXPECT_NEAR(160.0f - media.lyricButton.right, media.buttons[3].left - 160.0f, 1e-4);
     EXPECT_TRUE(media.track.right > media.track.left);
-    // 关闭伴听宠物后标题与歌手延伸到宠物座位。
-    const auto noPet = mediaPageLayout(320.0f, 0.0f, true, true, false);
-    EXPECT_TRUE(noPet.title.right > media.title.right);
-    EXPECT_NEAR(noPet.artist.right, noPet.title.right, 1e-4);
+    // 标题与歌手直接延伸到卡片右侧留白处。
+    EXPECT_NEAR(media.title.right, 320.0f - media_popup_detail::kPopupTextRightPaddingDip, 1e-4);
+    EXPECT_NEAR(media.artist.right, media.title.right, 1e-4);
+}
+
+TEST_CASE("media_popup_layout.idle_card_height_follows_content") {
+    using media_popup_detail::kIdlePopupHeightDip;
+    auto listBottom = [](const IdlePresentation& content, float progress, IdleQuickTab tab) {
+        const IdlePageLayout page(progress, tab, false);
+        const float top = page.idleLayout(content, 18.0f).listTop;
+        return page.list(media_popup_detail::kPopupWidthDip, top, content, 0.0f).rect.bottom;
+    };
+
+    // 只有一排应用时明显矮于固定高度，且列表完整落在卡片内
+    IdlePresentation quickOnly;
+    quickOnly.showText = false;
+    quickOnly.quickStartEnabled = true;
+    quickOnly.todayTasksEnabled = false;
+    quickOnly.apps.resize(3);
+    const float oneRow = IdlePageLayout::contentHeight(quickOnly, 18.0f);
+    EXPECT_TRUE(oneRow < kIdlePopupHeightDip - 60.0f);
+    EXPECT_TRUE(listBottom(quickOnly, 1.0f, IdleQuickTab::QuickStart) < oneRow);
+
+    // 应用增多时逐排变高，放不下后停在固定高度并改为列表内滚动
+    quickOnly.apps.resize(8);
+    EXPECT_TRUE(IdlePageLayout::contentHeight(quickOnly, 18.0f) > oneRow);
+    quickOnly.apps.resize(40);
+    EXPECT_NEAR(IdlePageLayout::contentHeight(quickOnly, 18.0f), kIdlePopupHeightDip, 1e-4);
+
+    // 同一高度容得下展开、收起与两个 Tab 的列表
+    IdlePresentation combined;
+    combined.showText = true;
+    combined.quickStartEnabled = true;
+    combined.todayTasksEnabled = true;
+    combined.apps.resize(2);
+    combined.todayTasks.resize(3);
+    const float combinedHeight = IdlePageLayout::contentHeight(combined, 18.0f);
+    EXPECT_TRUE(combinedHeight <= kIdlePopupHeightDip);
+    for (const float progress : {0.0f, 1.0f}) {
+        EXPECT_TRUE(listBottom(combined, progress, IdleQuickTab::QuickStart) < combinedHeight);
+        EXPECT_TRUE(listBottom(combined, progress, IdleQuickTab::TodayTasks) < combinedHeight);
+    }
+
+    // 每日一言始终预留来源行，来源晚到时高度不变
+    IdlePresentation quote;
+    quote.showText = true;
+    quote.showQuote = true;
+    quote.quickStartEnabled = false;
+    quote.todayTasksEnabled = false;
+    const float quoteHeight = IdlePageLayout::contentHeight(quote, 18.0f);
+    EXPECT_TRUE(quoteHeight < kIdlePopupHeightDip);
+    quote.source = L"source";
+    EXPECT_NEAR(IdlePageLayout::contentHeight(quote, 18.0f), quoteHeight, 1e-4);
+}
+
+TEST_CASE("media_popup_layout.idle_card_width_follows_content") {
+    using media_popup_detail::kPopupWidthDip;
+    using media_popup_detail::kIdleMinWidthDip;
+    using media_popup_detail::kIdleTaskMinWidthDip;
+
+    IdlePresentation twoApps;
+    twoApps.showText = false;
+    twoApps.quickStartEnabled = true;
+    twoApps.todayTasksEnabled = false;
+    twoApps.apps.resize(2);
+    const float twoAppWidth = IdlePageLayout::contentWidth(twoApps, 0.0f, 0.0f);
+    EXPECT_TRUE(twoAppWidth >= kIdleMinWidthDip);
+    EXPECT_TRUE(twoAppWidth < kPopupWidthDip);
+
+    twoApps.apps.resize(5);
+    const float fiveAppWidth = IdlePageLayout::contentWidth(twoApps, 0.0f, 0.0f);
+    EXPECT_TRUE(fiveAppWidth > twoAppWidth);
+    EXPECT_TRUE(fiveAppWidth <= kPopupWidthDip);
+    twoApps.apps.resize(8);
+    EXPECT_NEAR(IdlePageLayout::contentWidth(twoApps, 0.0f, 0.0f), fiveAppWidth, 1e-4);
+
+    IdlePresentation shortQuote;
+    shortQuote.showText = true;
+    shortQuote.showQuote = true;
+    shortQuote.quickStartEnabled = false;
+    shortQuote.todayTasksEnabled = false;
+    EXPECT_NEAR(IdlePageLayout::contentWidth(shortQuote, 40.0f, 20.0f), kIdleMinWidthDip, 1e-4);
+    EXPECT_NEAR(IdlePageLayout::contentWidth(shortQuote, 800.0f, 20.0f), kPopupWidthDip, 1e-4);
+
+    IdlePresentation tasks;
+    tasks.showText = false;
+    tasks.quickStartEnabled = false;
+    tasks.todayTasksEnabled = true;
+    EXPECT_NEAR(IdlePageLayout::contentWidth(tasks, 0.0f, 0.0f), kIdleTaskMinWidthDip, 1e-4);
 }
 
 TEST_CASE("settings_sections.resource_monitor_toggle_preserves_idle_text_preferences") {
@@ -478,9 +591,11 @@ TEST_CASE("resource_monitor.zero_metrics_layout_and_settings_guard") {
     const auto* metrics = sections.findRow(settings_ui::kIdDockResourceMetrics);
     const auto* placement = sections.findRow(settings_ui::kIdDockResourcePlacement);
     const auto* smallFont = sections.findRow(settings_ui::kIdDockResourceSmallFont);
-    const auto* hideLabels = sections.findRow(settings_ui::kIdDockResourceHideLabels);
+    const auto* labelStyle = sections.findRow(settings_ui::kIdDockResourceLabelStyle);
     EXPECT_TRUE(embedded != nullptr && metrics != nullptr && placement != nullptr &&
-                smallFont != nullptr && hideLabels != nullptr);
+                smallFont != nullptr && labelStyle != nullptr);
+    EXPECT_EQ(labelStyle->kind, settings_ui::ControlKind::Radio);
+    EXPECT_EQ(labelStyle->options.size(), 3u);
     EXPECT_EQ(metrics->kind, settings_ui::ControlKind::Button);
     EXPECT_EQ(metrics->controlText, L"已选 2/8 项");
     EXPECT_TRUE(metrics->hint.find(L"已选 2 项") != std::wstring::npos);
@@ -498,7 +613,7 @@ TEST_CASE("resource_monitor.zero_metrics_layout_and_settings_guard") {
     EXPECT_TRUE(metrics->enabled);
     EXPECT_FALSE(placement->enabled);
     EXPECT_FALSE(smallFont->enabled);
-    EXPECT_FALSE(hideLabels->enabled);
+    EXPECT_FALSE(labelStyle->enabled);
 
     // 重新勾选任意一项后立即恢复样式项、按钮计数与摘要提示
     sections.onCommand(settings_ui::kIdDockResourceMetrics, settings_ui::kDockResourceMetricCpu);
@@ -507,7 +622,7 @@ TEST_CASE("resource_monitor.zero_metrics_layout_and_settings_guard") {
     EXPECT_TRUE(metrics->hint.find(L"已选 1 项：CPU") != std::wstring::npos);
     EXPECT_TRUE(placement->enabled);
     EXPECT_TRUE(smallFont->enabled);
-    EXPECT_TRUE(hideLabels->enabled);
+    EXPECT_TRUE(labelStyle->enabled);
     EXPECT_TRUE(embedded->hint.find(L"未勾选任何监控项") == std::wstring::npos);
 
     // 关闭资源监视开关时禁用监控项选择按钮
@@ -929,4 +1044,66 @@ TEST_CASE("settings_sections.auto_start_mode_three_state_row") {
     updated.autoStartMode = 2;
     sections.update(updated);
     EXPECT_EQ(row->selected, 2);
+}
+
+TEST_CASE("settings_sections.storage_cache_controls_and_per_category_cleanup") {
+    SettingsSections sections;
+    sections.state.mediaCacheLimitMb = 100;
+    sections.state.aiCacheLimitMb = 50;
+    sections.state.cacheHasRenewableData = true;
+    sections.state.cacheOverviewSummary = L"可清理缓存共 12.0 MB（100 个文件），不含手动选择的歌词。";
+    sections.state.cacheItems = {
+        {CacheCategory::OnlineLyrics, L"在线歌词缓存", L"2.0 MB · 40 个文件 · 上限 25 MB", true,
+         false, false, false},
+        {CacheCategory::AlbumCovers, L"专辑封面缓存", L"10.0 MB · 60 个文件 · 上限 75 MB", true,
+         false, false, false},
+        {CacheCategory::ManualLyrics, L"手动选择的歌词", L"无手动歌词 · 不参与自动清理", false,
+         false, false, true},
+    };
+    int mediaLimitSelected = -1;
+    int aiLimitSelected = -1;
+    bool clearedAll = false;
+    CacheCategory clearedCategory = CacheCategory::ManualLyrics;
+    sections.actions.onMediaCacheLimit = [&](int option) { mediaLimitSelected = option; };
+    sections.actions.onAiCacheLimit = [&](int option) { aiLimitSelected = option; };
+    sections.actions.onClearCache = [&] { clearedAll = true; };
+    sections.actions.onClearCacheCategory = [&](CacheCategory cat) { clearedCategory = cat; };
+    sections.create();
+
+    auto* mediaLimit = sections.findRow(settings_ui::kIdMediaCacheLimit);
+    auto* aiLimit = sections.findRow(settings_ui::kIdAiCacheLimit);
+    auto* clearAll = sections.findRow(settings_ui::kIdCacheCleanup);
+    auto* cacheList = sections.findRow(settings_ui::kIdCacheList);
+    EXPECT_TRUE(mediaLimit != nullptr && aiLimit != nullptr && clearAll != nullptr &&
+                cacheList != nullptr);
+    EXPECT_EQ(mediaLimit->selected, 1);
+    EXPECT_EQ(aiLimit->selected, 1);
+    EXPECT_TRUE(clearAll->enabled);
+    EXPECT_EQ(cacheList->options.size(), 3u);
+
+    mediaLimit->selected = 2;
+    sections.onCommand(settings_ui::kIdMediaCacheLimit);
+    EXPECT_EQ(mediaLimitSelected, 2);
+    EXPECT_EQ(sections.state.mediaCacheLimitMb, 200);
+
+    aiLimit->selected = 4;
+    sections.onCommand(settings_ui::kIdAiCacheLimit);
+    EXPECT_EQ(aiLimitSelected, 4);
+    EXPECT_EQ(sections.state.aiCacheLimitMb, 0);
+
+    sections.onCommand(settings_ui::kIdCacheCleanup);
+    EXPECT_TRUE(clearedAll);
+
+    // 仅允许触发有数据的分类清理，空分类调用被拦截
+    sections.onCommand(settings_ui::kIdCacheList, 1);
+    EXPECT_EQ(clearedCategory, CacheCategory::AlbumCovers);
+    sections.onCommand(settings_ui::kIdCacheList, 2);
+    EXPECT_EQ(clearedCategory, CacheCategory::AlbumCovers);
+
+    auto busyState = sections.state;
+    busyState.cacheCleanupRunning = true;
+    sections.update(busyState);
+    EXPECT_FALSE(mediaLimit->enabled);
+    EXPECT_FALSE(aiLimit->enabled);
+    EXPECT_FALSE(clearAll->enabled);
 }

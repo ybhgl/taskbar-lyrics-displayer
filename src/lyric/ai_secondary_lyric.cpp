@@ -3,7 +3,7 @@
 #include "logging/runtime_logger.h"
 #include "lyric/ai_chat_client.h"
 #include "lyric/lyric_http.h"
-#include "util/background_threads.h"
+#include "util/cache_cleanup.h"
 #include "util/credential_store.h"
 
 #include <curl/curl.h>
@@ -191,6 +191,7 @@ bool loadCache(const std::wstring& path, const std::wstring& expectedModel, size
             lines.push_back(lyric_detail::toWide(item.get<std::string>()));
         }
         out = std::move(lines);
+        cache_cleanup::touchFileMtimeIfStale(path);
         return true;
     } catch (...) {
         return false;
@@ -246,9 +247,9 @@ std::string systemPrompt(const AiSecondaryRequest& request) {
            "text 返回空字符串。" + format;
 }
 
-void fetchFromService(const AiSecondaryRequest& request, const std::vector<size_t>& requested,
-                      std::atomic<bool>& shutdown, const std::atomic<bool>& cancel,
-                      AiSecondaryResult& result) {
+int64_t fetchFromService(const AiSecondaryRequest& request, const std::vector<size_t>& requested,
+                         std::atomic<bool>& shutdown, const std::atomic<bool>& cancel,
+                         AiSecondaryResult& result) {
     json input;
     input["title"] = lyric_detail::toUtf8(request.title);
     input["artist"] = lyric_detail::toUtf8(request.artist);
@@ -280,13 +281,14 @@ void fetchFromService(const AiSecondaryRequest& request, const std::vector<size_
     std::string content;
     result.error = responseContent(response, content);
     if (!result.error.empty())
-        return;
+        return response.retryAfterMs;
     if (!ai_secondary::parseLineResponse(content, request.lines.size(), requested, result.lines)) {
         result.lines.clear();
         result.error = L"AI 返回的行数或格式与歌词不一致";
-        return;
+        return response.retryAfterMs;
     }
     result.ok = true;
+    return response.retryAfterMs;
 }
 
 } // namespace
@@ -416,126 +418,202 @@ bool saveApiKey(const std::wstring& apiKey) {
 } // namespace ai_secondary
 
 struct AiSecondaryLyricProvider::Impl {
-    std::atomic<bool> shutdown{false};
-    BackgroundThreads threads;
+    std::unique_ptr<AiRequestScheduler> ownedScheduler;
+    AiRequestScheduler* scheduler = nullptr;
 
-    ~Impl() {
-        shutdown.store(true);
-        threads.stopAndJoin();
+    explicit Impl(AiRequestScheduler* shared) {
+        if (shared) {
+            scheduler = shared;
+        } else {
+            ownedScheduler = std::make_unique<AiRequestScheduler>();
+            scheduler = ownedScheduler.get();
+        }
     }
 };
 
-AiSecondaryLyricProvider::AiSecondaryLyricProvider() : impl_(std::make_unique<Impl>()) {
+AiSecondaryLyricProvider::AiSecondaryLyricProvider(AiRequestScheduler* scheduler)
+    : impl_(std::make_unique<Impl>(scheduler)) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
 }
 
 AiSecondaryLyricProvider::~AiSecondaryLyricProvider() = default;
 
 void AiSecondaryLyricProvider::cancelRequest(uint64_t id) {
-    if (impl_)
-        impl_->threads.cancel(id);
+    if (impl_ && impl_->scheduler)
+        impl_->scheduler->cancel(id);
 }
 
-uint64_t AiSecondaryLyricProvider::requestAsync(AiSecondaryRequest request, ResultCallback cb) {
-    Impl* impl = impl_.get();
-    return impl->threads.start([impl, request = std::move(request), cb = std::move(cb)](
-                                   const std::atomic<bool>& cancel) mutable {
-        const auto started = std::chrono::steady_clock::now();
-        AiSecondaryResult result;
+uint64_t AiSecondaryLyricProvider::requestAsync(AiSecondaryRequest request, ResultCallback cb,
+                                                AiRequestPriority priority) {
+    AiRequestScheduler* scheduler = impl_->scheduler;
+    auto sharedReq = std::make_shared<AiSecondaryRequest>(std::move(request));
+    auto sharedCb = std::make_shared<ResultCallback>(std::move(cb));
+    const auto started = std::chrono::steady_clock::now();
+    return scheduler->submit([scheduler, sharedReq, sharedCb, started, priority](
+                                 uint64_t, const std::atomic<bool>& cancel)
+                                 -> std::optional<AiScheduledTask> {
+        auto emit = [&](AiSecondaryResult result) {
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            runtime_log::writef(L"[lyric][ai] kind=%ls result=%ls source=%ls lines=%zu "
+                                L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                sharedReq->kind == AiSecondaryKind::Translation ? L"translation"
+                                                                                : L"romanization",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", sharedReq->lines.size(),
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            if (!scheduler->shutdownFlag().load() && !cancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+        };
+        std::vector<size_t> requested;
+        for (size_t i = 0; i < sharedReq->lines.size(); ++i) {
+            if (!trimmed(sharedReq->lines[i]).empty())
+                requested.push_back(i);
+        }
+        const std::wstring path =
+            cachePath(*sharedReq, ai_secondary::contentHash(sharedReq->lines));
+        if (requested.empty()) {
+            AiSecondaryResult result;
+            result.error = L"没有可处理的歌词";
+            emit(std::move(result));
+            return std::nullopt;
+        }
         try {
-            std::vector<size_t> requested;
-            for (size_t i = 0; i < request.lines.size(); ++i) {
-                if (!trimmed(request.lines[i]).empty())
-                    requested.push_back(i);
-            }
-            const std::wstring path = cachePath(request, ai_secondary::contentHash(request.lines));
-            if (requested.empty()) {
-                result.error = L"没有可处理的歌词";
-            } else if (!path.empty() &&
-                       loadCache(path, request.service.model, request.lines.size(), result.lines)) {
-                result.ok = true;
-                result.fromCache = true;
-            } else {
-                fetchFromService(request, requested, impl->shutdown, cancel, result);
-                if (result.ok && !path.empty() && !impl->shutdown.load() && !cancel.load())
-                    saveCache(path, request, result.lines);
+            AiSecondaryResult cached;
+            if (!path.empty() && loadCache(path, sharedReq->service.model, sharedReq->lines.size(),
+                                           cached.lines)) {
+                cached.ok = true;
+                cached.fromCache = true;
+                emit(std::move(cached));
+                return std::nullopt;
             }
         } catch (...) {
-            result = {};
-            result.error = L"AI 补全失败";
         }
-        result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
-                               std::chrono::steady_clock::now() - started)
-                               .count();
-        runtime_log::writef(L"[lyric][ai] kind=%ls result=%ls source=%ls lines=%zu "
-                            L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
-                            request.kind == AiSecondaryKind::Translation ? L"translation"
-                                                                         : L"romanization",
-                            result.ok ? L"success" : L"failed",
-                            result.fromCache ? L"cache" : L"service",
-                            request.lines.size(),
-                            static_cast<long long>(result.elapsedMs), result.httpStatus,
-                            result.networkError, result.error.c_str());
-        if (!impl->shutdown.load() && !cancel.load() && cb)
-            cb(std::move(result));
+        AiScheduledTask task;
+        task.priority = priority;
+        task.serviceKey = ai_chat::normalizeServiceKey(sharedReq->service.baseUrl);
+        task.maxRateLimitRetries = 1;
+        task.run = [scheduler, sharedReq, sharedCb, path, requested = std::move(requested),
+                    started](const std::atomic<bool>& taskCancel,
+                             bool isFinalAttempt) -> AiScheduledOutcome {
+            AiSecondaryResult result;
+            int64_t retryAfterMs = 0;
+            try {
+                retryAfterMs = fetchFromService(*sharedReq, requested, scheduler->shutdownFlag(),
+                                                taskCancel, result);
+                if (result.ok && !path.empty() && !scheduler->shutdownFlag().load() &&
+                    !taskCancel.load())
+                    saveCache(path, *sharedReq, result.lines);
+            } catch (...) {
+                result = {};
+                result.error = L"AI 补全失败";
+            }
+            const AiScheduledOutcome outcome{result.httpStatus, retryAfterMs};
+            if (result.httpStatus == 429 && !isFinalAttempt)
+                return outcome;
+            result.elapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                                   std::chrono::steady_clock::now() - started)
+                                   .count();
+            runtime_log::writef(L"[lyric][ai] kind=%ls result=%ls source=%ls lines=%zu "
+                                L"elapsed=%lldms http=%ld curl=%d error=\"%ls\"",
+                                sharedReq->kind == AiSecondaryKind::Translation ? L"translation"
+                                                                                : L"romanization",
+                                result.ok ? L"success" : L"failed",
+                                result.fromCache ? L"cache" : L"service", sharedReq->lines.size(),
+                                static_cast<long long>(result.elapsedMs), result.httpStatus,
+                                result.networkError, result.error.c_str());
+            if (!scheduler->shutdownFlag().load() && !taskCancel.load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+            return outcome;
+        };
+        return task;
     });
 }
 
 void AiSecondaryLyricProvider::listModelsAsync(AiServiceConfig service, ModelListCallback cb) {
-    Impl* impl = impl_.get();
-    impl->threads.start([impl, service = std::move(service), cb = std::move(cb)](
-                            const std::atomic<bool>&) mutable {
-        AiModelListResult result;
-        try {
-            const HttpResponse response = ai_chat::performRequest(
-                service, ai_chat::modelsUrl(service.baseUrl), nullptr, impl->shutdown);
-            result.error = transportError(response);
-            if (result.error.empty()) {
-                if (!ai_secondary::parseModelList(response.body, result.models))
-                    result.error = L"模型列表格式无法识别";
-                else if (result.models.empty())
-                    result.error = L"接口没有返回可用模型";
-                else
-                    result.ok = true;
+    AiRequestScheduler* scheduler = impl_->scheduler;
+    auto sharedService = std::make_shared<AiServiceConfig>(std::move(service));
+    auto sharedCb = std::make_shared<ModelListCallback>(std::move(cb));
+    scheduler->submit([scheduler, sharedService, sharedCb](uint64_t, const std::atomic<bool>&)
+                          -> std::optional<AiScheduledTask> {
+        AiScheduledTask task;
+        task.priority = AiRequestPriority::High;
+        task.serviceKey = ai_chat::normalizeServiceKey(sharedService->baseUrl);
+        task.run = [scheduler, sharedService, sharedCb](const std::atomic<bool>& taskCancel,
+                                                        bool) -> AiScheduledOutcome {
+            AiModelListResult result;
+            AiScheduledOutcome outcome{};
+            try {
+                const HttpResponse response = ai_chat::performRequest(
+                    *sharedService, ai_chat::modelsUrl(sharedService->baseUrl), nullptr,
+                    scheduler->shutdownFlag(), ai_chat::kDefaultRequestTimeoutMs, &taskCancel);
+                outcome = {response.statusCode, response.retryAfterMs};
+                result.error = transportError(response);
+                if (result.error.empty()) {
+                    if (!ai_secondary::parseModelList(response.body, result.models))
+                        result.error = L"模型列表格式无法识别";
+                    else if (result.models.empty())
+                        result.error = L"接口没有返回可用模型";
+                    else
+                        result.ok = true;
+                }
+                runtime_log::writef(L"[lyric][ai] list-models result=%ls count=%zu http=%ld curl=%d",
+                                    result.ok ? L"success" : L"failed", result.models.size(),
+                                    response.statusCode, static_cast<int>(response.curlResult));
+            } catch (...) {
+                result = {};
+                result.error = L"获取模型列表失败";
             }
-            runtime_log::writef(L"[lyric][ai] list-models result=%ls count=%zu http=%ld curl=%d",
-                                result.ok ? L"success" : L"failed", result.models.size(),
-                                response.statusCode, static_cast<int>(response.curlResult));
-        } catch (...) {
-            result = {};
-            result.error = L"获取模型列表失败";
-        }
-        if (!impl->shutdown.load() && cb)
-            cb(std::move(result));
+            if (!scheduler->shutdownFlag().load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+            return outcome;
+        };
+        return task;
     });
 }
 
 void AiSecondaryLyricProvider::testConnectionAsync(AiServiceConfig service,
                                                    ConnectionCallback cb) {
-    Impl* impl = impl_.get();
-    impl->threads.start([impl, service = std::move(service), cb = std::move(cb)](
-                            const std::atomic<bool>&) mutable {
-        AiConnectionResult result;
-        try {
-            json message;
-            message["role"] = "user";
-            message["content"] = "ping";
-            json body;
-            body["model"] = lyric_detail::toUtf8(service.model);
-            body["messages"] = json::array();
-            body["messages"].push_back(std::move(message));
-            const HttpResponse response = postChatCompletion(service, body, impl->shutdown);
-            std::string content;
-            const std::wstring error = responseContent(response, content);
-            result.ok = error.empty();
-            result.message = result.ok ? L"连接成功" : error;
-            runtime_log::writef(L"[lyric][ai] connection-test result=%ls http=%ld curl=%d",
-                                result.ok ? L"success" : L"failed", response.statusCode,
-                                static_cast<int>(response.curlResult));
-        } catch (...) {
-            result.message = L"连接测试失败";
-        }
-        if (!impl->shutdown.load() && cb)
-            cb(std::move(result));
+    AiRequestScheduler* scheduler = impl_->scheduler;
+    auto sharedService = std::make_shared<AiServiceConfig>(std::move(service));
+    auto sharedCb = std::make_shared<ConnectionCallback>(std::move(cb));
+    scheduler->submit([scheduler, sharedService, sharedCb](uint64_t, const std::atomic<bool>&)
+                          -> std::optional<AiScheduledTask> {
+        AiScheduledTask task;
+        task.priority = AiRequestPriority::High;
+        task.serviceKey = ai_chat::normalizeServiceKey(sharedService->baseUrl);
+        task.run = [scheduler, sharedService, sharedCb](const std::atomic<bool>& taskCancel,
+                                                        bool) -> AiScheduledOutcome {
+            AiConnectionResult result;
+            AiScheduledOutcome outcome{};
+            try {
+                json message;
+                message["role"] = "user";
+                message["content"] = "ping";
+                json body;
+                body["model"] = lyric_detail::toUtf8(sharedService->model);
+                body["messages"] = json::array();
+                body["messages"].push_back(std::move(message));
+                const HttpResponse response =
+                    postChatCompletion(*sharedService, body, scheduler->shutdownFlag(),
+                                       ai_chat::kDefaultRequestTimeoutMs, &taskCancel);
+                outcome = {response.statusCode, response.retryAfterMs};
+                std::string content;
+                const std::wstring error = responseContent(response, content);
+                result.ok = error.empty();
+                result.message = result.ok ? L"连接成功" : error;
+                runtime_log::writef(L"[lyric][ai] connection-test result=%ls http=%ld curl=%d",
+                                    result.ok ? L"success" : L"failed", response.statusCode,
+                                    static_cast<int>(response.curlResult));
+            } catch (...) {
+                result.message = L"连接测试失败";
+            }
+            if (!scheduler->shutdownFlag().load() && sharedCb && *sharedCb)
+                (*sharedCb)(std::move(result));
+            return outcome;
+        };
+        return task;
     });
 }

@@ -148,26 +148,56 @@ void collectSplitPairs(const std::wstring& text,
     }
 }
 
-bool sameVersionTags(std::vector<std::wstring> left, std::vector<std::wstring> right) {
-    std::sort(left.begin(), left.end());
-    std::sort(right.begin(), right.end());
-    return left == right;
-}
-
 bool isUsefulArtistText(const std::wstring& value) {
     const std::wstring lower = lowerW(trimW(value));
     return !lower.empty() && lower != L"unknown artist" && lower != L"未知歌手";
 }
 
-bool artistMatches(const std::wstring& queryArtist, const std::wstring& candidateArtist) {
-    if (!isUsefulArtistText(queryArtist) || !isUsefulArtistText(candidateArtist))
+bool artistMatchesPrepared(const PreparedArtistQuery& queryArtist,
+                           const std::wstring& candidateArtist) {
+    if (!queryArtist.useful || !isUsefulArtistText(candidateArtist))
         return false;
-    if (singerSimilarity(queryArtist, candidateArtist) >= 80)
+    if (singerSimilarityPrepared(queryArtist, candidateArtist) >= 80)
         return true;
     // 文件名常把歌手分隔符写成下划线（如 "周杰伦_费玉清"），还原为空格或斜杠再做一次比对。
+    if (candidateArtist.find(L'_') == std::wstring::npos)
+        return false;
     std::wstring replaced = candidateArtist;
     replaceAllW(replaced, L"_", L"/");
-    return singerSimilarity(queryArtist, replaced) >= 80;
+    return singerSimilarityPrepared(queryArtist, replaced) >= 80;
+}
+
+std::vector<std::wstring> sortedVersionTags(const std::wstring& text) {
+    auto tags = extractVersionTags(text);
+    std::sort(tags.begin(), tags.end());
+    return tags;
+}
+
+void buildPreparedPairs(const std::vector<std::pair<std::wstring, std::wstring>>& splitPairs,
+                        std::vector<CustomLocalSplitPair>& out) {
+    out.clear();
+    out.reserve(splitPairs.size());
+    for (const auto& [partA, partB] : splitPairs) {
+        CustomLocalSplitPair prepared;
+        prepared.partA = partA;
+        prepared.partB = partB;
+        prepared.normA = normalizeFilenameComparable(partA);
+        prepared.normB = normalizeFilenameComparable(partB);
+        prepared.matchTitleA = normalizeTitle(partA);
+        prepared.matchTitleB = normalizeTitle(partB);
+        prepared.sortedVersionTagsA = sortedVersionTags(partA);
+        prepared.sortedVersionTagsB = sortedVersionTags(partB);
+        out.push_back(std::move(prepared));
+    }
+}
+
+void insertUniqueIndexKey(std::unordered_map<std::wstring, std::vector<size_t>>& map,
+                          const std::wstring& key, size_t entryIndex) {
+    if (key.empty())
+        return;
+    auto& bucket = map[key];
+    if (bucket.empty() || bucket.back() != entryIndex)
+        bucket.push_back(entryIndex);
 }
 
 bool readFileBytesLimited(const std::filesystem::path& path, std::string& out) {
@@ -355,6 +385,12 @@ std::shared_ptr<CustomLocalLyricIndex> buildCustomLocalLyricIndex(const std::wst
         if (!std::filesystem::is_directory(rootPath, ec) || ec)
             return index;
         index->rootDir = rootPath;
+        std::error_code timeEc;
+        const auto writeTime = std::filesystem::last_write_time(rootPath, timeEc);
+        if (!timeEc) {
+            index->rootWriteTime = writeTime;
+            index->hasRootWriteTime = true;
+        }
 
         // 按设计约定仅扫描单层目录，不递归深层子目录。
         const auto options = std::filesystem::directory_options::skip_permission_denied;
@@ -389,11 +425,15 @@ std::shared_ptr<CustomLocalLyricIndex> buildCustomLocalLyricIndex(const std::wst
             entry.cleanedStem = stripLeadingTrackNumber(entry.stem);
             entry.normalizedStem = normalizeFilenameComparable(entry.stem);
             entry.normalizedCleaned = normalizeFilenameComparable(entry.cleanedStem);
-            collectSplitPairs(entry.stem, entry.splitPairs);
+            std::vector<std::pair<std::wstring, std::wstring>> splitPairs;
+            collectSplitPairs(entry.stem, splitPairs);
             if (entry.cleanedStem != entry.stem)
-                collectSplitPairs(entry.cleanedStem, entry.splitPairs);
+                collectSplitPairs(entry.cleanedStem, splitPairs);
             if (entry.normalizedStem.empty())
                 continue;
+            entry.matchCleanedTitle = normalizeTitle(entry.cleanedStem);
+            entry.cleanedSortedVersionTags = sortedVersionTags(entry.cleanedStem);
+            buildPreparedPairs(splitPairs, entry.preparedPairs);
             index->entries.push_back(std::move(entry));
         }
 
@@ -408,8 +448,18 @@ std::shared_ptr<CustomLocalLyricIndex> buildCustomLocalLyricIndex(const std::wst
                           return a.kind == CustomLocalKind::LrcFile;
                       return a.path.wstring() < b.path.wstring();
                   });
+        for (size_t i = 0; i < index->entries.size(); ++i) {
+            const auto& entry = index->entries[i];
+            insertUniqueIndexKey(index->byStrictTitle, entry.normalizedStem, i);
+            insertUniqueIndexKey(index->byStrictTitle, entry.normalizedCleaned, i);
+            for (const auto& pair : entry.preparedPairs) {
+                insertUniqueIndexKey(index->byStrictTitle, pair.normA, i);
+                insertUniqueIndexKey(index->byStrictTitle, pair.normB, i);
+            }
+        }
     } catch (...) {
         index->entries.clear();
+        index->byStrictTitle.clear();
     }
     return index;
 }
@@ -494,113 +544,140 @@ bool lookupCustomLocalLyric(const CustomLocalLyricIndex& index, const std::wstri
     if (strictQueryTitle.empty() || index.entries.empty())
         return false;
 
-    const bool hasArtist = isUsefulArtistText(artist);
     const std::vector<std::wstring> queryVersionTags = extractVersionTags(title);
     const MatchQuery fuzzyQuery{title, artist, 0, queryVersionTags};
+    const PreparedMatchQuery preparedQuery = prepareMatchQuery(fuzzyQuery);
+    const bool hasArtist = preparedQuery.artist.useful;
 
-    std::vector<RankedEntry> ranked;
+    auto tryLoadRanked = [&](std::vector<RankedEntry>& ranked) -> bool {
+        if (ranked.empty())
+            return false;
+        std::sort(ranked.begin(), ranked.end(),
+                  [&index](const RankedEntry& a, const RankedEntry& b) {
+                      if (a.score != b.score)
+                          return a.score > b.score;
+                      const auto& ea = index.entries[a.index];
+                      const auto& eb = index.entries[b.index];
+                      if (ea.kind != eb.kind)
+                          return ea.kind == CustomLocalKind::LrcFile;
+                      return ea.path.wstring() < eb.path.wstring();
+                  });
+        for (const auto& cand : ranked) {
+            if (isLyricShuttingDown())
+                return false;
+            const auto& entry = index.entries[cand.index];
+            std::vector<LyricLine> candidateLines;
+            SongInfo candidateInfo;
+            std::wstring fileArtist;
+            if (!loadCustomLocalLyricFile(entry.path, entry.kind, candidateLines, candidateInfo,
+                                          &fileArtist)) {
+                continue;
+            }
+
+            // 二、三档命中后用文件内部标签二次把关，避免同名不同歌手或不同版本误匹配。
+            if (cand.tier >= 2 && hasArtist && isUsefulArtistText(fileArtist) &&
+                !artistMatchesPrepared(preparedQuery.artist, fileArtist) &&
+                singerSimilarityPrepared(preparedQuery.artist, fileArtist) == 0) {
+                continue;
+            }
+            if (durationMs > 0 && candidateInfo.matchedDurationMs > 0 &&
+                std::llabs(durationMs - candidateInfo.matchedDurationMs) >
+                    kMaxDurationMismatchMs) {
+                continue;
+            }
+
+            if (candidateInfo.matchedArtist.empty() && !cand.inferredArtist.empty())
+                candidateInfo.matchedArtist = cand.inferredArtist;
+
+            out = std::move(candidateLines);
+            info = std::move(candidateInfo);
+            return true;
+        }
+        return false;
+    };
+
+    // 第一、二层：仅通过严格标题倒排表检查少量候选，命中并校验通过则跳过全表模糊扫描。
+    std::unordered_set<size_t> triedExact;
+    const auto strictIt = index.byStrictTitle.find(strictQueryTitle);
+    if (strictIt != index.byStrictTitle.end()) {
+        std::vector<RankedEntry> exactRanked;
+        for (size_t i : strictIt->second) {
+            const auto& entry = index.entries[i];
+            const int lrcBonus = entry.kind == CustomLocalKind::LrcFile ? 10 : 0;
+            int bestScore = 0;
+            int bestTier = 0;
+            std::wstring bestInferredArtist;
+            auto consider = [&](int score, int tier, const std::wstring& inferredArtist) {
+                if (score > bestScore) {
+                    bestScore = score;
+                    bestTier = tier;
+                    bestInferredArtist = inferredArtist;
+                }
+            };
+            for (const auto& pair : entry.preparedPairs) {
+                if (hasArtist) {
+                    if (pair.normB == strictQueryTitle &&
+                        artistMatchesPrepared(preparedQuery.artist, pair.partA))
+                        consider(215 + lrcBonus, 1, pair.partA);
+                    if (pair.normA == strictQueryTitle &&
+                        artistMatchesPrepared(preparedQuery.artist, pair.partB))
+                        consider(210 + lrcBonus, 1, pair.partB);
+                } else {
+                    if (pair.normB == strictQueryTitle)
+                        consider(165 + lrcBonus, 2, pair.partA);
+                    if (pair.normA == strictQueryTitle)
+                        consider(160 + lrcBonus, 2, pair.partB);
+                }
+            }
+            if (bestTier == 0 && (entry.normalizedStem == strictQueryTitle ||
+                                  entry.normalizedCleaned == strictQueryTitle)) {
+                consider(170 + lrcBonus, 2, {});
+            }
+            if (bestScore > 0) {
+                triedExact.insert(i);
+                exactRanked.push_back({i, bestScore, bestTier, std::move(bestInferredArtist)});
+            }
+        }
+        if (tryLoadRanked(exactRanked))
+            return true;
+    }
+
+    // 第三层：版本感知模糊匹配（复用预计算字段与排序版本标签，跳过已尝试的精确候选）。
+    std::vector<RankedEntry> fuzzyRanked;
     for (size_t i = 0; i < index.entries.size(); ++i) {
+        if (triedExact.contains(i))
+            continue;
         const auto& entry = index.entries[i];
-        const int lrcBonus = entry.kind == CustomLocalKind::LrcFile ? 10 : 0;
-
         int bestScore = 0;
-        int bestTier = 0;
         std::wstring bestInferredArtist;
-
-        auto consider = [&](int score, int tier, const std::wstring& inferredArtist) {
+        auto consider = [&](int score, const std::wstring& inferredArtist) {
             if (score > bestScore) {
                 bestScore = score;
-                bestTier = tier;
                 bestInferredArtist = inferredArtist;
             }
         };
-
-        // 第一层：精确双字段（保留括号与版本词，兼容“歌手 - 歌名”与“歌名 - 歌手”）。
-        for (const auto& [partA, partB] : entry.splitPairs) {
-            const std::wstring normA = normalizeFilenameComparable(partA);
-            const std::wstring normB = normalizeFilenameComparable(partB);
-            if (hasArtist) {
-                if (normB == strictQueryTitle && artistMatches(artist, partA))
-                    consider(215 + lrcBonus, 1, partA);
-                if (normA == strictQueryTitle && artistMatches(artist, partB))
-                    consider(210 + lrcBonus, 1, partB);
-            } else {
-                if (normB == strictQueryTitle)
-                    consider(165 + lrcBonus, 2, partA);
-                if (normA == strictQueryTitle)
-                    consider(160 + lrcBonus, 2, partB);
-            }
+        const int bonus = entry.kind == CustomLocalKind::LrcFile ? 8 : 0;
+        for (const auto& pair : entry.preparedPairs) {
+            const int s1 = scoreCandidatePrepared(preparedQuery, pair.matchTitleB,
+                                                  pair.sortedVersionTagsB, pair.partA, 0);
+            if (s1 >= kLocalFuzzyScoreThreshold)
+                consider(s1 + bonus, pair.partA);
+            const int s2 = scoreCandidatePrepared(preparedQuery, pair.matchTitleA,
+                                                  pair.sortedVersionTagsA, pair.partB, 0);
+            if (s2 >= kLocalFuzzyScoreThreshold)
+                consider(s2 + bonus, pair.partB);
         }
-
-        // 第二层：纯歌名精确匹配（如 "晴天 (AI翻唱).lrc" 或 "01. 晴天.flac"）。
-        if (bestTier == 0 && (entry.normalizedStem == strictQueryTitle ||
-                              entry.normalizedCleaned == strictQueryTitle)) {
-            consider(170 + lrcBonus, 2, {});
+        if (!hasArtist && bestScore == 0 &&
+            preparedQuery.sortedVersionTags == entry.cleanedSortedVersionTags) {
+            const int sim = titleSimilarityNormalized(preparedQuery.normalizedTitle,
+                                                      entry.matchCleanedTitle);
+            if (sim >= 92)
+                consider(sim + bonus, {});
         }
-
-        // 第三层：版本感知模糊匹配（复用 lyric_matching，强制版本标签一致）。
-        if (bestTier == 0) {
-            for (const auto& [partA, partB] : entry.splitPairs) {
-                const int s1 = scoreCandidate(fuzzyQuery, partB, partA, 0);
-                if (s1 >= kLocalFuzzyScoreThreshold)
-                    consider(s1 + (entry.kind == CustomLocalKind::LrcFile ? 8 : 0), 3, partA);
-                const int s2 = scoreCandidate(fuzzyQuery, partA, partB, 0);
-                if (s2 >= kLocalFuzzyScoreThreshold)
-                    consider(s2 + (entry.kind == CustomLocalKind::LrcFile ? 8 : 0), 3, partB);
-            }
-            if (!hasArtist && bestTier == 0 &&
-                sameVersionTags(queryVersionTags, extractVersionTags(entry.cleanedStem))) {
-                const int sim = titleSimilarity(title, entry.cleanedStem);
-                if (sim >= 92)
-                    consider(sim + (entry.kind == CustomLocalKind::LrcFile ? 8 : 0), 3, {});
-            }
-        }
-
         if (bestScore > 0)
-            ranked.push_back({i, bestScore, bestTier, std::move(bestInferredArtist)});
+            fuzzyRanked.push_back({i, bestScore, 3, std::move(bestInferredArtist)});
     }
-
-    std::sort(ranked.begin(), ranked.end(), [&index](const RankedEntry& a, const RankedEntry& b) {
-        if (a.score != b.score)
-            return a.score > b.score;
-        const auto& ea = index.entries[a.index];
-        const auto& eb = index.entries[b.index];
-        if (ea.kind != eb.kind)
-            return ea.kind == CustomLocalKind::LrcFile;
-        return ea.path.wstring() < eb.path.wstring();
-    });
-
-    for (const auto& cand : ranked) {
-        if (isLyricShuttingDown())
-            return false;
-        const auto& entry = index.entries[cand.index];
-        std::vector<LyricLine> candidateLines;
-        SongInfo candidateInfo;
-        std::wstring fileArtist;
-        if (!loadCustomLocalLyricFile(entry.path, entry.kind, candidateLines, candidateInfo,
-                                      &fileArtist)) {
-            continue;
-        }
-
-        // 二、三档命中后用文件内部标签二次把关，避免同名不同歌手或不同版本误匹配。
-        if (cand.tier >= 2 && hasArtist && isUsefulArtistText(fileArtist) &&
-            !artistMatches(artist, fileArtist) && singerSimilarity(artist, fileArtist) == 0) {
-            continue;
-        }
-        if (durationMs > 0 && candidateInfo.matchedDurationMs > 0 &&
-            std::llabs(durationMs - candidateInfo.matchedDurationMs) > kMaxDurationMismatchMs) {
-            continue;
-        }
-
-        if (candidateInfo.matchedArtist.empty() && !cand.inferredArtist.empty())
-            candidateInfo.matchedArtist = cand.inferredArtist;
-
-        out = std::move(candidateLines);
-        info = std::move(candidateInfo);
-        return true;
-    }
-
-    return false;
+    return tryLoadRanked(fuzzyRanked);
 }
 
 std::vector<SearchCandidate> searchCustomLocalCandidates(const CustomLocalLyricIndex& index,
@@ -612,6 +689,8 @@ std::vector<SearchCandidate> searchCustomLocalCandidates(const CustomLocalLyricI
 
     const std::wstring normTitle = normalizeFilenameComparable(title);
     const std::wstring normArtist = normalizeFilenameComparable(artist);
+    const std::wstring normalizedQueryTitle = normalizeTitle(title);
+    const PreparedArtistQuery preparedArtist = prepareArtistQuery(artist);
     const bool emptyQuery = normTitle.empty() && normArtist.empty();
 
     struct ScoredHit {
@@ -628,10 +707,10 @@ std::vector<SearchCandidate> searchCustomLocalCandidates(const CustomLocalLyricI
         std::wstring displayName = entry.cleanedStem;
         std::wstring displaySinger;
 
-        if (!entry.splitPairs.empty()) {
+        if (!entry.preparedPairs.empty()) {
             // 默认按 “歌手 - 歌名” 展示；若方向相反且匹配度更高，下面会替换。
-            displaySinger = entry.splitPairs.front().first;
-            displayName = entry.splitPairs.front().second;
+            displaySinger = entry.preparedPairs.front().partA;
+            displayName = entry.preparedPairs.front().partB;
         }
 
         if (emptyQuery) {
@@ -643,7 +722,8 @@ std::vector<SearchCandidate> searchCustomLocalCandidates(const CustomLocalLyricI
                 else if (entry.normalizedStem.find(normTitle) != std::wstring::npos ||
                          entry.normalizedCleaned.find(normTitle) != std::wstring::npos)
                     score = std::max(score, 95);
-                const int sim = titleSimilarity(title, entry.cleanedStem);
+                const int sim =
+                    titleSimilarityNormalized(normalizedQueryTitle, entry.matchCleanedTitle);
                 if (sim >= 55)
                     score = std::max(score, sim);
             }
@@ -652,45 +732,45 @@ std::vector<SearchCandidate> searchCustomLocalCandidates(const CustomLocalLyricI
                 score = std::max(score, normTitle.empty() ? 85 : score + 15);
             }
 
-            for (const auto& [partA, partB] : entry.splitPairs) {
-                const std::wstring nA = normalizeFilenameComparable(partA);
-                const std::wstring nB = normalizeFilenameComparable(partB);
+            for (const auto& pair : entry.preparedPairs) {
                 int sAB = 0;
                 if (!normTitle.empty()) {
-                    if (nB == normTitle)
+                    if (pair.normB == normTitle)
                         sAB = 125;
-                    else if (nB.find(normTitle) != std::wstring::npos)
+                    else if (pair.normB.find(normTitle) != std::wstring::npos)
                         sAB = 100;
                     else
-                        sAB = titleSimilarity(title, partB);
+                        sAB = titleSimilarityNormalized(normalizedQueryTitle, pair.matchTitleB);
                 }
                 if (!normArtist.empty() &&
-                    (artistMatches(artist, partA) || nA.find(normArtist) != std::wstring::npos)) {
+                    (artistMatchesPrepared(preparedArtist, pair.partA) ||
+                     pair.normA.find(normArtist) != std::wstring::npos)) {
                     sAB += normTitle.empty() ? 90 : 30;
                 }
                 if (sAB > score && sAB >= 55) {
                     score = sAB;
-                    displaySinger = partA;
-                    displayName = partB;
+                    displaySinger = pair.partA;
+                    displayName = pair.partB;
                 }
 
                 int sBA = 0;
                 if (!normTitle.empty()) {
-                    if (nA == normTitle)
+                    if (pair.normA == normTitle)
                         sBA = 122;
-                    else if (nA.find(normTitle) != std::wstring::npos)
+                    else if (pair.normA.find(normTitle) != std::wstring::npos)
                         sBA = 98;
                     else
-                        sBA = titleSimilarity(title, partA);
+                        sBA = titleSimilarityNormalized(normalizedQueryTitle, pair.matchTitleA);
                 }
                 if (!normArtist.empty() &&
-                    (artistMatches(artist, partB) || nB.find(normArtist) != std::wstring::npos)) {
+                    (artistMatchesPrepared(preparedArtist, pair.partB) ||
+                     pair.normB.find(normArtist) != std::wstring::npos)) {
                     sBA += normTitle.empty() ? 90 : 30;
                 }
                 if (sBA > score && sBA >= 55) {
                     score = sBA;
-                    displaySinger = partB;
-                    displayName = partA;
+                    displaySinger = pair.partB;
+                    displayName = pair.partA;
                 }
             }
         }

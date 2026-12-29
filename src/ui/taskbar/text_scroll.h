@@ -1,5 +1,6 @@
 #pragma once
 #include "lyric/lyric_types.h"
+#include "ui/taskbar/marquee.h"
 #include <windows.h>
 #include <utility>
 #include <vector>
@@ -12,20 +13,27 @@ struct TextScrollInput {
     float verticalExtent{}, verticalSecondaryExtent{}, karaokeProgress{};
 };
 
-// 保留各文本独立的偏移和一次性文案计数；几何只从本帧输入读取。
+// 保留各文本独立的惯性跑马灯状态与一次性文案计数；几何只从本帧输入读取。
 class TextScroll {
 public:
     void advance(const TextScrollInput& input);
     void setLineTiming(const std::vector<LyricLine>& lines, int line, float extent, float gap);
     void resetClock() { lastTickMs_ = 0; }
-    void resetTitle() { titleScrollOffset_ = 0.0f; }
-    void resetArtist() { artistScrollOffset_ = 0.0f; }
-    void resetLyric() { lyricScrollOffset_ = 0.0f; }
-    void resetSecondary() { secondaryScrollOffset_ = 0.0f; }
-    float title() const { return titleScrollOffset_; }
-    float artist() const { return artistScrollOffset_; }
-    float lyric() const { return lyricScrollOffset_; }
-    float secondary() const { return secondaryScrollOffset_; }
+    void resetTitle() { titleMarquee_.reset(); }
+    void resetArtist() { artistMarquee_.reset(); }
+    void resetLyric() {
+        lyricMarquee_.reset();
+        karaokeOffset_ = 0.0f;
+    }
+    void resetSecondary() { secondaryMarquee_.reset(); }
+    float title() const { return titleMarquee_.offset(); }
+    float artist() const { return artistMarquee_.offset(); }
+    float lyric() const { return lyricUsingKaraoke_ ? karaokeOffset_ : lyricMarquee_.offset(); }
+    float secondary() const { return secondaryMarquee_.offset(); }
+    bool titleDualCopy() const { return titleMarquee_.dualCopy(); }
+    bool artistDualCopy() const { return artistMarquee_.dualCopy(); }
+    bool lyricDualCopy() const { return !lyricUsingKaraoke_ && lyricMarquee_.dualCopy(); }
+    bool secondaryDualCopy() const { return secondaryMarquee_.dualCopy(); }
     bool animating() const { return scrollAnimating_; }
     bool oneShot() const { return statusTextOneShot_; }
     void setOneShot(bool enabled, ULONGLONG now) {
@@ -36,11 +44,15 @@ public:
     bool consumeCompleted() { return std::exchange(statusTextCycleCallbackPending_, false); }
 
 private:
-    float titleScrollOffset_ = 0.0f, artistScrollOffset_ = 0.0f;
-    float lyricScrollOffset_ = 0.0f, secondaryScrollOffset_ = 0.0f;
-    float lyricScrollSpeed_ = 15.0f;
+    taskbar_detail::MarqueeState titleMarquee_;
+    taskbar_detail::MarqueeState artistMarquee_;
+    taskbar_detail::MarqueeState lyricMarquee_;
+    taskbar_detail::MarqueeState secondaryMarquee_;
+    float karaokeOffset_ = 0.0f;
+    bool lyricUsingKaraoke_ = false;
+    float lyricLineDurationSec_ = 0.0f;
     ULONGLONG lastTickMs_ = 0;
-    bool scrollAnimating_ = true;
+    bool scrollAnimating_ = false;
     bool statusTextOneShot_ = false;
     ULONGLONG statusTextOneShotStartMs_ = 0;
     int statusTextOneShotRounds_ = 0;

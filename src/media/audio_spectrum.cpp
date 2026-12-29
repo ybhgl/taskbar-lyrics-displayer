@@ -1,7 +1,9 @@
 #include "audio_spectrum.h"
 
+#include "diagnostics/self_healing.h"
 #include "logging/runtime_logger.h"
 #include "util/com_release.h"
+#include "util/text_encoding.h"
 
 #include <windows.h>
 #include <appmodel.h>
@@ -12,8 +14,12 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <complex>
+#include <condition_variable>
+#include <cstdio>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <unordered_map>
@@ -30,6 +36,7 @@ constexpr float kMinDb = -50.0f;               // 电平映射：minDb..maxDb ->
 constexpr float kMaxDb = -6.0f;
 constexpr float kRelease = 0.90f;              // 每个 FFT 帧的回落系数（~150ms 时间常数）
 constexpr ULONGLONG kNoDataRebuildMs = 2000;  // 连续无音频包约 2s 后重建捕获会话
+constexpr auto kStopJoinTimeout = std::chrono::milliseconds(1500);
 
 bool matchesTargetProcessName(const wchar_t* exeName, const AudioSessionTarget& target) {
     if (!exeName || !*exeName)
@@ -307,9 +314,15 @@ public:
         return S_OK;
     }
 
-    void waitAndTake(DWORD timeoutMs, HRESULT& hrOut, IAudioClient*& clientOut) {
-        if (done_)
-            WaitForSingleObject(done_, timeoutMs);
+    void waitAndTake(DWORD timeoutMs, HANDLE stopEvent, HRESULT& hrOut, IAudioClient*& clientOut) {
+        if (done_) {
+            if (stopEvent) {
+                HANDLE handles[2] = {stopEvent, done_};
+                WaitForMultipleObjects(2, handles, FALSE, timeoutMs);
+            } else {
+                WaitForSingleObject(done_, timeoutMs);
+            }
+        }
         std::lock_guard<std::mutex> lk(mutex_);
         abandoned_ = true;
         hrOut = hr_;
@@ -442,6 +455,29 @@ struct Analyzer {
 
 } // namespace
 
+struct AudioSpectrum::SessionState {
+    explicit SessionState(AudioSessionTarget initialTarget)
+        : target(std::move(initialTarget)),
+          stopEvent(CreateEventW(nullptr, TRUE, FALSE, nullptr)) {}
+
+    ~SessionState() {
+        if (stopEvent)
+            CloseHandle(stopEvent);
+    }
+
+    std::atomic<bool> stop{false};
+    std::atomic<bool> reconnectRequested{false};
+    HANDLE stopEvent = nullptr;
+    std::array<std::atomic<float>, AudioSpectrum::kBandCount> bands{};
+    mutable std::mutex targetMutex;
+    AudioSessionTarget target;
+    mutable std::mutex diagMutex;
+    AudioSpectrumDiagnostics diag;
+    std::mutex doneMutex;
+    std::condition_variable doneCv;
+    bool finished = false;
+};
+
 AudioSpectrum::~AudioSpectrum() {
     stop();
 }
@@ -449,32 +485,73 @@ AudioSpectrum::~AudioSpectrum() {
 void AudioSpectrum::start() {
     if (thread_.joinable())
         return;
-    stop_ = false;
-    thread_ = std::thread([this] { run(); });
+    std::shared_ptr<SessionState> state;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        state = std::make_shared<SessionState>(target_);
+        state_ = state;
+    }
+    thread_ = std::thread([state = std::move(state)] { runSession(state); });
 }
 
 void AudioSpectrum::stop() {
-    stop_ = true;
-    if (thread_.joinable())
+    std::shared_ptr<SessionState> state;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        state = std::move(state_);
+        if (state) {
+            std::lock_guard<std::mutex> diagLock(state->diagMutex);
+            lastDiag_ = state->diag;
+            lastDiag_.audioActive = false;
+        }
+    }
+    if (state) {
+        state->stop.store(true, std::memory_order_release);
+        if (state->stopEvent)
+            SetEvent(state->stopEvent);
+        for (auto& v : state->bands)
+            v.store(0.0f, std::memory_order_relaxed);
+    }
+    if (!thread_.joinable())
+        return;
+    bool exited = true;
+    if (state) {
+        std::unique_lock<std::mutex> lock(state->doneMutex);
+        exited =
+            state->doneCv.wait_for(lock, kStopJoinTimeout, [&] { return state->finished; });
+    }
+    if (exited) {
         thread_.join();
-    for (auto& v : bands_)
-        v.store(0.0f, std::memory_order_relaxed);
+    } else {
+        // 进程级回环 COM 调用在系统音频服务异常或长时间运行后可能阻塞不返回；
+        // 捕获线程仅访问共享状态、不持有 this，超时后分离以避免锁死主线程和退出流程。
+        runtime_log::writef(L"[spectrum] stop timed out after %lldms; detaching capture thread",
+                            static_cast<long long>(kStopJoinTimeout.count()));
+        thread_.detach();
+    }
 }
 
 void AudioSpectrum::setTarget(AudioSessionTarget target) {
     if (target.empty())
         return;
 
+    std::shared_ptr<SessionState> state;
     bool changed = false;
     {
-        std::lock_guard<std::mutex> lock(targetMutex_);
+        std::lock_guard<std::mutex> lock(stateMutex_);
         if (target_ != target) {
-            target_ = std::move(target);
+            target_ = target;
             changed = true;
         }
+        state = state_;
     }
-    if (changed)
-        requestReconnect();
+    if (changed && state) {
+        {
+            std::lock_guard<std::mutex> lock(state->targetMutex);
+            state->target = std::move(target);
+        }
+        state->reconnectRequested.store(true, std::memory_order_release);
+    }
 }
 
 void AudioSpectrum::setTargetProcessName(const std::wstring& processName) {
@@ -486,23 +563,69 @@ void AudioSpectrum::setTargetProcessName(const std::wstring& processName) {
 }
 
 void AudioSpectrum::requestReconnect() {
-    reconnectRequested_.store(true, std::memory_order_release);
+    std::shared_ptr<SessionState> state;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        state = state_;
+    }
+    if (state)
+        state->reconnectRequested.store(true, std::memory_order_release);
 }
 
 std::array<float, AudioSpectrum::kBandCount> AudioSpectrum::bands() const {
-    std::array<float, kBandCount> r;
+    std::shared_ptr<SessionState> state;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        state = state_;
+    }
+    std::array<float, kBandCount> r{};
+    if (!state || state->stop.load(std::memory_order_acquire))
+        return r;
     for (int i = 0; i < kBandCount; ++i)
-        r[i] = bands_[i].load(std::memory_order_relaxed);
+        r[i] = state->bands[i].load(std::memory_order_relaxed);
     return r;
 }
 
-void AudioSpectrum::run() {
+AudioSpectrumDiagnostics AudioSpectrum::diagnostics() const {
+    std::shared_ptr<SessionState> state;
+    AudioSpectrumDiagnostics fallback;
+    {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        state = state_;
+        if (!state)
+            fallback = lastDiag_;
+    }
+    if (!state)
+        return fallback;
+    std::lock_guard<std::mutex> lock(state->diagMutex);
+    return state->diag;
+}
+
+void AudioSpectrum::runSession(const std::shared_ptr<SessionState>& state) {
+    struct FinishedGuard {
+        const std::shared_ptr<SessionState>& state;
+        ~FinishedGuard() {
+            {
+                std::lock_guard<std::mutex> lock(state->doneMutex);
+                state->finished = true;
+            }
+            state->doneCv.notify_all();
+        }
+    } finishedGuard{state};
+
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
 
-    auto sleepOrStop = [this](DWORD ms) {
-        // 分段睡眠以便 stop() 快速响应
-        for (DWORD t = 0; t < ms && !stop_.load() && !reconnectRequested_.load(); t += 100)
-            Sleep(std::min<DWORD>(100, ms - t));
+    auto sleepOrStop = [&state](DWORD ms) {
+        // 分段等待以便 stop() 与 reconnectRequested 快速响应
+        for (DWORD t = 0; t < ms && !state->stop.load(std::memory_order_acquire) &&
+                          !state->reconnectRequested.load(std::memory_order_acquire);
+             t += 100) {
+            const DWORD step = std::min<DWORD>(100, ms - t);
+            if (state->stopEvent)
+                WaitForSingleObject(state->stopEvent, step);
+            else
+                Sleep(step);
+        }
     };
 
     std::wstring loggedTarget;
@@ -512,24 +635,36 @@ void AudioSpectrum::run() {
     DWORD loggedErrorPid = 0;
     DWORD loggedAudioPid = 0;
 
-    while (!stop_.load()) {
-        reconnectRequested_.store(false, std::memory_order_release);
+    while (!state->stop.load(std::memory_order_acquire)) {
+        state->reconnectRequested.store(false, std::memory_order_release);
         AudioSessionTarget target;
         {
-            std::lock_guard<std::mutex> lock(targetMutex_);
-            target = target_;
+            std::lock_guard<std::mutex> lock(state->targetMutex);
+            target = state->target;
         }
         const std::wstring targetDesc = describeTarget(target);
         // 优先使用当前目标播放器的音频会话，避免命中同包族启动器或同名辅助进程。
         // 尚未创建音频会话时再回退到进程树扫描。
         const wchar_t* sourceTag = L"none";
         DWORD pid = findPlayerAudioPid(target, sourceTag);
+        if (state->stop.load(std::memory_order_acquire))
+            break;
         if (!pid) {
             pid = findProcessRootPid(target);
             if (pid)
                 sourceTag = L"process-root";
         }
+        if (state->stop.load(std::memory_order_acquire))
+            break;
         if (!pid) {
+            {
+                std::lock_guard<std::mutex> lock(state->diagMutex);
+                state->diag.targetDescription = targetDesc;
+                state->diag.attachedPid = 0;
+                state->diag.attachedExe.clear();
+                state->diag.attachSource = L"none";
+                state->diag.audioActive = false;
+            }
             if (loggedTarget != targetDesc || loggedPid != 0 || loggedSource != L"none") {
                 runtime_log::writef(L"[spectrum] no-target-pid target=%s", targetDesc.c_str());
                 loggedTarget = targetDesc;
@@ -537,13 +672,21 @@ void AudioSpectrum::run() {
                 loggedSource = L"none";
                 loggedAudioPid = 0;
             }
-            for (auto& v : bands_)
+            for (auto& v : state->bands)
                 v.store(0.0f, std::memory_order_relaxed);
             sleepOrStop(2000);
             continue;
         }
         if (loggedTarget != targetDesc || loggedPid != pid || loggedSource != sourceTag) {
             const std::wstring exe = processExeName(pid);
+            {
+                std::lock_guard<std::mutex> lock(state->diagMutex);
+                state->diag.targetDescription = targetDesc;
+                state->diag.attachedPid = pid;
+                state->diag.attachedExe = exe;
+                state->diag.attachSource = sourceTag;
+                state->diag.audioActive = false;
+            }
             runtime_log::writef(L"[spectrum] attach pid=%lu source=%s exe=%s target=%s",
                                 static_cast<unsigned long>(pid), sourceTag, exe.c_str(),
                                 targetDesc.c_str());
@@ -576,11 +719,27 @@ void AudioSpectrum::run() {
             : E_OUTOFMEMORY;
         IAudioClient* client = nullptr;
         if (SUCCEEDED(hr))
-            handler->waitAndTake(5000, hr, client);
+            handler->waitAndTake(5000, state->stopEvent, hr, client);
         handler->Release();
         releaseCom(op);
+        if (state->stop.load(std::memory_order_acquire)) {
+            releaseCom(client);
+            break;
+        }
         if (FAILED(hr) || !client) {
+            {
+                std::lock_guard<std::mutex> lock(state->diagMutex);
+                state->diag.lastErrorStage = L"activate";
+                state->diag.lastErrorHr = hr;
+                state->diag.audioActive = false;
+            }
             if (loggedErrorPid != pid || loggedErrorHr != hr) {
+                char detail[128]{};
+                std::snprintf(detail, sizeof(detail), "stage=activate pid=%lu hr=0x%08lX",
+                              static_cast<unsigned long>(pid), static_cast<unsigned long>(hr));
+                diagnostics::self_healing::record(diagnostics::HealingCategory::WasapiRebuild,
+                                                  diagnostics::HealingOutcome::Failed,
+                                                  "activate_loopback_failed", detail);
                 runtime_log::writef(L"[spectrum] activate-failed pid=%lu hr=0x%08lX",
                                     static_cast<unsigned long>(pid),
                                     static_cast<unsigned long>(hr));
@@ -616,9 +775,21 @@ void AudioSpectrum::run() {
         if (SUCCEEDED(hr))
             hr = client->Start();
 
-        Analyzer analyzer(&bands_);
+        Analyzer analyzer(&state->bands);
         bool sessionOk = SUCCEEDED(hr);
+        if (!sessionOk) {
+            std::lock_guard<std::mutex> lock(state->diagMutex);
+            state->diag.lastErrorStage = L"initialize";
+            state->diag.lastErrorHr = hr;
+            state->diag.audioActive = false;
+        }
         if (!sessionOk && (loggedErrorPid != pid || loggedErrorHr != hr)) {
+            char detail[128]{};
+            std::snprintf(detail, sizeof(detail), "stage=initialize pid=%lu hr=0x%08lX",
+                          static_cast<unsigned long>(pid), static_cast<unsigned long>(hr));
+            diagnostics::self_healing::record(diagnostics::HealingCategory::WasapiRebuild,
+                                              diagnostics::HealingOutcome::Failed,
+                                              "init_loopback_failed", detail);
             runtime_log::writef(L"[spectrum] init-failed pid=%lu hr=0x%08lX",
                                 static_cast<unsigned long>(pid), static_cast<unsigned long>(hr));
             loggedErrorPid = pid;
@@ -627,8 +798,19 @@ void AudioSpectrum::run() {
 
         // ---- 捕获循环：事件驱动取包；静音/暂停时不投递有效包，用等量静音推进分析让频段自然回落 ----
         ULONGLONG lastPacketTick = GetTickCount64();
-        while (sessionOk && !stop_.load() && !reconnectRequested_.load(std::memory_order_acquire)) {
-            DWORD wr = WaitForSingleObject(dataReady, 200);
+        bool rebuildForNoData = false;
+        bool hadAudioInSession = false;
+        while (sessionOk && !state->stop.load(std::memory_order_acquire) &&
+               !state->reconnectRequested.load(std::memory_order_acquire)) {
+            DWORD wr = WAIT_FAILED;
+            if (state->stopEvent) {
+                HANDLE handles[2] = {state->stopEvent, dataReady};
+                wr = WaitForMultipleObjects(2, handles, FALSE, 200);
+                if (wr == WAIT_OBJECT_0)
+                    break;
+            } else {
+                wr = WaitForSingleObject(dataReady, 200);
+            }
             if (wr == WAIT_FAILED) {
                 sessionOk = false;
                 break;
@@ -637,6 +819,7 @@ void AudioSpectrum::run() {
                 analyzer.pushSilence(kSampleRate / 5); // 0.2s 静音 -> 按 release 节奏回落
                 // 退出/重启或音频会话重建时，进程回环可能不再来有效数据。
                 if (GetTickCount64() - lastPacketTick >= kNoDataRebuildMs) {
+                    rebuildForNoData = true;
                     break;
                 }
                 continue;
@@ -659,6 +842,13 @@ void AudioSpectrum::run() {
                 capture->ReleaseBuffer(frames);
                 if (frames > 0 && !silent) {
                     lastPacketTick = GetTickCount64();
+                    if (!hadAudioInSession) {
+                        hadAudioInSession = true;
+                        std::lock_guard<std::mutex> lock(state->diagMutex);
+                        state->diag.audioActive = true;
+                        state->diag.lastErrorStage.clear();
+                        state->diag.lastErrorHr = S_OK;
+                    }
                     if (loggedAudioPid != pid) {
                         runtime_log::writef(L"[spectrum] audio-active pid=%lu",
                                             static_cast<unsigned long>(pid));
@@ -667,10 +857,32 @@ void AudioSpectrum::run() {
                 }
                 hr = capture->GetNextPacketSize(&packet);
             }
-            if (FAILED(hr))
+            if (FAILED(hr)) {
                 sessionOk = false;
-            else if (GetTickCount64() - lastPacketTick >= kNoDataRebuildMs)
+                std::lock_guard<std::mutex> lock(state->diagMutex);
+                state->diag.lastErrorStage = L"capture";
+                state->diag.lastErrorHr = hr;
+                state->diag.audioActive = false;
+            } else if (GetTickCount64() - lastPacketTick >= kNoDataRebuildMs) {
+                rebuildForNoData = true;
                 break;
+            }
+        }
+
+        if (rebuildForNoData && !state->stop.load(std::memory_order_acquire)) {
+            uint64_t rebuilds = 0;
+            {
+                std::lock_guard<std::mutex> lock(state->diagMutex);
+                state->diag.audioActive = false;
+                rebuilds = ++state->diag.noDataRebuildCount;
+            }
+            if (hadAudioInSession) {
+                diagnostics::self_healing::record(
+                    diagnostics::HealingCategory::WasapiRebuild,
+                    diagnostics::HealingOutcome::Recovered, "no_data_rebuild",
+                    "pid=" + std::to_string(pid) + " target=" + text_encoding::toUtf8(targetDesc) +
+                        " count=" + std::to_string(rebuilds));
+            }
         }
 
         client->Stop();
@@ -679,7 +891,8 @@ void AudioSpectrum::run() {
         if (dataReady)
             CloseHandle(dataReady);
         analyzer.publishZeros();
-        if (!reconnectRequested_.load(std::memory_order_acquire))
+        if (!state->stop.load(std::memory_order_acquire) &&
+            !state->reconnectRequested.load(std::memory_order_acquire))
             sleepOrStop(1000); // 会话断开（QQ 重启等）后重建
     }
 

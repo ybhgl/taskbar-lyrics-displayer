@@ -6,6 +6,7 @@
 
 #include <curl/curl.h>
 
+#include <atomic>
 #include <cstdint>
 #include <string>
 #include <vector>
@@ -22,13 +23,16 @@ struct NeteaseSong {
 std::vector<LyricLine> parseYrc(std::string content);
 
 bool searchNeteaseSongs(CURL* curl, const std::wstring& query, int maxN,
-                        std::vector<NeteaseSong>& out, const LyricRequest* request = nullptr);
+                        std::vector<NeteaseSong>& out, const LyricRequest* request = nullptr,
+                        const std::atomic<bool>* cancel = nullptr, long timeoutMs = 0);
 
 bool downloadNeteaseLyric(CURL* curl, const std::wstring& songId,
-                          std::vector<LyricLine>& out, const LyricRequest* request = nullptr);
+                          std::vector<LyricLine>& out, const LyricRequest* request = nullptr,
+                          const std::atomic<bool>* cancel = nullptr, long timeoutMs = 0);
 
 bool fetchNeteaseByMetadata(CURL* curl, const MatchQuery& query,
                             std::vector<LyricLine>& out, const LyricRequest& request,
-                            SongInfo& info);
+                            SongInfo& info, const std::atomic<bool>* cancel = nullptr,
+                            long timeoutMs = 0, int* matchedScoreOut = nullptr);
 
 } // namespace lyric_detail

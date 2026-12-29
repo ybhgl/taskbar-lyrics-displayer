@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <iterator>
 #include <vector>
 
 namespace {
@@ -145,6 +146,96 @@ constexpr std::uint64_t kInterludeStepMs = 260;
 
 constexpr SourceFrame kLookUpEyeTarget = {88.0f, 62.0f, 132.0f, 82.0f};
 
+// 编排动作：与唱歌帧同为 172×139 格子、格内 y=119 为脚底，按脚底中心对齐合入。
+// 右侧区域 x=688 起每行 4 格；原图下方 y=1042 起每行 8 格；y=1320 为粒子与眼型条。
+constexpr float kCellW = 172.0f;
+constexpr float kCellH = 139.0f;
+constexpr SourceFrame cell(float left, float top) {
+    return {left, top, left + kCellW, top + kCellH};
+}
+constexpr SourceFrame kDreamyFrames[] = {cell(688.0f, 0.0f), cell(860.0f, 0.0f)};
+constexpr SourceFrame kNodFrames[] = {cell(1032.0f, 0.0f), cell(1204.0f, 0.0f)};
+constexpr SourceFrame kHandsUpFrames[] = {cell(688.0f, 139.0f), cell(860.0f, 139.0f),
+                                          cell(1032.0f, 139.0f)};
+constexpr SourceFrame kChinFrame = cell(1204.0f, 139.0f);
+constexpr SourceFrame kHeadbangFrames[] = {cell(688.0f, 278.0f), cell(860.0f, 278.0f),
+                                           cell(1032.0f, 278.0f)};
+constexpr SourceFrame kCurlFrame = cell(1204.0f, 278.0f);
+constexpr SourceFrame kSpinFrames[] = {cell(688.0f, 417.0f), cell(860.0f, 417.0f),
+                                       cell(1032.0f, 417.0f), cell(1204.0f, 417.0f)};
+constexpr SourceFrame kHeartFrames[] = {cell(688.0f, 556.0f), cell(860.0f, 556.0f)};
+constexpr SourceFrame kShyFrames[] = {cell(1032.0f, 556.0f), cell(1204.0f, 556.0f)};
+constexpr SourceFrame kWipeTearFrames[] = {cell(688.0f, 695.0f), cell(860.0f, 695.0f)};
+constexpr SourceFrame kSighFrames[] = {cell(1032.0f, 695.0f), cell(1204.0f, 695.0f)};
+constexpr SourceFrame kFistCheerFrames[] = {cell(688.0f, 834.0f), cell(860.0f, 834.0f)};
+constexpr SourceFrame kChargeJumpFrames[] = {cell(1032.0f, 834.0f), cell(1204.0f, 834.0f)};
+constexpr SourceFrame kStompFrames[] = {cell(0.0f, 1042.0f), cell(172.0f, 1042.0f)};
+constexpr SourceFrame kLaughFrames[] = {cell(344.0f, 1042.0f), cell(516.0f, 1042.0f)};
+constexpr SourceFrame kBowFrames[] = {cell(688.0f, 1042.0f), cell(860.0f, 1042.0f)};
+constexpr SourceFrame kHumFrames[] = {cell(1032.0f, 1042.0f), cell(1204.0f, 1042.0f)};
+constexpr SourceFrame kGuitarFrames[] = {cell(0.0f, 1181.0f), cell(172.0f, 1181.0f),
+                                         cell(344.0f, 1181.0f)};
+constexpr SourceFrame kSurprisedFrames[] = {cell(516.0f, 1181.0f)};
+constexpr SourceFrame kConductFrames[] = {cell(688.0f, 1181.0f), cell(860.0f, 1181.0f),
+                                          cell(1032.0f, 1181.0f)};
+constexpr float kParticleTop = 1320.0f;
+constexpr float kParticleCell = 32.0f;
+constexpr float kEyeStripLeft = 320.0f;
+constexpr float kEyeStripW = 60.0f;
+constexpr float kEyeStripH = 24.0f;
+constexpr unsigned kChoreographyAtlasW = 1376;
+constexpr unsigned kChoreographyAtlasH = 1352;
+
+// 眼型叠加用于正面坐姿（listeningFrame(1)）：先用脸部屏幕底色盖住原有闭眼弧线，
+// 再把眼型条贴到同一双眼中心（格内约 x=91、y=75.5）。
+constexpr SourceFrame kFrontEyeCover = {62.0f, 69.0f, 121.0f, 82.0f};
+constexpr SourceFrame kFrontEyeStripTarget = {61.5f, 64.0f, 121.5f, 88.0f};
+constexpr float kFrontSwayDeg = 2.5f;
+
+constexpr std::uint64_t kParticleLifeMs = 1400;
+constexpr float kParticleSizeDip = 10.0f;
+constexpr float kParticleRiseDip = 6.0f;
+constexpr std::uint64_t kAmbientIntervalMs = 3600;
+constexpr std::uint64_t kAmbientJitterMs = 1800;
+
+constexpr std::uint32_t kNoMark = UINT32_MAX;
+
+struct ActionSpec {
+    const SourceFrame* frames;
+    int count;
+    std::uint32_t stepMs;
+    std::uint32_t durationMs;
+    bool loop;
+    std::uint32_t hopAtMs;
+    std::uint32_t particleAtMs;
+};
+
+// 顺序与 taskbar_detail::PetAction 一致。
+constexpr ActionSpec kActionSpecs[] = {
+    {kHeartFrames, 2, 350, 1700, false, kNoMark, 350},
+    {kShyFrames, 2, 700, 1600, false, kNoMark, 0},
+    {kWipeTearFrames, 2, 800, 1700, false, kNoMark, 0},
+    {kSighFrames, 2, 500, 1800, false, kNoMark, 500},
+    {kFistCheerFrames, 2, 400, 1600, false, kNoMark, 400},
+    {kSurprisedFrames, 1, 1300, 1300, false, 0, 0},
+    {kChargeJumpFrames, 2, 380, 1300, false, 380, 380},
+    {kSpinFrames, 4, 130, 1100, true, kNoMark, 520},
+    {kStompFrames, 2, 220, 1540, true, kNoMark, 0},
+    {kLaughFrames, 2, 200, 1400, true, kNoMark, 200},
+    {kBowFrames, 2, 900, 1900, false, kNoMark, 0},
+};
+
+const ActionSpec& actionSpec(taskbar_detail::PetAction action) {
+    const auto index = static_cast<size_t>(action);
+    return kActionSpecs[std::min(index, std::size(kActionSpecs) - 1)];
+}
+
+// 循环姿态按步数取帧；三帧动作来回往返，避免末帧直接跳回首帧。
+const SourceFrame& pingPong(const SourceFrame (&frames)[3], std::uint64_t step) {
+    static constexpr int kPattern[4] = {0, 1, 2, 1};
+    return frames[kPattern[step % 4]];
+}
+
 template <typename T>
 void releaseCom(T*& object) noexcept {
     if (object) {
@@ -194,10 +285,12 @@ void DockPet::releaseAtlas() noexcept {
     releaseCom(walkMirror_);
     atlasLoadAttempted_ = false;
     actionsAvailable_ = false;
+    choreographyAvailable_ = false;
 }
 
 void DockPet::releaseZzz() noexcept {
     releaseCom(zzzBrush_);
+    releaseCom(faceBrush_);
 }
 
 void DockPet::hop(std::uint64_t nowMs) {
@@ -213,6 +306,75 @@ void DockPet::setLightTheme(bool light) {
     lightTheme_ = light;
 }
 
+bool DockPet::scriptedPose() const noexcept {
+    return choreographyAvailable_ && mode_ == DockPetMode::Listening &&
+           activePose().pose != taskbar_detail::PetPose::Default;
+}
+
+bool DockPet::speechPoseActive() const noexcept {
+    return lastTickMs_ < speechUntilMs_ && speechPose_.pose != taskbar_detail::PetPose::Default;
+}
+
+const taskbar_detail::PetPoseState& DockPet::activePose() const noexcept {
+    return speechPoseActive() ? speechPose_ : pose_;
+}
+
+void DockPet::setSpeechPose(const taskbar_detail::PetPoseState& pose, std::uint64_t nowMs,
+                            std::uint64_t untilMs) {
+    if (!choreographyAvailable_ || mode_ != DockPetMode::Listening)
+        return;
+    speechPose_ = pose;
+    speechPose_.frameMs = std::max<std::uint32_t>(speechPose_.frameMs, 120);
+    speechStartedMs_ = nowMs;
+    speechUntilMs_ = untilMs;
+    if (speechPose_.pose != taskbar_detail::PetPose::Default)
+        interlude_ = Interlude::None;
+}
+
+void DockPet::setPose(const taskbar_detail::PetPoseState& pose, std::uint64_t nowMs) {
+    taskbar_detail::PetPoseState next = pose;
+    next.frameMs = std::max<std::uint32_t>(next.frameMs, 120);
+    if (next == pose_)
+        return;
+    pose_ = next;
+    poseStartedMs_ = nowMs;
+    nextAmbientMs_ = nowMs + 1500;
+    if (pose_.pose != taskbar_detail::PetPose::Default)
+        interlude_ = Interlude::None;
+}
+
+void DockPet::playAction(taskbar_detail::PetAction action, taskbar_detail::PetParticle particle,
+                         std::uint64_t nowMs) {
+    if (!choreographyAvailable_ || mode_ != DockPetMode::Listening || movingToSeat_)
+        return;
+    actionActive_ = true;
+    action_ = action;
+    actionParticle_ = particle;
+    actionStartedMs_ = nowMs;
+    const ActionSpec& spec = actionSpec(action);
+    actionParticlePending_ = particle != taskbar_detail::PetParticle::None;
+    actionHopPending_ = spec.hopAtMs != kNoMark;
+    interlude_ = Interlude::None;
+    happyUntilMs_ = 0;
+}
+
+void DockPet::emitParticle(taskbar_detail::PetParticle kind, std::uint64_t nowMs) {
+    if (kind == taskbar_detail::PetParticle::None)
+        return;
+    // 槽位用尽时替换最早的一个。
+    Particle* slot = &particles_[0];
+    for (auto& particle : particles_) {
+        if (particle.kind == taskbar_detail::PetParticle::None) {
+            slot = &particle;
+            break;
+        }
+        if (particle.startMs < slot->startMs)
+            slot = &particle;
+    }
+    slot->kind = kind;
+    slot->startMs = nowMs;
+}
+
 void DockPet::setMode(DockPetMode mode, std::uint64_t nowMs) {
     if (mode_ == mode)
         return;
@@ -224,6 +386,13 @@ void DockPet::setMode(DockPetMode mode, std::uint64_t nowMs) {
     frame_ = 0;
     interlude_ = Interlude::None;
     happyUntilMs_ = 0;
+    actionActive_ = false;
+    actionParticlePending_ = false;
+    actionHopPending_ = false;
+    pose_ = {};
+    speechPose_ = {};
+    speechUntilMs_ = 0;
+    particles_ = {};
     if (mode_ == DockPetMode::Hidden) {
         movingToSeat_ = false;
         nextBlinkMs_ = 0;
@@ -283,6 +452,10 @@ void DockPet::setLane(float left, float right, float height) {
         movingToSeat_ = std::fabs(x_ - seatX_) > 0.5f;
 }
 
+void DockPet::setSpriteHeightLimit(float height) {
+    spriteHeightLimit_ = std::max(0.0f, height);
+}
+
 void DockPet::tick(std::uint64_t nowMs) {
     if (mode_ == DockPetMode::Hidden)
         return;
@@ -314,8 +487,38 @@ void DockPet::tick(std::uint64_t nowMs) {
                 if (swayAccum_ >= 2.0f)
                     swayAccum_ = std::fmod(swayAccum_, 2.0f);
                 frame_ = static_cast<int>(swayAccum_) % 2;
-                // 插曲：冷却结束后随机唱歌或跳舞 8~14 秒，再冷却 12~24 秒。
-                if (interlude_ != Interlude::None) {
+                for (auto& particle : particles_) {
+                    if (particle.kind != taskbar_detail::PetParticle::None &&
+                        nowMs >= particle.startMs && nowMs - particle.startMs >= kParticleLifeMs)
+                        particle.kind = taskbar_detail::PetParticle::None;
+                }
+                if (actionActive_) {
+                    const ActionSpec& spec = actionSpec(action_);
+                    const std::uint64_t elapsed =
+                        nowMs > actionStartedMs_ ? nowMs - actionStartedMs_ : 0;
+                    if (actionHopPending_ && elapsed >= spec.hopAtMs) {
+                        hopStartMs_ = nowMs;
+                        actionHopPending_ = false;
+                    }
+                    if (actionParticlePending_ && elapsed >= spec.particleAtMs) {
+                        emitParticle(actionParticle_, nowMs);
+                        actionParticlePending_ = false;
+                    }
+                    if (elapsed >= spec.durationMs)
+                        actionActive_ = false;
+                }
+                if (scriptedPose()) {
+                    // 编排姿态替代随机插曲；间歇飘出的粒子在点缀动作期间暂停。
+                    interlude_ = Interlude::None;
+                    if (!actionActive_ && activePose().ambient != taskbar_detail::PetParticle::None &&
+                        nowMs >= nextAmbientMs_) {
+                        emitParticle(activePose().ambient, nowMs);
+                        nextAmbientMs_ = nowMs + kAmbientIntervalMs + nextRandom() % kAmbientJitterMs;
+                    }
+                } else if (actionActive_) {
+                    interlude_ = Interlude::None;
+                } else if (interlude_ != Interlude::None) {
+                    // 插曲：冷却结束后随机唱歌或跳舞 8~14 秒，再冷却 12~24 秒。
                     if (nowMs >= interludeUntilMs_) {
                         interlude_ = Interlude::None;
                         nextInterludeMs_ = nowMs + 12000 + nextRandom() % 12000;
@@ -510,6 +713,7 @@ bool DockPet::ensureAtlas(ID2D1DeviceContext* target) {
 
     // 第 4~7 行动作帧随图集扩展才存在，按尺寸探测是否可用。
     actionsAvailable_ = width >= 688 && height >= 1042;
+    choreographyAvailable_ = width >= kChoreographyAtlasW && height >= kChoreographyAtlasH;
 
     const D2D1_BITMAP_PROPERTIES1 properties = D2D1::BitmapProperties1(
         D2D1_BITMAP_OPTIONS_NONE,
@@ -525,7 +729,7 @@ bool DockPet::ensureAtlas(ID2D1DeviceContext* target) {
             releaseCom(bitmap);
     }
 
-    if (walkMirrorEnabled_ && atlas_ && width >= 686 && height >= 170) {
+    if (atlas_ && width >= 686 && height >= 170) {
         // 生成左向行走用的镜像位图：右向帧 1/2 逐帧水平翻转（见
         // kWalkMirrorFrames）。失败时左向回退到原帧，只是步态偏弱。
         const struct {
@@ -580,6 +784,12 @@ void DockPet::draw(ID2D1DeviceContext* target) {
     int walkMirrorPhase = -1;
     bool drawClosedFace = false;
     bool drawPausedEyes = false;
+    // 编排姿态：正面轻摆叠加眼型，单帧姿态补呼吸起伏。
+    bool frontSway = false;
+    bool breathePose = false;
+    const taskbar_detail::PetPoseState& pose = activePose();
+    const std::uint64_t poseStart = speechPoseActive() ? speechStartedMs_ : poseStartedMs_;
+    const std::uint64_t poseElapsed = lastTickMs_ > poseStart ? lastTickMs_ - poseStart : 0;
     if (mode_ == DockPetMode::Roaming) {
         switch (behavior_) {
         case Behavior::Walk:
@@ -609,9 +819,66 @@ void DockPet::draw(ID2D1DeviceContext* target) {
             break;
         }
     } else if (mode_ == DockPetMode::Listening) {
-        if (actionsAvailable_ && lastTickMs_ < happyUntilMs_) {
+        const bool settled = !movingToSeat_;
+        if (settled && actionActive_ && choreographyAvailable_) {
+            const ActionSpec& spec = actionSpec(action_);
+            const std::uint64_t elapsed =
+                lastTickMs_ > actionStartedMs_ ? lastTickMs_ - actionStartedMs_ : 0;
+            const std::uint64_t step = elapsed / spec.stepMs;
+            const std::uint64_t count = static_cast<std::uint64_t>(spec.count);
+            source = &spec.frames[spec.loop ? step % count : std::min(step, count - 1)];
+        } else if (actionsAvailable_ && lastTickMs_ < happyUntilMs_) {
             // 雀跃（开始播放/切歌）后短暂亮出爱心眼。
             source = &kHappyFrame;
+        } else if (settled && scriptedPose()) {
+            using taskbar_detail::PetPose;
+            const std::uint64_t step = poseElapsed / pose.frameMs;
+            switch (pose.pose) {
+            case PetPose::FrontSway:
+                source = &listeningFrame(1);
+                frontSway = true;
+                break;
+            case PetPose::Dreamy:
+                source = &kDreamyFrames[step % 2];
+                break;
+            case PetPose::Nod:
+                source = &kNodFrames[step % 2];
+                break;
+            case PetPose::Chin:
+                source = &kChinFrame;
+                breathePose = true;
+                break;
+            case PetPose::Curl:
+                source = &kCurlFrame;
+                breathePose = true;
+                break;
+            case PetPose::HandsUp:
+                source = &pingPong(kHandsUpFrames, step);
+                break;
+            case PetPose::Headbang:
+                source = &kHeadbangFrames[step % 3];
+                break;
+            case PetPose::Guitar:
+                source = &pingPong(kGuitarFrames, step);
+                break;
+            case PetPose::Hum:
+                source = &kHumFrames[step % 2];
+                break;
+            case PetPose::Conduct:
+                source = &pingPong(kConductFrames, step);
+                break;
+            case PetPose::Sing:
+                source = &kSingingFrames[step % 2];
+                break;
+            case PetPose::Dance:
+                // 跳舞每拍两步，沿用原有“左倾-居中-右倾-居中”循环。
+                source = &pingPong(kDanceFrames,
+                                   poseElapsed / std::max<std::uint32_t>(pose.frameMs / 2, 120));
+                break;
+            case PetPose::Default:
+                source = &listeningSwayFrame(frame_);
+                break;
+            }
         } else if (interlude_ == Interlude::Singing) {
             // 唱歌/跳舞不跟歌词节拍，按固定轻快步频交替（见 kInterludeStepMs）。
             source = &kSingingFrames[(lastTickMs_ / kInterludeStepMs) % 2];
@@ -651,6 +918,8 @@ void DockPet::draw(ID2D1DeviceContext* target) {
     const float sourceHeight = source->bottom - source->top;
     float destinationHeight = std::clamp(
         laneHeight_ * 0.92f, kFrameHeightDip - 2.0f, kFrameHeightDip + 2.0f);
+    if (spriteHeightLimit_ > 0.0f)
+        destinationHeight = std::min(destinationHeight, spriteHeightLimit_);
     float destinationWidth = destinationHeight * sourceWidth / sourceHeight;
 
     // 呼吸：静止姿态（待机站立/坐、瞌睡）沿底部锚点做缓慢的等比缩放，
@@ -663,6 +932,9 @@ void DockPet::draw(ID2D1DeviceContext* target) {
         breathAmount = 0.028f;
     } else if (mode_ == DockPetMode::Roaming &&
                (behavior_ == Behavior::Stand || behavior_ == Behavior::Sit)) {
+        breathPeriodMs = static_cast<float>(kStandBreathPeriodMs);
+        breathAmount = 0.02f;
+    } else if (breathePose) {
         breathPeriodMs = static_cast<float>(kStandBreathPeriodMs);
         breathAmount = 0.02f;
     }
@@ -718,6 +990,12 @@ void DockPet::draw(ID2D1DeviceContext* target) {
                              static_cast<float>(kWalkFrameMs);
         walkRockDeg = kWalkRockDeg * std::sinf(kTwoPi * 0.5f * frameT);
     }
+    // 正面轻摆：一个来回占四个节拍，脸部眼型在同一变换内绘制。
+    if (frontSway) {
+        const float periodMs = 4.0f * static_cast<float>(pose.frameMs);
+        const float t = std::fmod(static_cast<float>(poseElapsed), periodMs) / periodMs;
+        walkRockDeg = kFrontSwayDeg * std::sinf(kTwoPi * t);
+    }
     D2D1_MATRIX_3X2_F savedTransform{};
     const bool rocked = std::fabs(walkRockDeg) > 0.05f;
     if (rocked) {
@@ -760,14 +1038,68 @@ void DockPet::draw(ID2D1DeviceContext* target) {
         drawFaceOverlay(kPausedOpenEyeSource, kPausedRightEyeTarget);
     }
 
+    // 眼型条背景透明：先用脸部屏幕底色盖住正面坐姿原有的闭眼弧线，再贴新眼型。
+    if (frontSway && pose.eyes != taskbar_detail::PetEyes::None) {
+        if (!faceBrush_)
+            target->CreateSolidColorBrush(
+                D2D1::ColorF(23.0f / 255.0f, 35.0f / 255.0f, 65.0f / 255.0f), &faceBrush_);
+        if (faceBrush_) {
+            const float scaleX = destinationWidth / sourceWidth;
+            const float scaleY = destinationHeight / sourceHeight;
+            const D2D1_RECT_F cover = D2D1::RectF(
+                destination.left + kFrontEyeCover.left * scaleX,
+                destination.top + kFrontEyeCover.top * scaleY,
+                destination.left + kFrontEyeCover.right * scaleX,
+                destination.top + kFrontEyeCover.bottom * scaleY);
+            const D2D1_ANTIALIAS_MODE antialias = target->GetAntialiasMode();
+            target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+            target->FillRectangle(cover, faceBrush_);
+            target->SetAntialiasMode(antialias);
+            const float eyeLeft =
+                kEyeStripLeft + static_cast<float>(static_cast<int>(pose.eyes) - 1) * kEyeStripW;
+            drawFaceOverlay({eyeLeft, kParticleTop, eyeLeft + kEyeStripW, kParticleTop + kEyeStripH},
+                            kFrontEyeStripTarget);
+        }
+    }
+
     if (rocked)
         target->SetTransform(savedTransform);
+
+    if (mode_ == DockPetMode::Listening && choreographyAvailable_)
+        drawParticles(target, destination.left + destinationWidth * 0.84f,
+                      destination.top + destinationHeight * 0.22f,
+                      destinationHeight / kFrameHeightDip);
 
     // Zzz 气泡等哈欠过渡完、进入蜷缩睡姿后再出现；旧版图集没有哈欠/睡姿
     // 帧，维持原来的瞌睡即出气泡。
     if (sleepNow && !movingToSeat_ && (fullyAsleep() || !actionsAvailable_)) {
         drawZzz(target, destination.left + destinationWidth * 0.62f,
                 destination.top + destinationHeight * 0.08f);
+    }
+}
+
+void DockPet::drawParticles(ID2D1DeviceContext* target, float headX, float headY, float scale) {
+    // 粒子在头部右侧小幅上浮后淡出，不离开座位；上浮距离与尺寸随角色高度缩放。
+    for (const auto& particle : particles_) {
+        if (particle.kind == taskbar_detail::PetParticle::None || lastTickMs_ < particle.startMs)
+            continue;
+        const float p = static_cast<float>(lastTickMs_ - particle.startMs) /
+                        static_cast<float>(kParticleLifeMs);
+        if (p >= 1.0f)
+            continue;
+        const float alpha = std::min(p / 0.15f, 1.0f) * std::min((1.0f - p) / 0.35f, 1.0f);
+        const float size = kParticleSizeDip * scale;
+        const float drift = static_cast<float>(static_cast<int>(particle.startMs / 7 % 5) - 2);
+        const float x = headX + (drift + 2.0f * p) * scale;
+        const float y = headY - kParticleRiseDip * scale * p;
+        const float index = static_cast<float>(static_cast<int>(particle.kind) - 1);
+        const D2D1_RECT_F source = D2D1::RectF(index * kParticleCell, kParticleTop,
+                                               (index + 1.0f) * kParticleCell,
+                                               kParticleTop + kParticleCell);
+        const D2D1_RECT_F destination =
+            D2D1::RectF(x - size * 0.5f, y - size * 0.5f, x + size * 0.5f, y + size * 0.5f);
+        target->DrawBitmap(atlas_, &destination, alpha,
+                           D2D1_BITMAP_INTERPOLATION_MODE_NEAREST_NEIGHBOR, &source);
     }
 }
 
@@ -845,10 +1177,19 @@ void DockPet::chooseRoamingBehavior(std::uint64_t nowMs) {
         blinkUntilMs_ = 0;
         return;
     }
-    behavior_ = Behavior::Walk;
-    behaviorStartedMs_ = nowMs;
     const float minX = laneLeft_ + kCenterPaddingDip;
     const float maxX = std::max(minX, laneRight_ - kCenterPaddingDip);
+    if (maxX - minX < 0.5f) {
+        behavior_ = Behavior::Stand;
+        behaviorStartedMs_ = nowMs;
+        behaviorUntilMs_ = nowMs + 1200 + nextRandom() % 1600;
+        frame_ = 0;
+        nextBlinkMs_ = 0;
+        blinkUntilMs_ = 0;
+        return;
+    }
+    behavior_ = Behavior::Walk;
+    behaviorStartedMs_ = nowMs;
     if (x_ <= minX + 0.5f)
         direction_ = 1;
     else if (x_ >= maxX - 0.5f)

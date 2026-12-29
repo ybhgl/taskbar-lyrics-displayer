@@ -35,6 +35,7 @@ public:
     // 锚点（进度按钮）悬停状态，配合浮窗自身悬停决定延迟隐藏
     void onAnchorEnter();
     void onAnchorLeave();
+    void resetRenderDevice();
 
 private:
     struct Impl;

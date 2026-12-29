@@ -50,6 +50,7 @@ void MediaPopupBackdrop::releaseCaptureResources() {
     captureOffsetDip_ = D2D1::Point2F(0.0f, 0.0f);
     captureSizeDip_ = D2D1::SizeF(0.0f, 0.0f);
     lastLuminance_ = -1.0f;
+    lastSpread_ = 0.0f;
     dirty_ = true;
 }
 
@@ -69,13 +70,14 @@ void MediaPopupBackdrop::releaseAll() {
     releaseDynamicBackground();
 }
 
-bool MediaPopupBackdrop::createGeometryAndLayer(ID2D1Factory* factory, ID2D1DeviceContext* rt,
+bool MediaPopupBackdrop::ensureGeometryAndLayer(ID2D1Factory* factory, ID2D1DeviceContext* rt,
                                                 float widthDip, float heightDip,
                                                 float cornerDip) {
     if (!factory || !rt)
         return false;
-    clip_.Reset();
-    layer_.Reset();
+    if (clip_ && layer_ && clipWidthDip_ == widthDip && clipHeightDip_ == heightDip)
+        return true;
+    releaseGeometryAndLayer();
     if (FAILED(factory->CreateRoundedRectangleGeometry(
             D2D1::RoundedRect(D2D1::RectF(0.0f, 0.0f, widthDip, heightDip),
                               cornerDip, cornerDip),
@@ -84,6 +86,8 @@ bool MediaPopupBackdrop::createGeometryAndLayer(ID2D1Factory* factory, ID2D1Devi
         releaseGeometryAndLayer();
         return false;
     }
+    clipWidthDip_ = widthDip;
+    clipHeightDip_ = heightDip;
     return true;
 }
 
@@ -251,24 +255,10 @@ bool MediaPopupBackdrop::capture(HWND hwnd, HWND anchor, const RECT& cardRect, U
     if (visibleWidth > 0 && visibleHeight > 0) {
         const auto* visiblePixels =
             pixels + (static_cast<size_t>(visibleTop) * width + visibleLeft) * 4;
-        constexpr int kSamplesX = 8;
-        constexpr int kSamplesY = 8;
-        uint8_t samples[kSamplesX * kSamplesY * 4]{};
-        const int sampleW = std::min(kSamplesX, visibleWidth);
-        const int sampleH = std::min(kSamplesY, visibleHeight);
-        for (int y = 0; y < sampleH; ++y) {
-            const int sy = std::min(visibleHeight - 1, (y * visibleHeight) / sampleH);
-            for (int x = 0; x < sampleW; ++x) {
-                const int sx = std::min(visibleWidth - 1, (x * visibleWidth) / sampleW);
-                const uint8_t* src = visiblePixels + (static_cast<size_t>(sy) * width + sx) * 4;
-                uint8_t* dst = samples + (y * sampleW + x) * 4;
-                dst[0] = src[0];
-                dst[1] = src[1];
-                dst[2] = src[2];
-                dst[3] = 255;
-            }
-        }
-        lastLuminance_ = graphics::backdropLuminance(samples, sampleW, sampleH);
+        const auto metrics =
+            graphics::sampleBackdropMetrics(visiblePixels, visibleWidth, visibleHeight, width);
+        lastLuminance_ = metrics.luminance;
+        lastSpread_ = metrics.spread;
     }
 
     if (!rt)

@@ -1,4 +1,5 @@
 #include "app/application_internal.h"
+#include "diagnostics/crash_dump.h"
 #include "lyric/custom_local_lyric_index.h"
 #include "media/player_source.h"
 #include "ui/fluent_chrome.h"
@@ -1004,7 +1005,7 @@ void App::showManualSearch(HINSTANCE inst) {
         playback_.applyManualLyrics(std::move(result), snap);
         syncAiSecondary();
         syncAiSyllables();
-        syncAiEasterEggs();
+        syncAiSongAnalysis();
     });
     manualSearchDialog->show();
 }
@@ -1054,14 +1055,21 @@ void App::showRuntimeLog() {
     if (runtimeLogDialog && !runtimeLogDialog->isOpen())
         runtimeLogDialog.reset();
     if (!runtimeLogDialog) {
+        const auto dumpInv = diagnostics::crash_dump::listDumps(
+            std::filesystem::path(crashesDir_), diagnostics::crash_dump::kMaxRetainedDumps);
         runtimeLogDialog = std::make_unique<RuntimeLogDialog>();
         if (!runtimeLogDialog->create(
                 GetModuleHandleW(nullptr), trayHwnd, &runtimeLogger_,
                 [this] { pickLogDirectory(); },
-                [this](int days) { setLogRetentionDays(days); })) {
+                [this](int days) { setLogRetentionDays(days); },
+                [this](bool includeCrashDumps) { exportDiagnosticBundle(includeCrashDumps); },
+                diagnosticSavePickerOpen_ || diagnosticExporting_, dumpInv.count,
+                dumpInv.totalBytes)) {
             runtimeLogDialog.reset();
             return;
         }
+    } else {
+        syncCrashDumpSummary();
     }
     runtimeLogDialog->show();
 }
@@ -1639,8 +1647,10 @@ void App::showSettings() {
         if (IsIconic(settingsDialog->hwnd()))
             ShowWindow(settingsDialog->hwnd(), SW_RESTORE);
         SetForegroundWindow(settingsDialog->hwnd());
+        requestCacheUsage();
         return;
     }
+    requestCacheUsage();
     settingsDialog->show();
 }
 
@@ -1743,9 +1753,12 @@ void App::showOnboarding() {
 void App::showAbout(bool downloadUpdate) {
     runtime_log::writef(L"[action][dialog] open=about download-update=%d", downloadUpdate ? 1 : 0);
     if (aboutDialog && aboutDialog->isOpen()) {
+        syncCrashDumpSummary();
         aboutDialog->show(downloadUpdate);
         return;
     }
+    const auto dumpInv = diagnostics::crash_dump::listDumps(
+        std::filesystem::path(crashesDir_), diagnostics::crash_dump::kMaxRetainedDumps);
     aboutDialog = std::make_unique<AboutDialog>();
     if (!aboutDialog->create(
             GetModuleHandleW(nullptr), trayHwnd, settings_.autoCheckOnStartup_,
@@ -1760,7 +1773,10 @@ void App::showAbout(bool downloadUpdate) {
                    const update_service::UpdateCheckResult& result) {
                 if (startupUpdateCheck_)
                     startupUpdateCheck_->recordManualCheckResult(source, result);
-            })) {
+            },
+            [this](bool includeCrashDumps) { exportDiagnosticBundle(includeCrashDumps); },
+            diagnosticSavePickerOpen_ || diagnosticExporting_, dumpInv.count,
+            dumpInv.totalBytes)) {
         aboutDialog.reset();
         return;
     }

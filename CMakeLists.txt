@@ -75,13 +75,23 @@ set_source_files_properties(${CMAKE_CURRENT_BINARY_DIR}/resource.rc
 
 set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/app/presentation_model.cpp
+    src/diagnostics/crash_dump.cpp
+    src/diagnostics/diagnostic_bundle.cpp
+    src/diagnostics/redaction.cpp
+    src/diagnostics/self_healing.cpp
+    src/diagnostics/zip_writer.cpp
+    src/graphics/color_contrast.cpp
     src/graphics/gdiplus_runtime.cpp
     src/graphics/pixel_luminance.cpp
     src/idle/holiday_festival.cpp
     src/logging/runtime_logger.cpp
     src/lyric/ai_chat_client.cpp
     src/lyric/ai_easter_eggs.cpp
+    src/lyric/ai_pet_choreography.cpp
+    src/lyric/ai_pet_remarks.cpp
+    src/lyric/ai_request_scheduler.cpp
     src/lyric/ai_secondary_lyric.cpp
+    src/lyric/ai_song_analysis.cpp
     src/lyric/ai_syllable_timing.cpp
     src/lyric/ai_track_match.cpp
     src/lyric/chinese_simplify.cpp
@@ -176,12 +186,17 @@ set(WINDOWS_TASKBAR_LYRICS_CORE_SOURCES
     src/ui/settings/sections_disabled.cpp
     src/ui/settings/sections_state.cpp
     src/ui/settings/spectrum_section.cpp
+    src/ui/taskbar/color_transition.cpp
     src/ui/taskbar/floating_controller.cpp
     src/ui/taskbar/interaction.cpp
+    src/ui/taskbar/interlude_indicator.cpp
     src/ui/taskbar/karaoke_timeline.cpp
     src/ui/taskbar/karaoke_tracker.cpp
     src/ui/taskbar/layout.cpp
     src/ui/taskbar/lyric_panel_layout.cpp
+    src/ui/taskbar/paused_content.cpp
+    src/ui/taskbar/pet_choreography.cpp
+    src/ui/taskbar/pet_remarks.cpp
     src/ui/taskbar/placement.cpp
     src/ui/taskbar/scene_transition.cpp
     src/ui/taskbar/text_scroll.cpp
@@ -201,7 +216,8 @@ add_library(WindowsTaskbarLyricsCore OBJECT ${WINDOWS_TASKBAR_LYRICS_CORE_SOURCE
 target_include_directories(WindowsTaskbarLyricsCore PUBLIC src third_party)
 target_compile_definitions(WindowsTaskbarLyricsCore PUBLIC
     UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-target_compile_options(WindowsTaskbarLyricsCore PUBLIC /utf-8 /EHsc)
+target_compile_options(WindowsTaskbarLyricsCore PUBLIC /utf-8 /EHsc
+    $<$<CONFIG:Release>:/Zi /FS>)
 target_link_libraries(WindowsTaskbarLyricsCore PUBLIC
     CURL::libcurl
     nlohmann_json::nlohmann_json
@@ -230,6 +246,7 @@ target_link_libraries(WindowsTaskbarLyricsCore PUBLIC
 
 add_executable(WindowsTaskbarLyrics
     src/main.cpp
+    src/ui/taskbar/resource_icons.cpp
     src/ui/taskbar/resource_panel.cpp
     src/ui/resource_hover_panel.cpp
     src/ui/resource_detail_popup.cpp
@@ -264,6 +281,7 @@ add_executable(WindowsTaskbarLyrics
     src/ui/taskbar/lyric_typesetter.cpp
     src/ui/taskbar/ai_marker_inline.cpp
     src/app/application_dialogs.cpp
+    src/app/application_diagnostics.cpp
     src/app/application_cache_cleanup.cpp
     src/app/application_lifecycle.cpp
     src/app/application_plugins.cpp
@@ -315,6 +333,7 @@ add_executable(WindowsTaskbarLyrics
     src/ui/media_popup.cpp
     src/ui/anchored_popup.cpp
     src/ui/progress_popup.cpp
+    src/ui/pet_bubble.cpp
     src/ui/volume_popup.cpp
     src/ui/app_volume_list.cpp
     src/ui/dock_backdrop.cpp
@@ -347,9 +366,11 @@ add_executable(WindowsTaskbarLyrics
 
 # 清单文件已通过 resource.rc 嵌入（app.manifest），关闭链接器的默认清单生成，避免重复。
 # Release 使用 Windows 子系统（不弹控制台黑窗），代码入口是 main()，
-# 需显式指定 CRT 入口 mainCRTStartup；Debug 保留控制台便于查看日志
+# 需显式指定 CRT 入口 mainCRTStartup；Debug 保留控制台便于查看日志。
+# Release 同时生成独立 PDB 符号文件（仅用于 CI 归档排查线上 MiniDump，不打进安装包），
+# 并显式保留 /OPT:REF /OPT:ICF 优化，避免 /DEBUG 关闭死代码消除。
 target_link_options(WindowsTaskbarLyrics PRIVATE /MANIFEST:NO
-    $<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup>)
+    $<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS /ENTRY:mainCRTStartup /DEBUG:FULL /OPT:REF /OPT:ICF>)
 
 target_compile_definitions(WindowsTaskbarLyrics PRIVATE
     $<$<CONFIG:Release>:QQMUSICLYRIC_RELEASE_BUILD=1>)
@@ -386,6 +407,7 @@ target_link_libraries(WindowsTaskbarLyrics PRIVATE
     hid
     cfgmgr32
     winmm
+    wtsapi32
     version
 )
 
@@ -412,12 +434,16 @@ add_dependencies(WindowsTaskbarLyrics KugouTimelinePlugin)
 target_include_directories(KugouTimelinePlugin PRIVATE src)
 target_compile_definitions(KugouTimelinePlugin PRIVATE
     UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _WIN32_WINNT=0x0A00)
-target_compile_options(KugouTimelinePlugin PRIVATE /utf-8 /EHsc)
+target_compile_options(KugouTimelinePlugin PRIVATE /utf-8 /EHsc
+    $<$<CONFIG:Release>:/Zi /FS>)
+target_link_options(KugouTimelinePlugin PRIVATE
+    $<$<CONFIG:Release>:/DEBUG:FULL /OPT:REF /OPT:ICF>)
 
 if(BUILD_TESTING)
     add_executable(WindowsTaskbarLyricsParserTests
         tests/test_main.cpp
         tests/cache_cleanup_tests.cpp
+        tests/diagnostics_tests.cpp
         tests/lrc_parser_tests.cpp
         tests/lyric_sources_and_local_tests.cpp
         tests/settings_logic_tests.cpp

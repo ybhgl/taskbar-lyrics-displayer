@@ -247,6 +247,8 @@ bool SettingsSections::onSongToastCommand(int id, Row* row) {
             duration->enabled = row->checked;
         if (auto* skipFullscreen = findRow(kIdSongToastSkipFullscreen))
             skipFullscreen->enabled = row->checked;
+        if (auto* interactive = findRow(kIdSongToastInteractive))
+            interactive->enabled = row->checked;
         if (auto* position = findRow(kIdSongToastPosition))
             position->enabled = row->checked;
         if (actions.onSongToastEnabled)
@@ -262,7 +264,14 @@ bool SettingsSections::onSongToastCommand(int id, Row* row) {
         if (actions.onSongToastSkipFullscreen)
             actions.onSongToastSkipFullscreen(row->checked);
         break;
+    case kIdSongToastInteractive:
+        row->checked = !row->checked;
+        state.songToastInteractive = row->checked;
+        if (actions.onSongToastInteractive)
+            actions.onSongToastInteractive(row->checked);
+        break;
     case kIdSongToastPosition:
+        state.songToastPosition = row->selected;
         if (actions.onSongToastPosition)
             actions.onSongToastPosition(row->selected);
         break;
@@ -403,8 +412,24 @@ void SettingsSections::handleCommand(int id, int option) {
     switch (id) {
     case kIdSongInfo:
         row->checked = !row->checked;
+        updateCoverBackgroundRowsEnabled();
         if (actions.onSongInfoVisible)
             actions.onSongInfoVisible(row->checked);
+        break;
+    case kIdSongInfoContent:
+        state.songInfoContent = row->selected;
+        if (actions.onSongInfoContent)
+            actions.onSongInfoContent(row->selected);
+        break;
+    case kIdSongInfoPosition:
+        state.songInfoPosition = row->selected;
+        if (actions.onSongInfoPosition)
+            actions.onSongInfoPosition(row->selected);
+        break;
+    case kIdSongInfoAlignment:
+        state.songInfoAlignment = row->selected;
+        if (actions.onSongInfoAlignment)
+            actions.onSongInfoAlignment(row->selected);
         break;
     case kIdAlbumCover:
         row->checked = !row->checked;
@@ -416,6 +441,21 @@ void SettingsSections::handleCommand(int id, int option) {
         row->checked = !row->checked;
         if (actions.onPlatformIconVisible)
             actions.onPlatformIconVisible(row->checked);
+        break;
+    case kIdPauseHideLyrics:
+        row->checked = !row->checked;
+        if (actions.onPauseHideLyrics)
+            actions.onPauseHideLyrics(row->checked);
+        break;
+    case kIdPauseHideCover:
+        row->checked = !row->checked;
+        if (actions.onPauseHideCover)
+            actions.onPauseHideCover(row->checked);
+        break;
+    case kIdPauseHideSongInfo:
+        row->checked = !row->checked;
+        if (actions.onPauseHideSongInfo)
+            actions.onPauseHideSongInfo(row->checked);
         break;
     case kIdGenericSmtcEnabled:
         row->checked = !row->checked;
@@ -505,6 +545,8 @@ void SettingsSections::handleCommand(int id, int option) {
     case kIdPetVisible:
         row->checked = !row->checked;
         state.petVisible = row->checked;
+        updatePetRowsEnabled();
+        settings_ui::updateAiRows(rows[kAiPage], state);
         if (actions.onPetVisible)
             actions.onPetVisible(row->checked);
         break;
@@ -512,6 +554,12 @@ void SettingsSections::handleCommand(int id, int option) {
         state.autoStartMode = std::clamp(row->selected, 0, 2);
         if (actions.onAutoStartMode)
             actions.onAutoStartMode(state.autoStartMode);
+        break;
+    case kIdPetEmbeddedVisible:
+        row->checked = !row->checked;
+        state.petEmbeddedVisible = row->checked;
+        if (actions.onPetEmbeddedVisible)
+            actions.onPetEmbeddedVisible(row->checked);
         break;
     case kIdTaskbarViewMode:
         if ((row->selected == 0 && !state.editingMonitorHasTaskbar) ||
@@ -617,6 +665,18 @@ void SettingsSections::handleCommand(int id, int option) {
         state.floatingPanelFanCurvature = row->value;
         if (actions.onFloatingPanelFanCurvature)
             actions.onFloatingPanelFanCurvature(row->value);
+        break;
+    case kIdFloatingPanelDepthBlur:
+        row->checked = !row->checked;
+        state.floatingPanelDepthBlur = row->checked;
+        updateImmersiveRowsEnabled();
+        if (actions.onFloatingPanelDepthBlur)
+            actions.onFloatingPanelDepthBlur(row->checked);
+        break;
+    case kIdFloatingPanelDepthBlurStrength:
+        state.floatingPanelDepthBlurStrength = row->value;
+        if (actions.onFloatingPanelDepthBlurStrength)
+            actions.onFloatingPanelDepthBlurStrength(row->value);
         break;
     case kIdFloatingPanelTiltPreset: {
         // 预设只是一次性套用角度，不保留选中态；实际角度以下方滑块为准。
@@ -849,11 +909,10 @@ void SettingsSections::handleCommand(int id, int option) {
         if (actions.onDockResourceSmallFont)
             actions.onDockResourceSmallFont(row->checked);
         break;
-    case kIdDockResourceHideLabels:
-        row->checked = !row->checked;
-        state.dockResourceHideLabels = row->checked;
-        if (actions.onDockResourceHideLabels)
-            actions.onDockResourceHideLabels(row->checked);
+    case kIdDockResourceLabelStyle:
+        state.dockResourceLabelStyle = std::clamp(row->selected, 0, 2);
+        if (actions.onDockResourceLabelStyle)
+            actions.onDockResourceLabelStyle(state.dockResourceLabelStyle);
         break;
     case kIdResourcePublicNetworkProbe:
         row->checked = !row->checked;
@@ -990,9 +1049,32 @@ void SettingsSections::handleCommand(int id, int option) {
         if (actions.onChooseFullscreenRenderModeMonitor)
             actions.onChooseFullscreenRenderModeMonitor();
         break;
+    case kIdMediaCacheLimit: {
+        const int idx = std::clamp(row->selected, 0,
+                                   static_cast<int>(kMediaCacheLimitPresetsMb.size()) - 1);
+        state.mediaCacheLimitMb = kMediaCacheLimitPresetsMb[static_cast<size_t>(idx)];
+        if (actions.onMediaCacheLimit)
+            actions.onMediaCacheLimit(idx);
+        break;
+    }
+    case kIdAiCacheLimit: {
+        const int idx =
+            std::clamp(row->selected, 0, static_cast<int>(kAiCacheLimitPresetsMb.size()) - 1);
+        state.aiCacheLimitMb = kAiCacheLimitPresetsMb[static_cast<size_t>(idx)];
+        if (actions.onAiCacheLimit)
+            actions.onAiCacheLimit(idx);
+        break;
+    }
     case kIdCacheCleanup:
         if (actions.onClearCache)
             actions.onClearCache();
+        break;
+    case kIdCacheList:
+        if (option >= 0 && static_cast<size_t>(option) < state.cacheItems.size()) {
+            const auto& item = state.cacheItems[static_cast<size_t>(option)];
+            if (cacheItemActionEnabled(item) && actions.onClearCacheCategory)
+                actions.onClearCacheCategory(item.category);
+        }
         break;
     case kIdFullscreenRenderMode:
         state.fullscreenRenderMode = std::clamp(row->selected, 0, 2);

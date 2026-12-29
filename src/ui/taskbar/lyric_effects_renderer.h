@@ -35,7 +35,8 @@ struct LyricEffectsContext {
     bool outgoingDoubleLine{};
     float compactHeight{};
     bool doubleLineEnabled{};
-    COLORREF color{};
+    bool songInfoAbove{}; // 歌曲信息叠放在歌词上方或旁边，没有星尘需要的空间
+    D2D1_COLOR_F color{49.0f / 255.0f, 194.0f / 255.0f, 124.0f / 255.0f, 1.0f};
     bool glow{};
     bool outline{};
     float fontSize{};
@@ -85,6 +86,7 @@ public:
     void setContext(const LyricEffectsContext& context) { context_ = context; }
     bool consumeRedraw() { return std::exchange(redraw_, false); }
     void createBrushes();
+    void updateColor(const D2D1_COLOR_F& color);
     void discardDeviceResources();
     bool lyricEffectEnabled(LyricEffect effect) const;
     void syncLyricEffectClock(int64_t position, bool playing, bool reset = false);
@@ -111,6 +113,8 @@ private:
     bool timedEffectLine(int lineIndex) const;
     void drawGlyphs(IDWriteTextLayout* layout, LyricFxGeometry& geometry, bool wave,
                     D2D1_POINT_2F origin, D2D1_RECT_F clip, ID2D1Brush* brush);
+    void rebuildFollowBrush(ID2D1DeviceContext* rt, const D2D1_COLOR_F& base);
+    void rebuildSpotlightBrush(ID2D1DeviceContext* rt, const D2D1_COLOR_F& base);
     LyricEffectsContext context_;
     bool redraw_ = false;
     void requestFrame() { redraw_ = true; }
@@ -130,6 +134,8 @@ private:
     Microsoft::WRL::ComPtr<ID2D1SolidColorBrush> brushLyricFx_;
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brushLyricFollow_;
     Microsoft::WRL::ComPtr<ID2D1RadialGradientBrush> brushSpotlight_;
+    bool followBrushDirty_ = false;
+    bool spotlightBrushDirty_ = false;
     // 长音辉光沿演唱方向两端的透明度渐隐，起止点每次绘制按字框设置。
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> brushGlowFadeIn_, brushGlowFadeOut_;
 };

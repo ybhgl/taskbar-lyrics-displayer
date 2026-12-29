@@ -105,12 +105,27 @@ void SettingsSections::updateCoverBackgroundRowsEnabled() {
     const bool coverOn = albumCover && albumCover->checked;
     if (auto* row = findRow(kIdSongInfo))
         row->enabled = songInfo;
+    const auto* songInfoRow = findRow(kIdSongInfo);
+    const bool songInfoOn = songInfoRow && songInfoRow->checked;
+    if (auto* row = findRow(kIdSongInfoContent))
+        row->enabled = songInfo && songInfoOn;
+    if (auto* row = findRow(kIdSongInfoPosition))
+        row->enabled = songInfo && songInfoOn && state.editingMonitorSongInfoPositionEditable;
+    if (auto* row = findRow(kIdSongInfoAlignment))
+        row->enabled = songInfo && songInfoOn && state.editingMonitorSongInfoAlignmentEditable;
     if (auto* row = findRow(kIdAlbumCover))
         row->enabled = songInfo;
     if (auto* row = findRow(kIdPlatformIcon))
         row->enabled = songInfo && coverOn;
     if (auto* row = findRow(kIdCoverEffect))
         row->enabled = songInfo && coverOn && !minimal;
+    const bool pauseContent = state.editingMonitorPauseContentEditable;
+    if (auto* row = findRow(kIdPauseHideLyrics))
+        row->enabled = pauseContent;
+    if (auto* row = findRow(kIdPauseHideCover))
+        row->enabled = pauseContent && coverOn;
+    if (auto* row = findRow(kIdPauseHideSongInfo))
+        row->enabled = pauseContent && songInfoOn;
     // 沉浸与 Dock 模式只绘制动态凝光与动态背景，封面模糊、纯色和进度背景需要内嵌或悬浮模式。
     const bool contentBackground = !minimal && state.editingMonitorInlineLayout;
     const bool progressAvailable = contentBackground && !backgroundWaveActive();
@@ -223,6 +238,12 @@ void SettingsSections::updateImmersiveRowsEnabled() {
         const auto* arrangement = findRow(kIdFloatingPanelArrangement);
         if (auto* row = findRow(kIdFloatingPanelFanCurvature))
             row->enabled = floatingEnabled && panel && arrangement && arrangement->selected == 1;
+        const bool panelBlurAllowed = floatingEnabled && panel && !minimalModeActive();
+        const auto* depthBlur = findRow(kIdFloatingPanelDepthBlur);
+        if (auto* row = findRow(kIdFloatingPanelDepthBlur))
+            row->enabled = panelBlurAllowed;
+        if (auto* row = findRow(kIdFloatingPanelDepthBlurStrength))
+            row->enabled = panelBlurAllowed && depthBlur && depthBlur->checked;
     }
     for (const int id : {kIdFloatingBackgroundOpacity, kIdFloatingInvertBackground,
                          kIdFloatingTopmost, kIdFloatingIgnoreFullscreen, kIdFloatingLocked}) {
@@ -288,7 +309,7 @@ void SettingsSections::updateImmersiveRowsEnabled() {
     syncResourceHardwareRows(resourceExtrasEnabled);
     if (auto* row = findRow(kIdDockResourceSmallFont))
         row->enabled = resourceExtrasEnabled && anyResourceMetric;
-    if (auto* row = findRow(kIdDockResourceHideLabels))
+    if (auto* row = findRow(kIdDockResourceLabelStyle))
         row->enabled = resourceExtrasEnabled && anyResourceMetric;
     if (auto* row = findRow(kIdResourcePublicNetworkProbe)) {
         row->checked = state.resourcePublicNetworkProbe;
@@ -511,15 +532,44 @@ void SettingsSections::updatePluginRows() {
 }
 
 void SettingsSections::updateCacheCleanupRow() {
+    if (auto* row = findRow(kIdMediaCacheLimit)) {
+        row->selected = mediaCacheLimitOptionIndex(state.mediaCacheLimitMb);
+        row->enabled = !state.cacheCleanupRunning;
+    }
+    if (auto* row = findRow(kIdAiCacheLimit)) {
+        row->selected = aiCacheLimitOptionIndex(state.aiCacheLimitMb);
+        row->enabled = !state.cacheCleanupRunning;
+    }
     if (auto* row = findRow(kIdCacheCleanup)) {
-        row->hint = state.cacheCleanupStatus.empty()
-                        ? L"清除歌词缓存、AI 结果和历史日志，不影响当前歌词。"
-                        : state.cacheCleanupStatus;
+        if (!state.cacheOverviewSummary.empty()) {
+            row->hint = state.cacheOverviewSummary;
+        } else if (!state.cacheCleanupStatus.empty()) {
+            row->hint = state.cacheCleanupStatus;
+        } else {
+            row->hint = L"清除在线歌词、封面、AI 结果与历史日志，不删除手动选择的歌词。";
+        }
         row->showHint = true;
         row->minHeight = kRowTallH;
         row->height = row->minHeight;
-        row->controlText = state.cacheCleanupRunning ? L"清除中…" : L"选择内容…";
-        row->enabled = !state.cacheCleanupRunning;
+        row->controlText = state.cacheCleanupRunning ? L"清理中…" : L"一键清理";
+        row->enabled =
+            !state.cacheCleanupRunning && !state.cacheUsageLoading && state.cacheHasRenewableData;
+    }
+    if (auto* row = findRow(kIdCacheList)) {
+        const size_t slots = std::max<size_t>(1, state.cacheItems.size());
+        float extraGap = 0.0f;
+        for (size_t i = 1; i < state.cacheItems.size(); ++i) {
+            if (state.cacheItems[i].protectedAsset && !state.cacheItems[i - 1].protectedAsset) {
+                extraGap += kCacheProtectedGap;
+                break;
+            }
+        }
+        row->minHeight = kIdleAppsListTop + static_cast<float>(slots) * kIdleAppItemH + extraGap;
+        row->height = row->minHeight;
+        row->enabled = true;
+        row->options.clear();
+        for (const auto& item : state.cacheItems)
+            row->options.push_back(item.name);
     }
 }
 
@@ -612,10 +662,22 @@ void SettingsSections::syncDisplayRows(const SettingsState& s) {
     const bool minimal = s.renderMode == kRenderModeMinimal;
     if (auto* row = findRow(kIdSongInfo))
         row->checked = s.songInfoVisible;
+    if (auto* row = findRow(kIdSongInfoContent))
+        row->selected = std::clamp(s.songInfoContent, 0, 2);
+    if (auto* row = findRow(kIdSongInfoPosition))
+        row->selected = std::clamp(s.songInfoPosition, 0, 1);
+    if (auto* row = findRow(kIdSongInfoAlignment))
+        row->selected = std::clamp(s.songInfoAlignment, 0, 3);
     if (auto* row = findRow(kIdAlbumCover))
         row->checked = s.albumCoverVisible;
     if (auto* row = findRow(kIdPlatformIcon))
         row->checked = s.platformIconVisible;
+    if (auto* row = findRow(kIdPauseHideLyrics))
+        row->checked = s.pauseHideLyrics;
+    if (auto* row = findRow(kIdPauseHideCover))
+        row->checked = s.pauseHideCover;
+    if (auto* row = findRow(kIdPauseHideSongInfo))
+        row->checked = s.pauseHideSongInfo;
     if (auto* row = findRow(kIdCoverEffect))
         row->selected = minimal ? 0 : static_cast<int>(s.coverEffect);
     if (auto* row = findRow(kIdTaskbarContextMenu))
@@ -624,6 +686,14 @@ void SettingsSections::syncDisplayRows(const SettingsState& s) {
         row->checked = s.petVisible;
     if (auto* row = findRow(kIdAutoStartMode))
         row->selected = std::clamp(s.autoStartMode, 0, 2);
+    if (auto* row = findRow(kIdPetEmbeddedVisible))
+        row->checked = s.petEmbeddedVisible;
+    updatePetRowsEnabled();
+}
+
+void SettingsSections::updatePetRowsEnabled() {
+    if (auto* row = findRow(kIdPetEmbeddedVisible))
+        row->enabled = state.petVisible;
 }
 
 void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {
@@ -661,6 +731,11 @@ void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {
     if (auto* row = findRow(kIdFloatingPanelFanCurvature))
         row->value = std::clamp(s.floatingPanelFanCurvature, kFloatingPanelFanCurvatureMin,
                                 kFloatingPanelFanCurvatureMax);
+    if (auto* row = findRow(kIdFloatingPanelDepthBlur))
+        row->checked = s.floatingPanelDepthBlur;
+    if (auto* row = findRow(kIdFloatingPanelDepthBlurStrength))
+        row->value = std::clamp(s.floatingPanelDepthBlurStrength, kFloatingPanelDepthBlurMin,
+                                kFloatingPanelDepthBlurMax);
     if (auto* row = findRow(kIdFloatingPanelTiltPreset))
         row->selected = -1;
     if (auto* row = findRow(kIdFloatingPanelYaw))
@@ -704,8 +779,8 @@ void SettingsSections::syncTaskbarModeRows(const SettingsState& s) {
     }
     if (auto* row = findRow(kIdDockResourceSmallFont))
         row->checked = s.dockResourceSmallFont;
-    if (auto* row = findRow(kIdDockResourceHideLabels))
-        row->checked = s.dockResourceHideLabels;
+    if (auto* row = findRow(kIdDockResourceLabelStyle))
+        row->selected = std::clamp(s.dockResourceLabelStyle, 0, 2);
     updateImmersiveRowsEnabled();
     settings_ui::updateSpectrumRows(rows[kSpectrumPage], s);
 }
@@ -778,8 +853,12 @@ void SettingsSections::syncSongToastRows(const SettingsState& s) {
         row->checked = s.songToastSkipFullscreen;
         row->enabled = !minimal && s.songToastEnabled;
     }
+    if (auto* row = findRow(kIdSongToastInteractive)) {
+        row->checked = s.songToastInteractive;
+        row->enabled = !minimal && s.songToastEnabled;
+    }
     if (auto* row = findRow(kIdSongToastPosition)) {
-        row->selected = std::clamp(s.songToastPosition, 0, 1);
+        row->selected = std::clamp(s.songToastPosition, 0, 5);
         row->enabled = !minimal && s.songToastEnabled;
     }
     if (auto* row = findRow(kIdSongToastMonitor)) {

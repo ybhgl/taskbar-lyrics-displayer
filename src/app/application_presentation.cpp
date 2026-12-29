@@ -247,7 +247,7 @@ void App::publishPresentationFrame(const SmtcSnapshot& snap, PresentationUpdate 
     if (update.refreshSettings)
         refreshSettingsDialog(true);
     const auto& media = presentation_.frame().media;
-    if (media.title.empty()) {
+    if (displaySuspended_ || media.title.empty()) {
         cancelSongToastCoverWait();
         if (songToast_)
             songToast_->setMedia(media);
@@ -540,6 +540,8 @@ void App::tryExtractAlbumColor() {
                                    playback_.state().albumPalette_);
     const SmtcSnapshot snap = monitor.snapshot();
     forEachHost([&](TaskbarHost* host) { applyPresentationFrameToHost(host, snap); });
+    if (songToast_)
+        songToast_->setMedia(presentation_.frame().media);
     applyFontColors();
 }
 } // namespace lyrics_app

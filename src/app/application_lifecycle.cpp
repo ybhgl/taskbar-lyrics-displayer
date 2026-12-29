@@ -1,10 +1,13 @@
 #include "app/application_internal.h"
 #include "app/application.h"
+#include "diagnostics/crash_dump.h"
+#include "diagnostics/self_healing.h"
 #include "graphics/gdiplus_runtime.h"
 #include "logging/ui_timing.h"
 #include "media/smtc_host.h"
 #include "ui/dock_backdrop.h"
 #include "util/process_elevation.h"
+#include "util/text_encoding.h"
 #include <objbase.h>
 #include <shellapi.h>
 #include <tlhelp32.h>
@@ -21,6 +24,8 @@ namespace {
 constexpr ULONGLONG kRepeatedUiHangWindowMs = 5 * 60 * 1000;
 // 卡死重启的新进程最多等待旧进程退出这么久，超时说明旧进程无法结束。
 constexpr DWORD kUiHangRestartParentWaitMs = 15000;
+// 退出清理总超时：避免主线程在后台线程/外部 COM 调用中无限阻塞，留下托盘或僵尸进程。
+constexpr auto kShutdownTimeout = std::chrono::seconds(10);
 
 std::wstring currentExecutablePath() {
     std::wstring executable(32768, L'\0');
@@ -70,11 +75,16 @@ DWORD launchElevatedRestartProcess(const std::wstring& executable) {
 App::~App() {
     // 初始化失败时不会经过 requestQuit；析构阶段的卡死同样只结束进程、不重启。
     shutdownRequested_ = true;
+    shutdownStage_.store(L"dtor-diagnostic-threads", std::memory_order_release);
+    diagnosticExportThreads_.stopAndJoin();
+    shutdownStage_.store(L"dtor-cache-threads", std::memory_order_release);
     joinCacheThreads();
     startupUpdateCheck_.reset();
     // 显示线程可能仍读取频谱原子快照；必须在采样器等成员析构前停止宿主。
+    shutdownStage_.store(L"dtor-destroy-taskbar", std::memory_order_release);
     destroyTaskbar();
     // 切歌弹窗线程与宿主线程一样纳入看门狗，必须在看门狗停止前结束。
+    shutdownStage_.store(L"dtor-destroy-song-toast", std::memory_order_release);
     songToast_.reset();
     // 电池轮询线程先于应用消息窗口结束（避免向已销毁窗口投递结果）；提醒弹窗同样纳入看门狗。
     batteryStatusMonitor_.reset();
@@ -149,21 +159,45 @@ void App::onUiThreadHung(const ui_watchdog::UiHangInfo& info) {
         TerminateProcess(GetCurrentProcess(), 1);
         return;
     }
+    const auto hangDump =
+        diagnostics::crash_dump::writeHangDump(std::filesystem::path(crashesDir_), info.threadId);
+    runtimeLogger_.writef(L"[watchdog] hang-dump written=%d file=%s", hangDump.ok ? 1 : 0,
+                          hangDump.ok ? text_encoding::toWide(hangDump.fileName).c_str() : L"none");
     if (startedAfterUiHang_ && GetTickCount64() - startedTickMs_ < kRepeatedUiHangWindowMs) {
+        diagnostics::LastHangRecord record;
+        record.role = info.role ? text_encoding::toUtf8(info.role) : "unknown";
+        record.threadId = info.threadId;
+        record.hungMs = info.hungMs;
+        record.restartLaunched = false;
+        record.suppressed = true;
+        record.dumpFileName = hangDump.fileName;
+        record.dumpWritten = hangDump.ok;
+        diagnostics::writeLastHangRecord(std::filesystem::path(recoveryRecordPath_), record);
         runtimeLogger_.write(L"[watchdog] restart suppressed: repeated hang within 5m");
         runtimeLogger_.flushSync();
         TerminateProcess(GetCurrentProcess(), 1);
         return;
     }
     const std::wstring executable = currentExecutablePath();
+    bool restartLaunched = false;
     if (executable.empty()) {
         runtimeLogger_.write(L"[watchdog] restart failed: executable path unavailable");
     } else if (const DWORD error = launchRestartProcess(executable, true);
                error != ERROR_SUCCESS) {
         runtimeLogger_.writef(L"[watchdog] restart failed error=%lu", error);
     } else {
+        restartLaunched = true;
         runtimeLogger_.write(L"[watchdog] restart launched");
     }
+    diagnostics::LastHangRecord record;
+    record.role = info.role ? text_encoding::toUtf8(info.role) : "unknown";
+    record.threadId = info.threadId;
+    record.hungMs = info.hungMs;
+    record.restartLaunched = restartLaunched;
+    record.suppressed = false;
+    record.dumpFileName = hangDump.fileName;
+    record.dumpWritten = hangDump.ok;
+    diagnostics::writeLastHangRecord(std::filesystem::path(recoveryRecordPath_), record);
     runtimeLogger_.flushSync();
     TerminateProcess(GetCurrentProcess(), 1);
 }
@@ -172,26 +206,45 @@ void App::requestQuit() {
     if (shutdownRequested_)
         return;
     shutdownRequested_ = true;
+    shutdownStage_.store(L"prepare", std::memory_order_release);
+    uiHangWatchdog_.armShutdownTimeout(kShutdownTimeout, [this](ULONGLONG elapsedMs) {
+        const wchar_t* stage = shutdownStage_.load(std::memory_order_acquire);
+        runtimeLogger_.writef(L"[watchdog] shutdown-timeout stage=%s elapsed=%llums",
+                              stage ? stage : L"unknown",
+                              static_cast<unsigned long long>(elapsedMs));
+        runtimeLogger_.flushSync();
+        TerminateProcess(GetCurrentProcess(), 1);
+    });
     startupUpdateCheck_.reset();
     flushBackgroundBlurSettingsSave();
     runtimeLogger_.write(L"[lifecycle] quit requested");
     runtimeLogger_.flushSync();
 
-    // 先销毁仍由 Explorer 承载的任务栏窗口和托盘窗口，再结束消息循环。
-    // 仅投递 WM_QUIT 会把这部分清理推迟到 main() 返回后的析构阶段，
-    // 任务栏歌词窗口或探测线程可能在此期间继续存活。
+    // 先销毁托盘图标和托盘窗口，避免后续停止后台线程或销毁任务栏窗口耗时或阻塞时
+    // 在通知区域残留无响应的托盘图标。
+    shutdownStage_.store(L"cancel-timers", std::memory_order_release);
     cancelTaskbarAutoRestore();
     cancelTaskbarDisplayRebuildRetry();
     cancelMissingMonitorCheck();
-    destroyTaskbar();
     cancelSongToastCoverWait();
-    songToast_.reset();
+    // 先释放本分支独有的后台采样与浮窗对象；songToast_ 的销毁沿用上游统一放在 destroy-song-toast 阶段。
     batteryStatusMonitor_.reset();
     batteryAlertToast_.reset();
     batteryAlertDialog_.reset();
     batteryPollDialog_.reset();
     closeUpdatePrompt();
+    shutdownStage_.store(L"destroy-tray", std::memory_order_release);
     destroyTray();
+
+    // 显式区分停止频谱与销毁任务栏窗口两个阶段，便于退出超时日志准确定位卡点。
+    shutdownStage_.store(L"stop-spectrum", std::memory_order_release);
+    spectrum_.stop();
+    shutdownStage_.store(L"destroy-taskbar", std::memory_order_release);
+    destroyTaskbar();
+    shutdownStage_.store(L"destroy-song-toast", std::memory_order_release);
+    songToast_.reset();
+    shutdownStage_.store(L"post-quit", std::memory_order_release);
+    runtimeLogger_.write(L"[lifecycle] quit cleanup complete");
     PostQuitMessage(0);
 }
 } // namespace lyrics_app
@@ -208,7 +261,7 @@ void App::dispatchAppMessage(const MSG& msg) {
             std::unique_ptr<LyricPayload>(reinterpret_cast<LyricPayload*>(msg.lParam)));
         syncAiSecondary();
         syncAiSyllables();
-        syncAiEasterEggs();
+        syncAiSongAnalysis();
     } else if (msg.message == kMsgAiTrackMatchReady) {
         playback_.onAiTrackMatchReady(std::unique_ptr<AiTrackMatchPayload>(
             reinterpret_cast<AiTrackMatchPayload*>(msg.lParam)));
@@ -222,6 +275,15 @@ void App::dispatchAppMessage(const MSG& msg) {
     } else if (msg.message == kMsgAiEasterEggsReady) {
         playback_.onAiEasterEggsReady(std::unique_ptr<AiEasterEggPayload>(
             reinterpret_cast<AiEasterEggPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgAiPetChoreographyReady) {
+        playback_.onAiPetChoreographyReady(std::unique_ptr<AiPetChoreographyPayload>(
+            reinterpret_cast<AiPetChoreographyPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgAiPetRemarksReady) {
+        playback_.onAiPetRemarksReady(std::unique_ptr<AiPetRemarksPayload>(
+            reinterpret_cast<AiPetRemarksPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgAiSongAnalysisReady) {
+        playback_.onAiSongAnalysisReady(std::unique_ptr<AiSongAnalysisPayload>(
+            reinterpret_cast<AiSongAnalysisPayload*>(msg.lParam)));
     } else if (msg.message == kMsgAiConnectionTestReady) {
         onAiConnectionTestReady(std::unique_ptr<AiConnectionTestPayload>(
             reinterpret_cast<AiConnectionTestPayload*>(msg.lParam)));
@@ -234,6 +296,13 @@ void App::dispatchAppMessage(const MSG& msg) {
     } else if (msg.message == kMsgCacheCleanupReady) {
         onCacheCleanupReady(std::unique_ptr<CacheCleanupPayload>(
             reinterpret_cast<CacheCleanupPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgCacheEvictNeeded) {
+        const auto index = static_cast<int>(msg.wParam);
+        if (index >= 0 && index < kCacheCategoryCount)
+            scheduleCacheEviction(static_cast<CacheCategory>(index));
+    } else if (msg.message == kMsgCacheEvictReady) {
+        onCacheEvictReady(std::unique_ptr<CacheEvictPayload>(
+            reinterpret_cast<CacheEvictPayload*>(msg.lParam)));
     } else if (msg.message == kMsgCoverReady) {
         playback_.onCoverReady(
             std::unique_ptr<CoverPayload>(reinterpret_cast<CoverPayload*>(msg.lParam)));
@@ -258,6 +327,12 @@ void App::dispatchAppMessage(const MSG& msg) {
         logDirectoryPickerOpen_ = false;
         if (payload && !payload->path.empty())
             setLogDirectory(payload->path);
+    } else if (msg.message == kMsgDiagnosticExportPathReady) {
+        onDiagnosticExportPathReady(std::unique_ptr<DiagnosticExportPathPayload>(
+            reinterpret_cast<DiagnosticExportPathPayload*>(msg.lParam)));
+    } else if (msg.message == kMsgDiagnosticExportFinished) {
+        onDiagnosticExportFinished(std::unique_ptr<DiagnosticExportFinishedPayload>(
+            reinterpret_cast<DiagnosticExportFinishedPayload*>(msg.lParam)));
     } else if (msg.message == kMsgPlayerRuleExeReady) {
         auto payload =
             std::unique_ptr<IdleAppPayload>(reinterpret_cast<IdleAppPayload*>(msg.lParam));
@@ -346,9 +421,13 @@ bool App::translateDialogMessage(MSG& msg) {
 }
 
 void App::finish() {
+    shutdownStage_.store(L"finish-diagnostic-threads", std::memory_order_release);
+    diagnosticExportThreads_.stopAndJoin();
+    shutdownStage_.store(L"finish-cache-threads", std::memory_order_release);
     joinCacheThreads();
     closeUpdatePrompt();
     destroyTray();
+    shutdownStage_.store(L"finished", std::memory_order_release);
     runtimeLogger_.write(L"[lifecycle] message loop ended");
     runtimeLogger_.flushSync();
 }
@@ -444,10 +523,75 @@ LRESULT CALLBACK App::appMessageWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) 
 bool App::initialize(HINSTANCE inst, bool wantTaskbar, bool startedAfterUiHang) {
     startedAfterUiHang_ = startedAfterUiHang;
     startedTickMs_ = GetTickCount64();
+    const std::wstring cfgDir = configDir();
+    if (!cfgDir.empty()) {
+        recoveryRecordPath_ = cfgDir + L"\\last_recovery.json";
+        crashesDir_ = diagnostics::crash_dump::crashesDirectory(cfgDir).wstring();
+    }
     loadSettings();
     applyUiFont();
     idle_.prepareIdleApps();
     initializeRuntimeLogger();
+    if (!crashesDir_.empty()) {
+        const size_t pruned =
+            diagnostics::crash_dump::pruneDumps(std::filesystem::path(crashesDir_));
+        if (pruned > 0)
+            runtime_log::writef(L"[crash] pruned old dump files count=%zu", pruned);
+    }
+    if (const auto lastHang =
+            diagnostics::consumeLastHangRecord(std::filesystem::path(recoveryRecordPath_))) {
+        std::string summary =
+            "time=" + lastHang->timestamp + " role=" + lastHang->role +
+            " tid=" + std::to_string(lastHang->threadId) +
+            " hung=" + std::to_string(lastHang->hungMs) + "ms" +
+            (lastHang->suppressed ? " suppressed=1" : "") +
+            (lastHang->restartLaunched ? " restarted=1" : "");
+        if (lastHang->dumpWritten && !lastHang->dumpFileName.empty())
+            summary += " dump=" + lastHang->dumpFileName;
+        diagnostics::self_healing::setStartupRecoveryContext(startedAfterUiHang_, summary);
+        diagnostics::self_healing::record(
+            diagnostics::HealingCategory::UiHang,
+            lastHang->suppressed
+                ? diagnostics::HealingOutcome::Suppressed
+                : (lastHang->restartLaunched ? diagnostics::HealingOutcome::Recovered
+                                             : diagnostics::HealingOutcome::Failed),
+            startedAfterUiHang_ ? "restarted_after_ui_hang" : "previous_ui_hang_record", summary);
+    } else if (startedAfterUiHang_) {
+        diagnostics::self_healing::setStartupRecoveryContext(true, "started_with_after_ui_hang_flag");
+        diagnostics::self_healing::record(diagnostics::HealingCategory::UiHang,
+                                          diagnostics::HealingOutcome::Recovered,
+                                          "restarted_after_ui_hang",
+                                          "recovery_record_missing");
+    }
+    if (!cfgDir.empty()) {
+        bool recordedStartupCrash = false;
+        if (const auto lastCrash = diagnostics::consumeLastCrashRecord(
+                diagnostics::crash_dump::mainCrashRecordPath(cfgDir))) {
+            const std::string summary = diagnostics::formatCrashRecordSummary(*lastCrash);
+            diagnostics::self_healing::setPreviousCrashContext(true, summary);
+            diagnostics::self_healing::record(
+                diagnostics::HealingCategory::NativeCrash,
+                lastCrash->dumpWritten ? diagnostics::HealingOutcome::Degraded
+                                       : diagnostics::HealingOutcome::Failed,
+                "previous_native_crash", summary);
+            runtime_log::writef(L"[crash] previous native crash detected %s",
+                                text_encoding::toWide(summary).c_str());
+            recordedStartupCrash = true;
+        }
+        if (const auto smtcCrash = diagnostics::consumeLastCrashRecord(
+                diagnostics::crash_dump::smtcCrashRecordPath(cfgDir))) {
+            const std::string summary = diagnostics::formatCrashRecordSummary(*smtcCrash);
+            if (!recordedStartupCrash)
+                diagnostics::self_healing::setPreviousCrashContext(true, summary);
+            diagnostics::self_healing::record(
+                diagnostics::HealingCategory::NativeCrash,
+                smtcCrash->dumpWritten ? diagnostics::HealingOutcome::Degraded
+                                       : diagnostics::HealingOutcome::Failed,
+                "previous_smtc_host_crash", summary);
+            runtime_log::writef(L"[crash] previous smtc-host crash detected %s",
+                                text_encoding::toWide(summary).c_str());
+        }
+    }
     if (startedAfterUiHang_)
         runtime_log::writef(L"[watchdog] started after ui-thread hang restart");
     // 先于任何显示线程创建启动，宿主创建阶段的卡死同样纳入判定。
@@ -502,6 +646,7 @@ bool App::initialize(HINSTANCE inst, bool wantTaskbar, bool startedAfterUiHang) 
     playback_.setAiTrackMatchSource([this](const SmtcSnapshot& snap, bool identifyFirst) {
         return aiTrackMatchOptions(snap, identifyFirst);
     });
+    initializeCacheGovernance();
     syncSmtcSelectionConfigToMonitor();
     refreshKugouTimelinePluginInstall();
     applyInstallerKugouTimelinePluginRequest();
@@ -777,6 +922,9 @@ int runApplication() {
         return 1;
     // SMTC 子进程不参与单实例检查，也不创建任何界面。
     if (options.smtcHost) {
+        const std::string versionUtf8 = text_encoding::toUtf8(app_info::kVersion);
+        diagnostics::crash_dump::install(std::filesystem::path(configDir()), "smtc-host",
+                                         versionUtf8.c_str());
         return smtc_host::run(options.smtcCommandPipe, options.smtcEventPipe,
                               [](const std::wstring& sourceId) {
             return platform_icon::resolveSourceAudioTarget(SmtcPlayerType::Generic, sourceId);
@@ -864,12 +1012,13 @@ int runApplication() {
 
     SetConsoleOutputCP(CP_UTF8);
     _setmode(_fileno(stdout), _O_U8TEXT); // 否则 wprintf 中文输出为 '?'
+    {
+        const std::string versionUtf8 = text_encoding::toUtf8(app_info::kVersion);
+        diagnostics::crash_dump::install(std::filesystem::path(configDir()), "main",
+                                         versionUtf8.c_str());
+    }
     // DPI 感知由 app.manifest 声明 PerMonitorV2（运行时 API 请求 V2 会被静默降级为 V1）
-    // 提高计时器粒度，否则 SetTimer 的实际触发间隔可能远大于设定值，滚动动画卡顿
-    struct TimerResolution {
-        TimerResolution() { timeBeginPeriod(1); }
-        ~TimerResolution() { timeEndPeriod(1); }
-    } timerResolution;
+    // 核心视觉动画已迁至 FrameScheduler（合成器时钟 / 高精度等待定时器），不再常驻请求 1ms 系统时钟粒度。
     winrt::init_apartment();
     // 必须在创建托盘图标和窗口前注册进程 AUMID，使 Windows 系统通知标题显示应用中文名。
     registerProcessNotificationIdentity();

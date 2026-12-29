@@ -795,12 +795,11 @@ void draw(ID2D1RenderTarget* target, Kind kind, const D2D1_RECT_F& bounds, ID2D1
         c.line(3.0f, 11.5f, 17.0f, 11.5f);
         c.polyline({pt(7.5f, 17.0f), pt(10.0f, 14.5f), pt(12.5f, 17.0f)});
         break;
-    case Kind::TagOff:
+    case Kind::Tag:
         c.polyline({pt(3.0f, 3.0f), pt(10.0f, 3.0f), pt(17.0f, 10.0f), pt(10.0f, 17.0f),
                     pt(3.0f, 10.0f)},
                    true);
         c.dot(6.6f, 6.6f, 1.1f);
-        c.line(4.0f, 16.0f, 16.0f, 4.0f);
         break;
     case Kind::Frosted:
         c.rounded(3.0f, 3.0f, 17.0f, 17.0f, 2.5f);
@@ -947,6 +946,49 @@ void draw(ID2D1RenderTarget* target, Kind kind, const D2D1_RECT_F& bounds, ID2D1
         c.line(15.3f, 4.7f, 14.1f, 5.9f);
         c.line(4.7f, 15.3f, 5.9f, 14.1f);
         c.line(15.3f, 15.3f, 14.1f, 14.1f);
+        break;
+    case Kind::LiquidFill:
+        // 水滴外轮廓加底部柔和液面填充，表达逐字液态浸润填充。
+        c.curve({pt(10.0f, 2.6f), pt(12.2f, 6.2f), pt(15.6f, 9.2f), pt(15.6f, 12.2f),
+                 pt(15.6f, 15.3f), pt(13.1f, 17.5f), pt(10.0f, 17.5f), pt(6.9f, 17.5f),
+                 pt(4.4f, 15.3f), pt(4.4f, 12.2f), pt(4.4f, 9.2f), pt(7.8f, 6.2f),
+                 pt(10.0f, 2.6f)});
+        c.path(true, true, [&](ID2D1GeometrySink* sink, D2D1_FIGURE_BEGIN begin) {
+            sink->BeginFigure(c.point(5.4f, 12.4f), begin);
+            sink->AddBezier(D2D1::BezierSegment(c.point(7.8f, 10.6f), c.point(11.8f, 13.8f),
+                                                c.point(14.6f, 12.0f)));
+            sink->AddBezier(D2D1::BezierSegment(c.point(14.6f, 14.9f), c.point(12.6f, 16.5f),
+                                                c.point(10.0f, 16.5f)));
+            sink->AddBezier(D2D1::BezierSegment(c.point(7.4f, 16.5f), c.point(5.4f, 15.0f),
+                                                c.point(5.4f, 12.4f)));
+            sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+        });
+        break;
+    case Kind::InterludePulse:
+        // 三点递进呼吸脉动：左侧已充能实心点、中央呼吸光环脉动点、右侧待充能空心点。
+        c.dot(3.8f, 10.0f, 1.65f);
+        c.dot(10.0f, 10.0f, 1.75f);
+        c.ellipse(6.7f, 6.7f, 13.3f, 13.3f, 0.95f);
+        c.ellipse(14.55f, 8.35f, 17.85f, 11.65f, 1.15f);
+        break;
+    case Kind::DepthBlur:
+        // 中央焦点行清晰实心，上下远离焦点的歌词行呈虚化散点，呼应歌词面板景深模糊。
+        c.fillRounded(3.0f, 8.8f, 17.0f, 11.2f, 1.2f);
+        for (const float x : {5.4f, 8.5f, 11.5f, 14.6f}) {
+            c.dot(x, 4.6f, 0.95f);
+            c.dot(x, 15.4f, 0.95f);
+        }
+        break;
+    case Kind::BlurStrength:
+        // 由左到右从清晰实线过渡到轻度与重度散焦，表示模糊强度的递进调节。
+        c.line(4.5f, 4.2f, 4.5f, 15.8f, 1.75f);
+        for (const float y : {5.2f, 10.0f, 14.8f})
+            c.dot(9.8f, y, 1.2f);
+        c.dot(14.3f, 4.6f, 0.85f);
+        c.dot(16.3f, 7.3f, 0.85f);
+        c.dot(14.3f, 10.0f, 0.85f);
+        c.dot(16.3f, 12.7f, 0.85f);
+        c.dot(14.3f, 15.4f, 0.85f);
         break;
     case Kind::Translate:
         c.rounded(2.5f, 2.5f, 11.0f, 11.0f, 1.5f);

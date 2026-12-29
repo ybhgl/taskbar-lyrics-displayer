@@ -1,6 +1,6 @@
 #include "ui/taskbar/lyric_text_renderer.h"
 #include "ui/taskbar/layout.h"
-#include "ui/spectrum_effects.h"
+#include "ui/taskbar/marquee.h"
 #include <algorithm>
 #include <cmath>
 #include <array>
@@ -8,25 +8,32 @@
 using taskbar_detail::kTextPadding;
 using taskbar_detail::kVerticalLyricGap;
 namespace {
-constexpr float kLyricEdgeFadeDip = 18.0f;
+constexpr float kLyricEdgeFadeDip = 14.0f;
+bool sameColorF(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b) {
+    return std::fabs(a.r - b.r) < 1e-4f && std::fabs(a.g - b.g) < 1e-4f &&
+           std::fabs(a.b - b.b) < 1e-4f && std::fabs(a.a - b.a) < 1e-4f;
+}
 }
 ID2D1Brush* LyricTextRenderer::playedBrush(const LyricTextDrawContext& context,
                                          ID2D1Brush* solid, D2D1_POINT_2F bottom,
                                          D2D1_POINT_2F top) {
     if (!context.playedGradient || !solid)
         return solid;
-    if (!playedGradientBrush_ || playedGradientColor_ != context.playedColor) {
+    const bool backdropChanged =
+        std::fabs(playedGradientBgLuminance_ - context.backdropContrast.luminance) > 0.01f ||
+        std::fabs(playedGradientBgSpread_ - context.backdropContrast.spread) > 0.02f ||
+        playedGradientOutline_ != context.backdropContrast.hasTextOutline;
+    if (!playedGradientBrush_ || !playedGradientColorValid_ ||
+        !sameColorF(playedGradientColor_, context.playedColor) || backdropChanged) {
         playedGradientBrush_.Reset();
-        const auto base = D2D1::ColorF(GetRValue(context.playedColor) / 255.0f,
-                                       GetGValue(context.playedColor) / 255.0f,
-                                       GetBValue(context.playedColor) / 255.0f);
+        const auto base = D2D1::ColorF(context.playedColor.r, context.playedColor.g,
+                                       context.playedColor.b, 1.0f);
+        const auto [bottomColor, topColor] = graphics::adaptGradientEndpoints(
+            base, context.backdropContrast, graphics::ColorContrastRole::LyricPrimary);
         const D2D1_GRADIENT_STOP stops[] = {
-            {0.0f, D2D1::ColorF(base.r * kSpectrumBarGradientDarkFactor,
-                                base.g * kSpectrumBarGradientDarkFactor,
-                                base.b * kSpectrumBarGradientDarkFactor)},
-            {1.0f, D2D1::ColorF(base.r + (1.0f - base.r) * kSpectrumBarGradientLightMix,
-                                base.g + (1.0f - base.g) * kSpectrumBarGradientLightMix,
-                                base.b + (1.0f - base.b) * kSpectrumBarGradientLightMix)}};
+            {0.0f, bottomColor},
+            {1.0f, topColor},
+        };
         Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> collection;
         if (SUCCEEDED(context.target->CreateGradientStopCollection(
                 stops, _countof(stops), collection.GetAddressOf()))) {
@@ -37,6 +44,10 @@ ID2D1Brush* LyricTextRenderer::playedBrush(const LyricTextDrawContext& context,
         if (!playedGradientBrush_)
             return solid;
         playedGradientColor_ = context.playedColor;
+        playedGradientBgLuminance_ = context.backdropContrast.luminance;
+        playedGradientBgSpread_ = context.backdropContrast.spread;
+        playedGradientOutline_ = context.backdropContrast.hasTextOutline;
+        playedGradientColorValid_ = true;
     }
     playedGradientBrush_->SetStartPoint(bottom);
     playedGradientBrush_->SetEndPoint(top);
@@ -59,12 +70,14 @@ LyricTextRenderer::ensureLyricEdgeFadeBrush(const LyricTextDrawContext& context)
     auto* rt = context.target;
     if (!rt)
         return nullptr;
-    const D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-        {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)},
-    };
+    D2D1_GRADIENT_STOP stops[taskbar_detail::kEdgeFadeStopsStart.size()];
+    for (size_t i = 0; i < taskbar_detail::kEdgeFadeStopsStart.size(); ++i) {
+        stops[i] = {taskbar_detail::kEdgeFadeStopsStart[i].position,
+                    D2D1::ColorF(1.0f, 1.0f, 1.0f, taskbar_detail::kEdgeFadeStopsStart[i].alpha)};
+    }
     ID2D1GradientStopCollection* stopCollection = nullptr;
-    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &stopCollection)))
+    if (FAILED(rt->CreateGradientStopCollection(stops, static_cast<UINT32>(_countof(stops)),
+                                                &stopCollection)))
         return nullptr;
     const HRESULT hr = rt->CreateLinearGradientBrush(
         D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(1.0f, 0.0f)),
@@ -74,13 +87,9 @@ LyricTextRenderer::ensureLyricEdgeFadeBrush(const LyricTextDrawContext& context)
 }
 
 ID2D1LinearGradientBrush* LyricTextRenderer::lyricEdgeFadeBrush(const LyricTextDrawContext& context,
-                                                                float x, float fadeW,
-                                                                float offset) {
+                                                                float x, float band) {
     ID2D1LinearGradientBrush* brush = ensureLyricEdgeFadeBrush(context);
-    if (!brush || fadeW <= 0.0f)
-        return nullptr;
-    const float band = std::min(offset, fadeW);
-    if (band <= 0.0f)
+    if (!brush || band <= 0.0f)
         return nullptr;
     brush->SetStartPoint(D2D1::Point2F(x, 0.0f));
     brush->SetEndPoint(D2D1::Point2F(x + band, 0.0f));
@@ -94,12 +103,14 @@ LyricTextRenderer::ensureLyricRightFadeBrush(const LyricTextDrawContext& context
     auto* rt = context.target;
     if (!rt)
         return nullptr;
-    const D2D1_GRADIENT_STOP stops[2] = {
-        {0.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)},
-        {1.0f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
-    };
+    D2D1_GRADIENT_STOP stops[taskbar_detail::kEdgeFadeStopsEnd.size()];
+    for (size_t i = 0; i < taskbar_detail::kEdgeFadeStopsEnd.size(); ++i) {
+        stops[i] = {taskbar_detail::kEdgeFadeStopsEnd[i].position,
+                    D2D1::ColorF(1.0f, 1.0f, 1.0f, taskbar_detail::kEdgeFadeStopsEnd[i].alpha)};
+    }
     ID2D1GradientStopCollection* stopCollection = nullptr;
-    if (FAILED(rt->CreateGradientStopCollection(stops, 2, &stopCollection)))
+    if (FAILED(rt->CreateGradientStopCollection(stops, static_cast<UINT32>(_countof(stops)),
+                                                &stopCollection)))
         return nullptr;
     const HRESULT hr = rt->CreateLinearGradientBrush(
         D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(1.0f, 0.0f)),
@@ -109,28 +120,30 @@ LyricTextRenderer::ensureLyricRightFadeBrush(const LyricTextDrawContext& context
 }
 
 ID2D1LinearGradientBrush*
-LyricTextRenderer::lyricRightFadeBrush(const LyricTextDrawContext& context, float rightEdge,
-                                       float extend) {
+LyricTextRenderer::lyricRightFadeBrush(const LyricTextDrawContext& context, float startX,
+                                       float endX) {
     ID2D1LinearGradientBrush* brush = ensureLyricRightFadeBrush(context);
-    if (!brush || extend <= 0.0f)
+    if (!brush || endX <= startX)
         return nullptr;
-    brush->SetStartPoint(D2D1::Point2F(rightEdge, 0.0f));
-    brush->SetEndPoint(D2D1::Point2F(rightEdge + extend, 0.0f));
+    brush->SetStartPoint(D2D1::Point2F(startX, 0.0f));
+    brush->SetEndPoint(D2D1::Point2F(endX, 0.0f));
     return brush;
 }
 
 LyricTextRenderer::VerticalEdgeFades
-LyricTextRenderer::verticalEdgeFades(bool outAtTop, float offset,
-                                     float contentH, float areaH, bool karaoke,
-                                     bool constantEdgeFade) const {
+LyricTextRenderer::verticalEdgeFades(bool outAtTop, float outOffset, float contentH, float areaH,
+                                     bool dualCopy, float topExtend, float bottomExtend) const {
     VerticalEdgeFades fades;
     if (contentH <= areaH || areaH <= 0.0f)
         return fades;
-    const float fadeH = std::min(kLyricEdgeFadeDip, areaH * 0.25f);
     fades.outAtTop = outAtTop;
-    fades.outBand = constantEdgeFade ? fadeH : std::min(std::fabs(offset), fadeH);
-    fades.borrow = true;
-    fades.borrowAtTop = !karaoke && !fades.outAtTop;
+    fades.inAtTop = !outAtTop;
+    const float maxBorrow = fades.inAtTop ? topExtend : bottomExtend;
+    const auto edge = taskbar_detail::computeMarqueeEdgeFade(
+        contentH, areaH, outOffset, dualCopy, kLyricEdgeFadeDip, kLyricEdgeFadeDip, maxBorrow);
+    fades.outBand = edge.startBand;
+    fades.inBand = edge.endBand;
+    fades.borrowExtend = edge.endExtend;
     return fades;
 }
 
@@ -146,14 +159,40 @@ LyricTextRenderer::verticalOutFadeBrush(const LyricTextDrawContext& context, flo
 }
 
 ID2D1LinearGradientBrush*
-LyricTextRenderer::verticalBorrowFadeBrush(const LyricTextDrawContext& context, float edgeY,
-                                           float extend, bool atTop) {
+LyricTextRenderer::verticalInFadeBrush(const LyricTextDrawContext& context, float startY,
+                                       float endY) {
     ID2D1LinearGradientBrush* brush = ensureLyricRightFadeBrush(context);
-    if (!brush || extend <= 0.0f)
+    if (!brush || std::fabs(endY - startY) <= 0.0f)
         return nullptr;
-    brush->SetStartPoint(D2D1::Point2F(0.0f, edgeY));
-    brush->SetEndPoint(D2D1::Point2F(0.0f, atTop ? edgeY - extend : edgeY + extend));
+    brush->SetStartPoint(D2D1::Point2F(0.0f, startY));
+    brush->SetEndPoint(D2D1::Point2F(0.0f, endY));
     return brush;
+}
+
+ID2D1LinearGradientBrush*
+LyricTextRenderer::ensureLiquidMaskBrush(const LyricTextDrawContext& context) {
+    if (liquidMaskBrush_.Get())
+        return liquidMaskBrush_.Get();
+    auto* rt = context.target;
+    if (!rt)
+        return nullptr;
+    // S 曲线五停靠点不透明度渐变，使已唱与未唱前沿呈柔和液态漫延过渡。
+    const D2D1_GRADIENT_STOP stops[5] = {
+        {0.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)},
+        {0.25f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.84f)},
+        {0.50f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.50f)},
+        {0.75f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.16f)},
+        {1.00f, D2D1::ColorF(1.0f, 1.0f, 1.0f, 0.0f)},
+    };
+    Microsoft::WRL::ComPtr<ID2D1GradientStopCollection> collection;
+    if (FAILED(rt->CreateGradientStopCollection(stops, _countof(stops),
+                                                collection.GetAddressOf())) ||
+        !collection)
+        return nullptr;
+    const HRESULT hr = rt->CreateLinearGradientBrush(
+        D2D1::LinearGradientBrushProperties(D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(1.0f, 0.0f)),
+        D2D1::BrushProperties(), collection.Get(), liquidMaskBrush_.ReleaseAndGetAddressOf());
+    return FAILED(hr) ? nullptr : liquidMaskBrush_.Get();
 }
 
 void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
@@ -162,8 +201,8 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
                                           ID2D1Brush* brush, ID2D1Brush* outline, ID2D1Brush* glow,
                                           ID2D1Brush* karaokeBrush, float karaokeX, float opacity,
                                           LyricAlignment alignment, bool singleCopy,
-                                          float rightExtend, bool constantEdgeFade,
-                                          float leftFadeDip, float centerAnchor) {
+                                          float rightExtend, float leftFadeDip,
+                                          float centerAnchor) {
     auto* rt = context.target;
     if (!rt || !layout || areaW <= 0.0f)
         return;
@@ -175,16 +214,18 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
     opacity = std::clamp(opacity, 0.0f, 1.0f);
     if (opacity >= 0.999f)
         opacity = 1.0f;
-    // 光晕/描边走离屏缓存；整行渐变时只缓存效果，填充单独绘制，避免重复叠色。
-    // 失败时 fxBmp 为空，回落到逐层直接绘制
+    // 光晕/描边走离屏缓存；整行渐变或主色平滑过渡期间只缓存效果、填充单独绘制，
+    // 避免重复叠色或在颜色动画期间每帧重建离屏缓存。失败时 fxBmp 为空，回落到逐层直接绘制。
     const bool fullGradient = context.playedGradient && !karaokeBrush &&
                               brush == context.playedTextBrush;
+    const bool separateSolidFill = !fullGradient && context.playedColorAnimating &&
+                                   brush == context.playedTextBrush;
     ID2D1Bitmap* fxBmp = nullptr;
     if ((glow || outline) && !wave)
         fxBmp = textFxBitmap(context, layout, textW, textH,
-                             fullGradient ? nullptr : brush, outline, glow);
-    ID2D1Brush* brushes[4] = {fxBmp ? nullptr : brush, fxBmp ? nullptr : outline,
-                              fxBmp ? nullptr : glow, karaokeBrush};
+                             (fullGradient || separateSolidFill) ? nullptr : brush, outline, glow);
+    ID2D1Brush* brushes[4] = {(fxBmp && !separateSolidFill) ? nullptr : brush,
+                              fxBmp ? nullptr : outline, fxBmp ? nullptr : glow, karaokeBrush};
     ID2D1Brush* changed[4] = {};
     float previousOpacity[4] = {};
     int changedCount = 0;
@@ -200,21 +241,26 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
         candidate->SetOpacity(previousOpacity[changedCount] * opacity);
         changed[changedCount++] = candidate;
     }
-    // 右缘（滚入侧）渐隐带借用到可视区之外的留白，可读区域内文字保持清晰
-    ID2D1LinearGradientBrush* rightFade =
-        (textW > areaW && rightExtend > 0.0f && lyricRightFadeLayer_.Get())
-            ? lyricRightFadeBrush(context, x + areaW, rightExtend)
-            : nullptr;
-    // 左缘（滚出侧）在区域内渐隐，文字不会越过区域边界：歌词渐隐带随滚出量
-    // 从 0 建立（新行贴边界时不渐隐，与第二行左缘严格对齐）；歌曲信息是
-    // 无限循环跑马灯，是否滚动在内容确定时就已知，渐隐恒定保持，
-    // 避免每轮循环绕回时渐隐消失再出现。leftFadeDip > 0 时覆盖默认渐隐宽度
-    const float fadeDip = leftFadeDip > 0.0f ? leftFadeDip : kLyricEdgeFadeDip;
-    const float leftFadeW = std::min(fadeDip, areaW * 0.25f);
-    const float leftScrolled = constantEdgeFade ? leftFadeW : offset;
+    const bool drawDualCopy = !singleCopy && !karaokeBrush && textW > areaW;
+    // 左右边缘羽化由当前实际溢出量动态驱动：停在起点时左缘归零保证首字锐利，
+    // 到达终点时右缘归零保证末字清晰；有外借留白时右缘向外借位，否则在容器内侧羽化。
+    const float maxStartFade = leftFadeDip > 0.0f ? leftFadeDip : kLyricEdgeFadeDip;
+    const auto edgeFade = taskbar_detail::computeMarqueeEdgeFade(
+        textW, areaW, offset, drawDualCopy, maxStartFade, kLyricEdgeFadeDip, rightExtend);
+    ID2D1LinearGradientBrush* rightFade = nullptr;
+    float rightClipExtend = 0.0f;
+    if (lyricRightFadeLayer_.Get()) {
+        if (edgeFade.endExtend > 0.0f) {
+            rightFade = lyricRightFadeBrush(context, x + areaW, x + areaW + edgeFade.endExtend);
+            if (rightFade)
+                rightClipExtend = edgeFade.endExtend;
+        } else if (edgeFade.endBand > 0.0f) {
+            rightFade = lyricRightFadeBrush(context, x + areaW - edgeFade.endBand, x + areaW);
+        }
+    }
     ID2D1LinearGradientBrush* fadeBrush =
-        (textW > areaW && leftScrolled > 0.0f && lyricEdgeFadeLayer_.Get())
-            ? lyricEdgeFadeBrush(context, x, leftFadeW, leftScrolled)
+        (edgeFade.startBand > 0.0f && lyricEdgeFadeLayer_.Get())
+            ? lyricEdgeFadeBrush(context, x, edgeFade.startBand)
             : nullptr;
     const float effectTopPad =
         context.effects.lyricStarEnabled(effectLine)
@@ -225,12 +271,12 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
     const auto pop = karaokeBrush ? context.effects.lyricPop(effectLine, textW)
                                   : std::optional<LyricEffectsRenderer::LyricPop>{};
     const float popPad = pop ? textH * 0.06f : 0.0f;
-    D2D1_RECT_F clip{x, y - effectTopPad - wavePad - popPad,
-                    x + areaW + (rightFade ? rightExtend : 0.0f), y + textH + wavePad + popPad};
+    D2D1_RECT_F clip{x, y - effectTopPad - wavePad - popPad, x + areaW + rightClipExtend,
+                     y + textH + wavePad + popPad};
     static constexpr float kDirs[8][2] = {
         {1.0f, 0.0f},  {0.7071f, 0.7071f},   {0.0f, 1.0f},  {-0.7071f, 0.7071f},
         {-1.0f, 0.0f}, {-0.7071f, -0.7071f}, {0.0f, -1.0f}, {0.7071f, -0.7071f}};
-    // 绘制起点：居中一个，或跑马灯首尾相接两个；逐字/转场入场时只有一份、不循环
+    // 绘制起点：未溢出按对齐放置；超宽单份（往返/单程/逐字）绘一份；单向循环首尾绘两份。
     float bases[2];
     int n = 0;
     auto alignedBase = [&]() {
@@ -247,12 +293,10 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
             return x + freeW * 0.5f;
         }
     };
-    if (karaokeBrush || singleCopy) {
+    if (!drawDualCopy) {
         bases[n++] = (textW <= areaW) ? alignedBase() : x - offset;
-    } else if (textW <= areaW) {
-        bases[n++] = alignedBase();
     } else {
-        float loopW = textW + kTextPadding * 2.0f;
+        const float loopW = textW + kTextPadding * 2.0f;
         bases[n++] = x - offset;
         bases[n++] = x - offset + loopW;
     }
@@ -283,7 +327,7 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
         if (wave)
             context.effects.drawWordWaveText(origin, drawBrush);
         else
-            rt->DrawTextLayout(origin, layout, drawBrush);
+            rt->DrawTextLayout(origin, layout, drawBrush, D2D1_DRAW_TEXT_OPTIONS_NO_SNAP);
     };
     drawOverlay(false);
     auto drawLayers = [&]() {
@@ -297,6 +341,9 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
                                            bases[i] - textFxPad + textFxW,
                                            y - textFxPad + textFxH),
                                opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+            if (separateSolidFill)
+                for (int i = 0; i < n; ++i)
+                    drawText(D2D1::Point2F(bases[i], y), brush);
         } else {
             if (glow || outline) {
                 for (int i = 0; i < n; ++i) {
@@ -327,15 +374,49 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
                 drawText(D2D1::Point2F(bases[i], y), gradient);
             gradient->SetOpacity(previous);
         }
-        // 逐字高亮层：裁剪到填充进度
+        // 逐字高亮层：液态填充使用带微倾角与柔波的 S 曲线羽化遮罩，其余走硬边界裁剪。
         if (karaokeBrush && karaokeX > 0.0f) {
-            rt->PushAxisAlignedClip(D2D1::RectF(bases[0], y - wavePad, bases[0] + karaokeX,
-                                              y + textH + wavePad),
-                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            drawText(D2D1::Point2F(bases[0], y),
-                     playedBrush(context, karaokeBrush, D2D1::Point2F(0.0f, y + textH),
-                                 D2D1::Point2F(0.0f, y)));
-            rt->PopAxisAlignedClip();
+            auto* fillBrush = playedBrush(context, karaokeBrush, D2D1::Point2F(0.0f, y + textH),
+                                          D2D1::Point2F(0.0f, y));
+            ID2D1LinearGradientBrush* liquidMask =
+                context.liquidFill && liquidLayer_.Get() && textW > 0.0f
+                    ? ensureLiquidMaskBrush(context)
+                    : nullptr;
+            if (liquidMask) {
+                const float progress = std::clamp(karaokeX / textW, 0.0f, 1.0f);
+                if (progress >= 0.999f) {
+                    drawText(D2D1::Point2F(bases[0], y), fillBrush);
+                } else {
+                    const float feather = std::clamp(context.fontSize * 0.55f, 7.0f, 16.0f);
+                    // 进度 0 时羽化带完全位于首字左侧，进度 1 时完全越过末字，起止边界精准对齐。
+                    const float center =
+                        bases[0] - feather * 0.5f + progress * (textW + feather);
+                    const float cy = y + textH * 0.5f;
+                    // 负纵向差使等值线左下向右上倾斜，视觉上底部略领先顶部浸润推进。
+                    const float tilt = std::clamp(textH * 0.22f, 2.5f, 6.0f) +
+                                       std::sin(context.liquidPhase * 3.2f) * 1.2f;
+                    liquidMask->SetStartPoint(D2D1::Point2F(center - feather * 0.5f, cy + tilt));
+                    liquidMask->SetEndPoint(D2D1::Point2F(center + feather * 0.5f, cy - tilt));
+                    const float maxRight =
+                        std::min(bases[0] + textW + 2.0f, center + feather * 0.5f + std::abs(tilt) + 4.0f);
+                    const D2D1_RECT_F liquidBounds = D2D1::RectF(
+                        bases[0] - 1.0f, y - wavePad, std::max(bases[0], maxRight),
+                        y + textH + wavePad);
+                    rt->PushLayer(D2D1::LayerParameters1(liquidBounds, nullptr,
+                                                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                         D2D1::Matrix3x2F::Identity(), 1.0f,
+                                                         liquidMask),
+                                  liquidLayer_.Get());
+                    drawText(D2D1::Point2F(bases[0], y), fillBrush);
+                    rt->PopLayer();
+                }
+            } else {
+                rt->PushAxisAlignedClip(D2D1::RectF(bases[0], y - wavePad, bases[0] + karaokeX,
+                                                    y + textH + wavePad),
+                                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                drawText(D2D1::Point2F(bases[0], y), fillBrush);
+                rt->PopAxisAlignedClip();
+            }
         }
     };
     if (!pop) {
@@ -382,8 +463,8 @@ void LyricTextRenderer::drawVerticalScrollingText(
     float areaH, float x, float y, float offset, ID2D1Brush* brush, ID2D1Brush* outline,
     ID2D1Brush* glow, ID2D1Brush* karaokeBrush, float karaokeX, float opacity,
     LyricAlignment alignment, bool singleCopy, bool rotated, float topExtend, float bottomExtend,
-    bool constantEdgeFade, bool skipSlotClip, float slotY, int effectLine, float effectRangeStart,
-    float effectRangeSize, float effectProgress) {
+    bool skipSlotClip, float slotY, int effectLine, float effectRangeStart, float effectRangeSize,
+    float effectProgress, bool scrollUp) {
     auto* rt = context.target;
     if (!rt || !layout || textW <= 0.0f || textH <= 0.0f || areaH <= 0.0f)
         return;
@@ -407,14 +488,16 @@ void LyricTextRenderer::drawVerticalScrollingText(
     // 再映射到同一个竖向滚动槽；中文逐字布局则保持字形正向。
     const bool fullGradient = context.playedGradient && !karaokeBrush &&
                               brush == context.playedTextBrush;
+    const bool separateSolidFill = !fullGradient && context.playedColorAnimating &&
+                                   brush == context.playedTextBrush;
     ID2D1Bitmap* fxBmp = nullptr;
     // 离屏缓存按横向布局的原始尺寸创建；旋转文字直接绘制，避免把
     // “横向宽高”交换后再交给未旋转的缓存目标而截断英文句子。
     if (!rotated && (glow || outline))
         fxBmp = textFxBitmap(context, layout, textW, textH,
-                             fullGradient ? nullptr : brush, outline, glow);
-    ID2D1Brush* brushes[4] = {fxBmp ? nullptr : brush, fxBmp ? nullptr : outline,
-                              fxBmp ? nullptr : glow, karaokeBrush};
+                             (fullGradient || separateSolidFill) ? nullptr : brush, outline, glow);
+    ID2D1Brush* brushes[4] = {(fxBmp && !separateSolidFill) ? nullptr : brush,
+                              fxBmp ? nullptr : outline, fxBmp ? nullptr : glow, karaokeBrush};
     ID2D1Brush* changed[4] = {};
     float previousOpacity[4] = {};
     int changedCount = 0;
@@ -431,22 +514,31 @@ void LyricTextRenderer::drawVerticalScrollingText(
         changed[changedCount++] = candidate;
     }
 
-    // 两侧渐隐：滚出侧在区域内按滚出量建立渐隐带，滚入侧借位到可视区外。
-    // skipSlotClip 时由调用方（多段竖排歌词）统一裁剪与渐隐。
-    // 裁剪与渐隐锚定歌词槽（slotY，转场期间文字随 oldY/newY 移动但槽不动），
-    // 避免滑出/滑入的文字飘到封面等区域
+    // 两侧渐隐按当前实际溢出量动态驱动：滚出侧在区域内平滑建立，滚入侧优先借位、
+    // 无借位时在容器内侧羽化。skipSlotClip 时由调用方（多段竖排歌词）统一处理。
     const float slotTop = slotY >= 0.0f ? slotY : y;
+    const bool drawDualCopy = !singleCopy && !karaokeBrush && textH > areaH;
+    const bool outAtTop = scrollUp || karaokeBrush != nullptr || offset < 0.0f;
+    const float outOffset = outAtTop ? std::max(0.0f, -offset) : std::max(0.0f, offset);
     const VerticalEdgeFades fades =
         skipSlotClip ? VerticalEdgeFades{}
-                     : verticalEdgeFades(offset < 0.0f, offset, textH, areaH, karaokeBrush != nullptr,
-                                         constantEdgeFade);
-    const float topExt = fades.borrow && fades.borrowAtTop ? topExtend : 0.0f;
-    const float bottomExt = fades.borrow && !fades.borrowAtTop ? bottomExtend : 0.0f;
-    ID2D1LinearGradientBrush* borrowFade =
-        (topExt > 0.0f || bottomExt > 0.0f) && lyricRightFadeLayer_.Get()
-            ? verticalBorrowFadeBrush(context, fades.borrowAtTop ? slotTop : slotTop + areaH,
-                                      fades.borrowAtTop ? topExt : bottomExt, fades.borrowAtTop)
-            : nullptr;
+                     : verticalEdgeFades(outAtTop, outOffset, textH, areaH, drawDualCopy,
+                                         topExtend, bottomExtend);
+    const float topExt = fades.inAtTop ? fades.borrowExtend : 0.0f;
+    const float bottomExt = !fades.inAtTop ? fades.borrowExtend : 0.0f;
+    ID2D1LinearGradientBrush* inFade = nullptr;
+    if (lyricRightFadeLayer_.Get()) {
+        if (fades.borrowExtend > 0.0f) {
+            const float edgeY = fades.inAtTop ? slotTop : slotTop + areaH;
+            const float endY = fades.inAtTop ? slotTop - topExt : slotTop + areaH + bottomExt;
+            inFade = verticalInFadeBrush(context, edgeY, endY);
+        } else if (fades.inBand > 0.0f) {
+            const float startY =
+                fades.inAtTop ? slotTop + fades.inBand : slotTop + areaH - fades.inBand;
+            const float endY = fades.inAtTop ? slotTop : slotTop + areaH;
+            inFade = verticalInFadeBrush(context, startY, endY);
+        }
+    }
     ID2D1LinearGradientBrush* outFade =
         fades.outBand > 0.0f && lyricEdgeFadeLayer_.Get()
             ? verticalOutFadeBrush(context, fades.outAtTop ? slotTop : slotTop + areaH,
@@ -456,9 +548,9 @@ void LyricTextRenderer::drawVerticalScrollingText(
     enum class ClipMode { kNone, kClip, kOutLayer, kBorrowLayer, kBothLayers };
     ClipMode clipMode = ClipMode::kNone;
     if (!skipSlotClip) {
-        if (borrowFade) {
+        if (inFade) {
             rt->PushLayer(D2D1::LayerParameters1(clip, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                                 D2D1::Matrix3x2F::Identity(), 1.0f, borrowFade),
+                                                 D2D1::Matrix3x2F::Identity(), 1.0f, inFade),
                           lyricRightFadeLayer_.Get());
             clipMode = ClipMode::kBorrowLayer;
         }
@@ -474,12 +566,12 @@ void LyricTextRenderer::drawVerticalScrollingText(
             clipMode = ClipMode::kClip;
         }
     }
-    // 两侧统一从上向下滚动。第二份副本放在前一份上方，确保内容离开底部
-    // 后从顶部无缝接回，而不会因为右侧任务栏的文字顺序而反向上跑。
+    // 单段路径只承载逐字回收（offset ≤ 0）与不循环的单份文字；整行跑马灯改走分段
+    // 绘制器向上滚动。第二份副本仍放在前一份上方，保持原有循环语义。
     const float base = y + offset;
     float bases[2]{};
     int count = 0;
-    if (karaokeBrush || singleCopy || textH <= areaH) {
+    if (!drawDualCopy) {
         bases[count++] = base;
     } else {
         const float loopH = textH + kVerticalLyricGap;
@@ -492,13 +584,16 @@ void LyricTextRenderer::drawVerticalScrollingText(
         return D2D1::Matrix3x2F(0.0f, 1.0f, -1.0f, 0.0f, drawX + textW, top);
     };
 
+    // 竖排文字沿 Y 轴移动，默认的纵向像素对齐会让慢速滚动按整像素跳动。
+    constexpr auto kTextOptions = D2D1_DRAW_TEXT_OPTIONS_NO_SNAP;
+
     auto drawRotatedLayout = [&](float drawX, float top, ID2D1Brush* drawBrush) {
         if (!drawBrush)
             return;
         D2D1_MATRIX_3X2_F previous{};
         rt->GetTransform(&previous);
         rt->SetTransform(rotatedTransform(drawX, top) * previous);
-        rt->DrawTextLayout(D2D1::Point2F(0.0f, 0.0f), layout, drawBrush);
+        rt->DrawTextLayout(D2D1::Point2F(0.0f, 0.0f), layout, drawBrush, kTextOptions);
         rt->SetTransform(previous);
     };
 
@@ -540,6 +635,9 @@ void LyricTextRenderer::drawVerticalScrollingText(
                            D2D1::RectF(x - textFxPad, bases[i] - textFxPad, x - textFxPad + textFxW,
                                        bases[i] - textFxPad + textFxH),
                            opacity, D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+        if (separateSolidFill)
+            for (int i = 0; i < count; ++i)
+                rt->DrawTextLayout(D2D1::Point2F(x, bases[i]), layout, brush, kTextOptions);
     } else {
         static constexpr float kDirs[8][2] = {
             {1.0f, 0.0f},  {0.7071f, 0.7071f},   {0.0f, 1.0f},  {-0.7071f, 0.7071f},
@@ -553,7 +651,7 @@ void LyricTextRenderer::drawVerticalScrollingText(
                         else
                             rt->DrawTextLayout(
                                 D2D1::Point2F(x + d[0] * 2.4f, bases[i] + d[1] * 2.4f), layout,
-                                glow);
+                                glow, kTextOptions);
                 }
                 if (outline) {
                     for (auto& d : kDirs)
@@ -562,7 +660,7 @@ void LyricTextRenderer::drawVerticalScrollingText(
                         else
                             rt->DrawTextLayout(
                                 D2D1::Point2F(x + d[0] * 1.2f, bases[i] + d[1] * 1.2f), layout,
-                                outline);
+                                outline, kTextOptions);
                 }
             }
         }
@@ -570,7 +668,7 @@ void LyricTextRenderer::drawVerticalScrollingText(
             if (rotated)
                 drawRotatedLayout(x, bases[i], brush);
             else
-                rt->DrawTextLayout(D2D1::Point2F(x, bases[i]), layout, brush);
+                rt->DrawTextLayout(D2D1::Point2F(x, bases[i]), layout, brush, kTextOptions);
         }
     }
 
@@ -585,7 +683,7 @@ void LyricTextRenderer::drawVerticalScrollingText(
         if (rotated)
             drawRotatedLayout(x, top, gradient);
         else
-            rt->DrawTextLayout(D2D1::Point2F(x, top), layout, gradient);
+            rt->DrawTextLayout(D2D1::Point2F(x, top), layout, gradient, kTextOptions);
         gradient->SetOpacity(previous);
     };
     if (fullGradient)
@@ -599,10 +697,41 @@ void LyricTextRenderer::drawVerticalScrollingText(
         const float top = bases[0];
         const float bottom = bases[0] + textH * progress;
         if (bottom > top) {
-            rt->PushAxisAlignedClip(D2D1::RectF(x, top, x + textW, bottom),
-                                    D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
-            drawPlayed(bases[0], karaokeBrush);
-            rt->PopAxisAlignedClip();
+            ID2D1LinearGradientBrush* liquidMask =
+                context.liquidFill && liquidLayer_.Get() && textH > 0.0f
+                    ? ensureLiquidMaskBrush(context)
+                    : nullptr;
+            if (liquidMask) {
+                if (progress >= 0.999f) {
+                    drawPlayed(bases[0], karaokeBrush);
+                } else {
+                    const float feather = std::clamp(context.fontSize * 0.55f, 7.0f, 16.0f);
+                    const float centerY =
+                        bases[0] - feather * 0.5f + progress * (textH + feather);
+                    const float cx = x + textW * 0.5f;
+                    const float tilt = std::clamp(textW * 0.18f, 1.8f, 4.5f) +
+                                       std::sin(context.liquidPhase * 3.2f) * 0.9f;
+                    liquidMask->SetStartPoint(D2D1::Point2F(cx - tilt, centerY - feather * 0.5f));
+                    liquidMask->SetEndPoint(D2D1::Point2F(cx + tilt, centerY + feather * 0.5f));
+                    const float maxBottom =
+                        std::min(bases[0] + textH + 2.0f, centerY + feather * 0.5f + std::abs(tilt) + 4.0f);
+                    const D2D1_RECT_F liquidBounds =
+                        D2D1::RectF(x - 1.0f, top - 1.0f, x + textW + 1.0f,
+                                    std::max(top, maxBottom));
+                    rt->PushLayer(D2D1::LayerParameters1(liquidBounds, nullptr,
+                                                         D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                                         D2D1::Matrix3x2F::Identity(), 1.0f,
+                                                         liquidMask),
+                                  liquidLayer_.Get());
+                    drawPlayed(bases[0], karaokeBrush);
+                    rt->PopLayer();
+                }
+            } else {
+                rt->PushAxisAlignedClip(D2D1::RectF(x, top, x + textW, bottom),
+                                        D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                drawPlayed(bases[0], karaokeBrush);
+                rt->PopAxisAlignedClip();
+            }
         }
     }
     drawOverlay(true);
@@ -622,27 +751,37 @@ void LyricTextRenderer::drawVerticalLyricParts(
     const LyricTextDrawContext& context, const std::vector<VerticalLyricPart>& parts, float blockH,
     float areaH, float railW, float y, float offset, ID2D1Brush* brush, ID2D1Brush* outline,
     ID2D1Brush* glow, ID2D1Brush* karaokeBrush, float karaokeProgress, float opacity,
-    bool singleCopy, float topExtend, float bottomExtend, bool constantEdgeFade, float slotY,
-    float railX, bool scrollUp) {
+    bool singleCopy, float topExtend, float bottomExtend, float slotY, float railX, bool scrollUp) {
     auto* rt = context.target;
     if (!rt || parts.empty() || blockH <= 0.0f || areaH <= 0.0f)
         return;
 
-    // 多段布局的两侧渐隐在整组内容上统一施加，避免每个分段各自渐隐；
+    // 多段布局的两侧渐隐在整组内容上统一施加，按实际溢出量动态展开；
     // 分段内部不再单独裁剪，裁剪由此处的图层/裁剪范围承担。
-    // 裁剪与渐隐锚定歌词槽（slotY），转场期间文字随动画移动但槽不动
     const float slotTop = slotY >= 0.0f ? slotY : y;
     const float direction = scrollUp ? -1.0f : 1.0f;
     const float signedOffset = offset * direction;
-    const VerticalEdgeFades fades = verticalEdgeFades(scrollUp || signedOffset < 0.0f, signedOffset, blockH, areaH,
-                                                      karaokeBrush != nullptr, constantEdgeFade);
-    const float topExt = fades.borrow && fades.borrowAtTop ? topExtend : 0.0f;
-    const float bottomExt = fades.borrow && !fades.borrowAtTop ? bottomExtend : 0.0f;
-    ID2D1LinearGradientBrush* borrowFade =
-        (topExt > 0.0f || bottomExt > 0.0f) && lyricRightFadeLayer_.Get()
-            ? verticalBorrowFadeBrush(context, fades.borrowAtTop ? slotTop : slotTop + areaH,
-                                      fades.borrowAtTop ? topExt : bottomExt, fades.borrowAtTop)
-            : nullptr;
+    const bool drawDualCopy = !singleCopy && !karaokeBrush && blockH > areaH;
+    const bool outAtTop = scrollUp || karaokeBrush != nullptr || signedOffset < 0.0f;
+    const float outOffset =
+        outAtTop ? std::max(0.0f, -signedOffset) : std::max(0.0f, signedOffset);
+    const VerticalEdgeFades fades = verticalEdgeFades(outAtTop, outOffset, blockH, areaH,
+                                                      drawDualCopy, topExtend, bottomExtend);
+    const float topExt = fades.inAtTop ? fades.borrowExtend : 0.0f;
+    const float bottomExt = !fades.inAtTop ? fades.borrowExtend : 0.0f;
+    ID2D1LinearGradientBrush* inFade = nullptr;
+    if (lyricRightFadeLayer_.Get()) {
+        if (fades.borrowExtend > 0.0f) {
+            const float edgeY = fades.inAtTop ? slotTop : slotTop + areaH;
+            const float endY = fades.inAtTop ? slotTop - topExt : slotTop + areaH + bottomExt;
+            inFade = verticalInFadeBrush(context, edgeY, endY);
+        } else if (fades.inBand > 0.0f) {
+            const float startY =
+                fades.inAtTop ? slotTop + fades.inBand : slotTop + areaH - fades.inBand;
+            const float endY = fades.inAtTop ? slotTop : slotTop + areaH;
+            inFade = verticalInFadeBrush(context, startY, endY);
+        }
+    }
     ID2D1LinearGradientBrush* outFade =
         fades.outBand > 0.0f && lyricEdgeFadeLayer_.Get()
             ? verticalOutFadeBrush(context, fades.outAtTop ? slotTop : slotTop + areaH,
@@ -652,9 +791,9 @@ void LyricTextRenderer::drawVerticalLyricParts(
     bool pushedBorrow = false;
     bool pushedOut = false;
     bool pushedClip = false;
-    if (borrowFade) {
+    if (inFade) {
         rt->PushLayer(D2D1::LayerParameters1(clip, nullptr, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
-                                             D2D1::Matrix3x2F::Identity(), 1.0f, borrowFade),
+                                             D2D1::Matrix3x2F::Identity(), 1.0f, inFade),
                       lyricRightFadeLayer_.Get());
         pushedBorrow = true;
     }
@@ -672,7 +811,7 @@ void LyricTextRenderer::drawVerticalLyricParts(
     const float progress = std::clamp(karaokeProgress, 0.0f, 1.0f);
     const float sungExtent = blockH * progress;
     const float loopH = blockH + kVerticalLyricGap;
-    const int copyCount = karaokeBrush || singleCopy || blockH <= areaH ? 1 : 2;
+    const int copyCount = drawDualCopy ? 2 : 1;
     const float base = y + signedOffset;
     const int effectLine = &parts == &(*context.resources).verticalLyricParts_ ? context.currentLine
                            : &parts == &(*context.resources).outgoingVerticalLyricParts_
@@ -694,7 +833,7 @@ void LyricTextRenderer::drawVerticalLyricParts(
             drawVerticalScrollingText(
                 context, part.layout.Get(), part.width, part.height, areaH, partX, partTop, 0.0f,
                 brush, outline, glow, partKaraoke, partProgress, opacity, LyricAlignment::Center,
-                true, part.rotated, 0.0f, 0.0f, false, true, -1.0f, effectLine, partOffset / blockH,
+                true, part.rotated, 0.0f, 0.0f, true, -1.0f, effectLine, partOffset / blockH,
                 part.height / blockH,
                 context.effectsMask == 0 ? 0.0f
                 : karaokeBrush           ? karaokeProgress
@@ -715,12 +854,16 @@ void LyricTextRenderer::drawVerticalLyricParts(
 void LyricTextRenderer::createDeviceResources(ID2D1DeviceContext* target) {
     target->CreateLayer(lyricEdgeFadeLayer_.ReleaseAndGetAddressOf());
     target->CreateLayer(lyricRightFadeLayer_.ReleaseAndGetAddressOf());
+    target->CreateLayer(liquidLayer_.ReleaseAndGetAddressOf());
 }
 void LyricTextRenderer::discardDeviceResources() {
     textEffectsCache_.clear();
     playedGradientBrush_.Reset();
+    playedGradientColorValid_ = false;
     lyricEdgeFadeBrush_.Reset();
     lyricRightFadeBrush_.Reset();
     lyricEdgeFadeLayer_.Reset();
     lyricRightFadeLayer_.Reset();
+    liquidMaskBrush_.Reset();
+    liquidLayer_.Reset();
 }

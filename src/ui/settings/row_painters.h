@@ -4,6 +4,7 @@
 #include "media/generic_smtc_filter.h"
 #include "ui/fluent_dialog_surface.h"
 #include "ui/settings/artwork.h"
+#include "ui/settings/cache_info.h"
 #include "ui/settings/ids.h"
 #include "ui/settings/plugin_info.h"
 #include "ui/settings/row.h"
@@ -44,6 +45,7 @@ struct RowPaintContext {
     int segmentMotionId = 0;
     float segmentPosition = 0.0f;
     std::span<const SettingsPluginInfo> plugins;
+    std::span<const SettingsCacheItem> cacheItems;
     std::span<const PlayerOpenRule> playerOpenRules;
     std::span<const SettingsPlaybackPriorityItem> playbackPriorities;
 };
@@ -71,6 +73,8 @@ void drawAppList(fluent::FluentDialogSurface::Painter& painter, const RowPaintCo
                  const Row& row);
 void drawPluginList(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
                     const Row& row);
+void drawCacheList(fluent::FluentDialogSurface::Painter& painter, const RowPaintContext& ctx,
+                   const Row& row);
 void drawInfo(fluent::FluentDialogSurface::Painter& painter, const Row& row);
 
 } // namespace settings_ui::row_painters

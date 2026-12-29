@@ -1,10 +1,14 @@
 #include "media/smtc_host_process.h"
 
+#include "diagnostics/crash_dump.h"
+#include "diagnostics/self_healing.h"
 #include "logging/runtime_logger.h"
+#include "util/text_encoding.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <string>
 #include <system_error>
 
@@ -100,6 +104,7 @@ bool SmtcHostProcess::send(smtc_ipc::Writer& message) {
         if (!accepting_)
             return false;
         if (queue_.size() >= kMaxQueuedCommands) {
+            commandOverflowCount_.fetch_add(1, std::memory_order_relaxed);
             if (!overflowLogged_) {
                 overflowLogged_ = true;
                 runtime_log::writef(L"[smtc-host] command queue full, dropping commands until "
@@ -111,6 +116,13 @@ bool SmtcHostProcess::send(smtc_ipc::Writer& message) {
     }
     queueCv_.notify_one();
     return true;
+}
+
+SmtcHostDiagnostics SmtcHostProcess::diagnostics() const {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    SmtcHostDiagnostics out = diag_;
+    out.commandOverflowCount = commandOverflowCount_.load(std::memory_order_relaxed);
+    return out;
 }
 
 void SmtcHostProcess::writeCommands(HANDLE pipe) {
@@ -225,6 +237,8 @@ bool SmtcHostProcess::launch() {
     {
         std::lock_guard<std::mutex> lock(stateMutex_);
         process_ = info.hProcess;
+        diag_.running = true;
+        diag_.pid = info.dwProcessId;
     }
     eventRead_ = eventRead;
     bool connected = false;
@@ -293,11 +307,15 @@ void SmtcHostProcess::run() {
             // 子进程已结束，写线程即使阻塞在写入上也已返回失败，可以等待它退出。
             disconnect();
             closeHandle(eventRead_);
+            const ULONGLONG uptimeMs = GetTickCount64() - launchedAt;
             {
                 std::lock_guard<std::mutex> lock(stateMutex_);
                 closeHandle(process_);
+                diag_.running = false;
+                diag_.pid = 0;
+                diag_.lastExitCode = exitCode;
+                diag_.lastUptimeMs = uptimeMs;
             }
-            const ULONGLONG uptimeMs = GetTickCount64() - launchedAt;
             if (stopping_) {
                 runtime_log::writef(L"[smtc-host] stopped exit-code=0x%08lX", exitCode);
                 break;
@@ -305,10 +323,42 @@ void SmtcHostProcess::run() {
             if (uptimeMs >= kStableRunMs)
                 restartDelayMs = kInitialRestartDelayMs;
             ++restarts;
+            {
+                std::lock_guard<std::mutex> lock(stateMutex_);
+                diag_.restartCount = restarts;
+            }
+            char detailBuf[160]{};
+            std::snprintf(detailBuf, sizeof(detailBuf),
+                          "exit=0x%08lX uptime=%llums restarts=%u retry_in=%lums%s", exitCode,
+                          static_cast<unsigned long long>(uptimeMs), restarts, restartDelayMs,
+                          protocolError ? " protocol_error=1" : "");
+            diagnostics::self_healing::record(diagnostics::HealingCategory::SmtcHostRestart,
+                                              diagnostics::HealingOutcome::Recovered,
+                                              "schedule_restart", detailBuf);
+            if (const auto cfgDir = diagnostics::crash_dump::installedConfigDir();
+                !cfgDir.empty()) {
+                if (const auto crashRec = diagnostics::consumeLastCrashRecord(
+                        diagnostics::crash_dump::smtcCrashRecordPath(cfgDir))) {
+                    const std::string crashSummary =
+                        diagnostics::formatCrashRecordSummary(*crashRec);
+                    diagnostics::self_healing::record(
+                        diagnostics::HealingCategory::NativeCrash,
+                        crashRec->dumpWritten ? diagnostics::HealingOutcome::Degraded
+                                              : diagnostics::HealingOutcome::Failed,
+                        "smtc_host_native_crash", crashSummary);
+                    diagnostics::crash_dump::pruneDumps(
+                        diagnostics::crash_dump::crashesDirectory(cfgDir));
+                    runtime_log::writef(L"[crash] smtc-host native crash detected %s",
+                                        text_encoding::toWide(crashSummary).c_str());
+                }
+            }
             runtime_log::writef(
                 L"[smtc-host] exited code=0x%08lX uptime=%llums restarts=%u restart-in=%lums",
                 exitCode, static_cast<unsigned long long>(uptimeMs), restarts, restartDelayMs);
         } else {
+            diagnostics::self_healing::record(diagnostics::HealingCategory::SmtcHostRestart,
+                                              diagnostics::HealingOutcome::Failed, "launch_retry",
+                                              "retry_in=" + std::to_string(restartDelayMs) + "ms");
             runtime_log::writef(L"[smtc-host] launch retry-in=%lums", restartDelayMs);
         }
         if (WaitForSingleObject(stopEvent_, restartDelayMs) == WAIT_OBJECT_0)

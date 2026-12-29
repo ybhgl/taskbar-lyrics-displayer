@@ -1,6 +1,7 @@
 #include "graphics/composition_renderer.h"
 #include "graphics/text_rendering.h"
 
+#include "diagnostics/self_healing.h"
 #include "logging/runtime_logger.h"
 #include "logging/ui_timing.h"
 
@@ -14,6 +15,7 @@
 #include <cstring>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <utility>
 
 namespace {
@@ -22,6 +24,71 @@ std::atomic<unsigned> liveSharedDeviceWrappers{0};
 // 进程级后端偏好与代次：最低位为后端，其余位为代次，保证读取时二者一致。
 constexpr uint64_t kBackendBit = 1;
 std::atomic<uint64_t> backendState{static_cast<uint64_t>(RenderBackend::Hardware)};
+
+struct RenderDiagState {
+    std::mutex mutex;
+    uint64_t totalDevicesCreated = 0;
+    uint64_t totalDeviceLost = 0;
+    uint64_t totalCreateFailures = 0;
+    uint64_t throttleCount = 0;
+    HRESULT lastDeviceLostHr = S_OK;
+    HRESULT lastCreateFailHr = S_OK;
+    std::wstring adapterDescription;
+    uint32_t adapterVendorId = 0;
+    uint32_t adapterDeviceId = 0;
+    uint64_t adapterDedicatedVideoMemoryMB = 0;
+    std::wstring adapterDriverVersion;
+};
+
+RenderDiagState& renderDiagState() {
+    static RenderDiagState state;
+    return state;
+}
+
+void recordAdapterInfo(IDXGIDevice* dxgiDevice) {
+    if (!dxgiDevice)
+        return;
+    IDXGIAdapter* adapter = nullptr;
+    if (FAILED(dxgiDevice->GetAdapter(&adapter)) || !adapter)
+        return;
+    IDXGIAdapter1* adapter1 = nullptr;
+    DXGI_ADAPTER_DESC1 desc{};
+    bool hasDesc = false;
+    if (SUCCEEDED(adapter->QueryInterface(__uuidof(IDXGIAdapter1),
+                                          reinterpret_cast<void**>(&adapter1))) &&
+        adapter1) {
+        hasDesc = SUCCEEDED(adapter1->GetDesc1(&desc));
+        adapter1->Release();
+    }
+    LARGE_INTEGER umdVersion{};
+    std::wstring driverText;
+    if (SUCCEEDED(adapter->CheckInterfaceSupport(__uuidof(IDXGIDevice), &umdVersion))) {
+        const uint64_t v = static_cast<uint64_t>(umdVersion.QuadPart);
+        wchar_t buf[64]{};
+        swprintf_s(buf, L"%u.%u.%u.%u", static_cast<unsigned>((v >> 48) & 0xFFFFu),
+                   static_cast<unsigned>((v >> 32) & 0xFFFFu),
+                   static_cast<unsigned>((v >> 16) & 0xFFFFu),
+                   static_cast<unsigned>(v & 0xFFFFu));
+        driverText = buf;
+    }
+    adapter->Release();
+    if (!hasDesc)
+        return;
+    auto& state = renderDiagState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    state.adapterDescription = desc.Description;
+    state.adapterVendorId = desc.VendorId;
+    state.adapterDeviceId = desc.DeviceId;
+    state.adapterDedicatedVideoMemoryMB =
+        static_cast<uint64_t>(desc.DedicatedVideoMemory) / (1024ull * 1024ull);
+    state.adapterDriverVersion = std::move(driverText);
+}
+
+std::string formatHrHex(HRESULT hr) {
+    char buf[16]{};
+    std::snprintf(buf, sizeof(buf), "0x%08X", static_cast<unsigned>(hr));
+    return buf;
+}
 } // namespace
 
 namespace render_backend {
@@ -37,6 +104,28 @@ void setPreferred(RenderBackend backend) {
 Selection current() {
     const uint64_t state = backendState.load(std::memory_order_relaxed);
     return {static_cast<RenderBackend>(state & kBackendBit), state >> 1};
+}
+
+Diagnostics diagnostics() {
+    const Selection sel = current();
+    Diagnostics out;
+    out.preferredBackend = sel.backend;
+    out.backendGeneration = sel.generation;
+    out.liveSharedDevices = liveSharedDeviceWrappers.load(std::memory_order_relaxed);
+    auto& state = renderDiagState();
+    std::lock_guard<std::mutex> lock(state.mutex);
+    out.totalDevicesCreated = state.totalDevicesCreated;
+    out.totalDeviceLost = state.totalDeviceLost;
+    out.totalCreateFailures = state.totalCreateFailures;
+    out.throttleCount = state.throttleCount;
+    out.lastDeviceLostHr = state.lastDeviceLostHr;
+    out.lastCreateFailHr = state.lastCreateFailHr;
+    out.adapterDescription = state.adapterDescription;
+    out.adapterVendorId = state.adapterVendorId;
+    out.adapterDeviceId = state.adapterDeviceId;
+    out.adapterDedicatedVideoMemoryMB = state.adapterDedicatedVideoMemoryMB;
+    out.adapterDriverVersion = state.adapterDriverVersion;
+    return out;
 }
 } // namespace render_backend
 
@@ -74,6 +163,21 @@ struct CompositionSharedDevice {
         if (id != 0) {
             const unsigned remaining =
                 liveSharedDeviceWrappers.fetch_sub(1, std::memory_order_relaxed) - 1;
+            if (!healthy) {
+                auto& state = renderDiagState();
+                {
+                    std::lock_guard<std::mutex> lock(state.mutex);
+                    ++state.totalDeviceLost;
+                    if (FAILED(removed))
+                        state.lastDeviceLostHr = removed;
+                }
+                diagnostics::self_healing::record(
+                    diagnostics::HealingCategory::D3dDeviceLost,
+                    diagnostics::HealingOutcome::Recovered, "device_retired_unhealthy",
+                    "backend=" +
+                        std::string(backend == RenderBackend::Software ? "software" : "hardware") +
+                        " removed=" + formatHrHex(removed));
+            }
             // wrappers 只统计本程序共享持有者；Release 的返回值仅用于诊断，
             // 不把它当作驱动资源或工作线程已经同步销毁的保证。
             runtime_log::writef(
@@ -118,6 +222,15 @@ std::shared_ptr<CompositionSharedDevice> acquireSharedDevice() {
         now - lastAttempt < kDeviceRecreateInterval) {
         if (!throttleLogged) {
             throttleLogged = true;
+            {
+                auto& state = renderDiagState();
+                std::lock_guard<std::mutex> lock(state.mutex);
+                ++state.throttleCount;
+            }
+            diagnostics::self_healing::record(
+                diagnostics::HealingCategory::D3dDeviceLost,
+                diagnostics::HealingOutcome::Degraded, "recreate_throttled",
+                "retry_after=" + std::to_string(kDeviceRecreateInterval.count()) + "s");
             runtime_log::writef(L"[dcomp] device recreate throttled, retry after %ds",
                                 static_cast<int>(kDeviceRecreateInterval.count()));
         }
@@ -143,6 +256,18 @@ std::shared_ptr<CompositionSharedDevice> acquireSharedDevice() {
     if (SUCCEEDED(hr))
         hr = shared->d3d->QueryInterface(&shared->dxgi);
     if (FAILED(hr)) {
+        {
+            auto& state = renderDiagState();
+            std::lock_guard<std::mutex> lock(state.mutex);
+            ++state.totalCreateFailures;
+            state.lastCreateFailHr = hr;
+        }
+        diagnostics::self_healing::record(
+            diagnostics::HealingCategory::D3dDeviceLost,
+            diagnostics::HealingOutcome::Failed, "device_create_failed",
+            "backend=" +
+                std::string(driverType == D3D_DRIVER_TYPE_WARP ? "software" : "hardware") +
+                " hr=" + formatHrHex(hr));
         runtime_log::writef(L"[dcomp] shared device create failed backend=%s hr=0x%08X",
                             driverType == D3D_DRIVER_TYPE_WARP ? L"software" : L"hardware",
                             static_cast<unsigned>(hr));
@@ -153,6 +278,12 @@ std::shared_ptr<CompositionSharedDevice> acquireSharedDevice() {
     shared->releasedNormally = releasedNormally;
     shared->id = nextSharedDeviceId.fetch_add(1, std::memory_order_relaxed) + 1;
     const unsigned live = liveSharedDeviceWrappers.fetch_add(1, std::memory_order_relaxed) + 1;
+    {
+        auto& state = renderDiagState();
+        std::lock_guard<std::mutex> lock(state.mutex);
+        ++state.totalDevicesCreated;
+    }
+    recordAdapterInfo(shared->dxgi);
     runtime_log::writef(L"[dcomp] thread device created thread=%lu id=%llu backend=%s wrappers=%u",
                         GetCurrentThreadId(), static_cast<unsigned long long>(shared->id),
                         shared->backend == RenderBackend::Software ? L"software" : L"hardware", live);
@@ -211,8 +342,8 @@ HRESULT addEaseOutCubic(IDCompositionAnimation* animation, double duration, floa
 
 } // namespace
 
-CompositionRenderer::CompositionRenderer(bool contentAboveChildren)
-    : contentAboveChildren_(contentAboveChildren) {}
+CompositionRenderer::CompositionRenderer(bool contentAboveChildren, bool surfaceStaging)
+    : contentAboveChildren_(contentAboveChildren), surfaceStaging_(surfaceStaging) {}
 
 CompositionRenderer::~CompositionRenderer() {
     releaseAll();
@@ -456,6 +587,7 @@ void CompositionRenderer::syncTextRendering(HMONITOR monitor) {
 }
 
 void CompositionRenderer::prepareSurfaceContext(ID2D1DeviceContext* dc) const {
+    dc->SetUnitMode(D2D1_UNIT_MODE_DIPS);
     dc->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
     graphics::inheritTextRendering(dc_, dc);
 }
@@ -563,6 +695,46 @@ ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, 
         if (update.right <= update.left || update.bottom <= update.top)
             return nullptr;
     }
+    if (surfaceStaging_ && !updateRect) {
+        if (!dc_)
+            return nullptr;
+        if (!surfaceStagingBmp_ || surfaceStagingWidth_ != width ||
+            surfaceStagingHeight_ != height || surfaceStagingDpi_ != dpi_) {
+            dc_->SetTarget(nullptr);
+            if (surfaceStagingBmp_) {
+                surfaceStagingBmp_->Release();
+                surfaceStagingBmp_ = nullptr;
+            }
+            surfaceStagingWidth_ = 0;
+            surfaceStagingHeight_ = 0;
+            surfaceStagingDpi_ = 0;
+            const auto props = D2D1::BitmapProperties1(
+                D2D1_BITMAP_OPTIONS_TARGET,
+                D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
+                static_cast<float>(dpi_), static_cast<float>(dpi_));
+            const HRESULT bmpHr = dc_->CreateBitmap(
+                D2D1::SizeU(static_cast<UINT>(width), static_cast<UINT>(height)), nullptr, 0,
+                &props, &surfaceStagingBmp_);
+            if (FAILED(bmpHr) || !surfaceStagingBmp_) {
+                runtime_log::writef(L"[dcomp] surface staging bitmap create failed: 0x%08X",
+                                    static_cast<unsigned>(bmpHr));
+                discard();
+                return nullptr;
+            }
+            surfaceStagingWidth_ = width;
+            surfaceStagingHeight_ = height;
+            surfaceStagingDpi_ = dpi_;
+        }
+        dc_->SetTarget(surfaceStagingBmp_);
+        dc_->SetUnitMode(D2D1_UNIT_MODE_DIPS);
+        dc_->SetDpi(static_cast<float>(dpi_), static_cast<float>(dpi_));
+        dc_->BeginDraw();
+        dc_->SetTransform(D2D1::Matrix3x2F::Identity());
+        dc_->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        surfaceClipPushed_ = false;
+        surfaceDrawStaged_ = true;
+        return dc_;
+    }
     POINT offset{};
     ID2D1DeviceContext* dc = nullptr;
     const HRESULT hr = surface_->BeginDraw(updateRect ? &update : nullptr,
@@ -592,6 +764,7 @@ ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, 
                                                        (offset.y - update.top) / scale));
     }
     surfaceClipPushed_ = false;
+    surfaceDrawStaged_ = false;
     if (updateRect) {
         dc->PushAxisAlignedClip(D2D1::RectF(update.left / scale, update.top / scale,
                                             update.right / scale, update.bottom / scale),
@@ -605,6 +778,43 @@ ID2D1DeviceContext* CompositionRenderer::beginSurfaceDraw(HWND hwnd, int width, 
 bool CompositionRenderer::endSurfaceDraw(ID2D1DeviceContext* dc) {
     if (!dc)
         return false;
+    if (std::exchange(surfaceDrawStaged_, false)) {
+        const HRESULT drawHr = dc->EndDraw();
+        dc->SetTarget(nullptr);
+        if (FAILED(drawHr) || !surface_ || !surfaceStagingBmp_) {
+            discard();
+            return false;
+        }
+        POINT offset{};
+        ID2D1DeviceContext* surfaceDc = nullptr;
+        const HRESULT beginHr = surface_->BeginDraw(
+            nullptr, __uuidof(ID2D1DeviceContext), reinterpret_cast<void**>(&surfaceDc), &offset);
+        if (FAILED(beginHr) || !surfaceDc) {
+            if (surfaceDc)
+                surfaceDc->Release();
+            runtime_log::writef(L"[dcomp] surface staging BeginDraw failed: 0x%08X",
+                                static_cast<unsigned>(beginHr));
+            discard();
+            return false;
+        }
+        surfaceDc->SetUnitMode(D2D1_UNIT_MODE_PIXELS);
+        surfaceDc->SetTransform(D2D1::Matrix3x2F::Identity());
+        surfaceDc->Clear(D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.0f));
+        const D2D1_RECT_F dest = D2D1::RectF(
+            static_cast<float>(offset.x), static_cast<float>(offset.y),
+            static_cast<float>(offset.x + width_), static_cast<float>(offset.y + height_));
+        surfaceDc->DrawBitmap(surfaceStagingBmp_, &dest, 1.0f,
+                              D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR);
+        // 还原单位模式，避免 DirectComposition 内部复用上下文时影响其他表面绘制。
+        surfaceDc->SetUnitMode(D2D1_UNIT_MODE_DIPS);
+        const HRESULT endHr = surface_->EndDraw();
+        surfaceDc->Release();
+        if (FAILED(endHr)) {
+            discard();
+            return false;
+        }
+        return visual_ && SUCCEEDED(visual_->SetContent(surface_));
+    }
     if (std::exchange(surfaceClipPushed_, false))
         dc->PopAxisAlignedClip();
     const HRESULT hr = surface_ ? surface_->EndDraw() : E_UNEXPECTED;
@@ -1917,6 +2127,11 @@ void CompositionRenderer::releaseWindowResources() {
     release(target_);
     release(swapchain_);
     release(surface_);
+    release(surfaceStagingBmp_);
+    surfaceStagingWidth_ = 0;
+    surfaceStagingHeight_ = 0;
+    surfaceStagingDpi_ = 0;
+    surfaceDrawStaged_ = false;
     hwnd_ = nullptr;
     width_ = 0;
     height_ = 0;

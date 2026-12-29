@@ -16,6 +16,7 @@
 #include "ui/idle_app_name_dialog.h"
 #include "ui/onboarding_dialog.h"
 #include "ui/settings_dialog.h"
+#include "ui/settings/cache_info.h"
 #include "ui/song_toast.h"
 #include "ui/battery_alert_dialog.h"
 #include "ui/battery_poll_dialog.h"
@@ -44,6 +45,7 @@
 #include "idle/idle_controller.h"
 #include "app/messages.h"
 #include "app/presentation_model.h"
+#include "util/background_threads.h"
 #include "util/cache_cleanup.h"
 
 #include <windows.h>
@@ -55,7 +57,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
-#include <timeapi.h>
+#include <wtsapi32.h>
 
 #include <nlohmann/json.hpp>
 
@@ -74,6 +76,7 @@
 #include <cmath>
 #include <ctime>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <system_error>
@@ -102,6 +105,9 @@ constexpr UINT_PTR kTimerTaskbarMissingMonitorCheck = 11;
 constexpr UINT_PTR kTimerAutoUpdateCheck = 12;
 // 卸载酷狗进度插件时等待插件进程结束后再删除文件，按固定间隔重试。
 constexpr UINT_PTR kTimerKugouPluginRemove = 13;
+// 启动完成后延后执行一次全量缓存 LRU 巡检，避开冷启动高峰。
+constexpr UINT_PTR kTimerCacheStartupEvict = 14;
+constexpr UINT kCacheStartupEvictDelayMs = 20 * 1000;
 constexpr UINT kTaskbarAutoRestoreMs = 1000;
 constexpr UINT kTaskbarDisplayRebuildRetryMs = 500;
 constexpr int kTaskbarDisplayRebuildMaxRetries = 6;
@@ -231,16 +237,13 @@ struct AiModelListPayload {
     AiModelListResult result;
 };
 
-// 设置页「清除缓存」可选的内容，顺序即菜单顺序。
-enum class CacheKind { OnlineLyrics, AiSecondary, AiTrackMatch, RuntimeLogs, IdleData, ManualLyrics };
-inline constexpr int kCacheKindCount = 6;
-
 struct CacheUsagePayload {
     uint64_t revision = 0;
-    std::array<cache_cleanup::Usage, kCacheKindCount> usage{};
+    std::array<cache_cleanup::Usage, kCacheCategoryCount> usage{};
 };
 
 struct CacheCleanupPayload {
+    std::optional<CacheCategory> singleCategory;
     cache_cleanup::RemovalResult files;
     size_t onlineLyrics = 0;
     bool idleData = false;
@@ -249,6 +252,28 @@ struct CacheCleanupPayload {
 // 后台电池轮询结果投递到主线程：按值复制全部已连接电池样本。
 struct BatteryStatusPayload {
     std::vector<system_monitor::BatteryDeviceSample> batteries;
+};
+
+struct CacheEvictPayload {
+    uint64_t removedFiles = 0;
+    uint64_t removedBytes = 0;
+    uint64_t removedTempFiles = 0;
+    uint64_t skippedFiles = 0;
+    bool anyBucketChanged = false;
+};
+
+struct DiagnosticExportPathPayload {
+    std::wstring path;
+    bool includeCrashDumps = false;
+};
+
+struct DiagnosticExportFinishedPayload {
+    bool ok = false;
+    std::wstring outputPath;
+    uint64_t bytesWritten = 0;
+    size_t includedLogCount = 0;
+    size_t includedDumpCount = 0;
+    std::wstring error;
 };
 
 class App {
@@ -358,8 +383,9 @@ private:
     std::vector<std::wstring> dockQuickAppActions_;
     UINT taskbarCreatedMsg_ =
         0; // Explorer 重启广播（只有顶层窗口收得到，托盘窗口不能用 HWND_MESSAGE）
-    // 主线程写入；卡死看门狗线程读取以区分退出过程中的卡死。
+    // 主线程写入；卡死看门狗线程读取以区分退出过程中的卡死与阻塞阶段。
     std::atomic<bool> shutdownRequested_{false};
+    std::atomic<const wchar_t*> shutdownStage_{L"none"};
     // 由显示线程卡死自动重启拉起时置位，启动后只读，供看门狗判定短时间内重复卡死。
     bool startedAfterUiHang_ = false;
     ULONGLONG startedTickMs_ = 0;
@@ -378,18 +404,34 @@ private:
     uint64_t aiModelListRevision_ = 0;
     std::wstring aiModelStatus_;
     POINT aiModelMenuPoint_{};
+    AiFeature aiModelPickerTarget_ = AiFeature::Default;
+    std::wstring aiModelListRequestBaseUrl_;
+    std::wstring aiModelListCachedBaseUrl_;
+    std::vector<AiModelInfo> aiModelListCache_;
 
-    // 清除缓存：勾选项只在本次菜单内有效；占用统计按版本接收；清除结果仅本次运行显示。
-    std::array<bool, kCacheKindCount> cacheCleanupSelection_{};
-    uint64_t cacheCleanupMenuSerial_ = 0;
+    // 缓存治理与清理：占用统计按版本接收；清除与自动淘汰由后台串行执行，互不并发删盘。
+    struct CacheWriteTracker {
+        std::mutex mutex;
+        std::array<uint64_t, kCacheCategoryCount> filesSinceEvict{};
+        std::array<uint64_t, kCacheCategoryCount> bytesSinceEvict{};
+        std::array<ULONGLONG, kCacheCategoryCount> lastTriggerTick{};
+        std::array<std::wstring, kCacheCategoryCount> normalizedDirs;
+    };
+    std::shared_ptr<CacheWriteTracker> cacheWriteTracker_ =
+        std::make_shared<CacheWriteTracker>();
     uint64_t cacheUsageRevision_ = 0;
     bool cacheUsageReady_ = false;
-    std::array<cache_cleanup::Usage, kCacheKindCount> cacheUsage_{};
+    bool cacheUsageLoading_ = false;
+    std::array<cache_cleanup::Usage, kCacheCategoryCount> cacheUsage_{};
     bool cacheCleanupRunning_ = false;
+    std::optional<CacheCategory> cacheCleanupTarget_;
     std::wstring cacheCleanupStatus_;
+    bool cacheEvictRunning_ = false;
+    std::array<bool, kCacheCategoryCount> cacheEvictPending_{};
     std::atomic<bool> cacheTasksStopping_{false};
     std::thread cacheUsageThread_;
     std::thread cacheCleanupThread_;
+    std::thread cacheEvictThread_;
 
     // 酷狗进度插件：随安装包附带在程序目录，安装时复制到用户配置目录。是否附带、
     // 是否已安装以插件文件为准，启动及安装、卸载后重新读取；运行状态由 SMTC 子进程回报，
@@ -428,6 +470,17 @@ private:
     // 当天所在法定节假日，由 syncLyricEggFestival 唯一写入，用于歌词彩蛋外观；不保存。
     LyricEggFestival lyricEggFestival_ = LyricEggFestival::None;
     bool fullscreenRenderModeActive_ = false;
+    // 运行期系统电源与会话状态（不持久化）：锁屏、断开、息屏或系统睡眠时挂起调度与频谱捕获，
+    // 开启 Windows 节电模式时仅在运行期降帧并暂停动态背景，解除后自动还原偏好。
+    HPOWERNOTIFY displayStatePowerNotify_ = nullptr;
+    HPOWERNOTIFY powerSavingNotify_ = nullptr;
+    bool sessionNotificationRegistered_ = false;
+    bool sessionLocked_ = false;
+    bool sessionDisconnected_ = false;
+    bool monitorOff_ = false;
+    bool systemSuspended_ = false;
+    bool displaySuspended_ = false;
+    bool powerSavingActive_ = false;
     std::pair<HWND, HMONITOR> lastFullscreenDiagnosticCandidate_{};
     bool taskbarVertical_ = false; // 当前任务栏是否为左右侧的竖向布局
     bool taskbarCompact_ = false;
@@ -460,9 +513,14 @@ private:
     int updatePromptFocusedId_ = kUpdatePromptAbout;
     bool updatePromptFocusVisible_ = false;
     std::wstring settingsPath_;
+    std::wstring recoveryRecordPath_;
+    std::wstring crashesDir_;
     bool qqLocalLyricsPickerOpen_ = false;
     bool customLocalLyricsPickerOpen_ = false;
     bool logDirectoryPickerOpen_ = false;
+    bool diagnosticSavePickerOpen_ = false;
+    bool diagnosticExporting_ = false;
+    BackgroundThreads diagnosticExportThreads_;
     // 可在设置中增删的播放器规则列表，共用同一套添加菜单和 EXE 选择流程。
     // OpenProgram 为点击封面时的打开方式列表，选好播放器后还需选择要运行的程序。
     enum class PlayerRuleList { CustomLocalLyrics, AiTrackMatchFirst, OpenProgram };
@@ -527,6 +585,11 @@ private:
         bool horizontalInline = false;
         bool alignmentEditable = false;
         bool songInfoEditable = false;           // 透明歌词条以外显示封面与歌曲信息
+        bool songInfoPositionEditable = false;   // 非悬浮模式可选择歌曲信息位置
+        bool songInfoAlignmentEditable = false;  // 横排且显示歌曲信息时可调整对齐
+        bool pauseContentEditable = false;       // 内嵌模式可在暂停时隐藏内容
+        // 歌曲信息位于歌词上方：双行歌词、翻译与罗马音、星尘跟唱暂停，偏好保留
+        bool songInfoAbove = false;
         bool doubleLineEditable = false;         // 横排、非歌词面板且不是小任务栏
         bool idleQuoteAlignmentEditable = false; // 横排、非透明歌词条与歌词面板
         bool easterEggsAvailable = false;        // 横排、非小任务栏、非胶囊与歌词面板
@@ -572,9 +635,21 @@ private:
     // 设置项统一直接生效入口：右键菜单与设置页共用同一套应用逻辑
     void applySongInfoVisible(bool on);
 
+    void applySongInfoContent(int content);
+
+    void applySongInfoPosition(int position);
+
+    void applySongInfoAlignment(int alignment);
+
     void applyAlbumCoverVisible(bool on);
 
     void applyPlatformIconVisible(bool on);
+
+    void applyPauseHideLyrics(bool on);
+
+    void applyPauseHideCover(bool on);
+
+    void applyPauseHideSongInfo(bool on);
 
     void applyCoverEffect(AlbumCoverEffect effect);
 
@@ -656,6 +731,8 @@ private:
     void applyFloatingPanelArrangement(int arrangement);
     void applyFloatingPanelControls(bool on);
     void applyFloatingPanelFanCurvature(int percent);
+    void applyFloatingPanelDepthBlur(bool on);
+    void applyFloatingPanelDepthBlurStrength(int percent);
     // 按当前配置显示器的任务栏方向写入内嵌宽度或高度百分比；拖动期间合并保存。
     void applyEmbeddedLength(int percent);
     void applyFloatingBackgroundOpacity(int percent);
@@ -700,7 +777,7 @@ private:
 
     void applyDockResourceSmallFont(bool on);
 
-    void applyDockResourceHideLabels(bool on);
+    void applyDockResourceLabelStyle(int style);
 
     void applyDockResourcePlacement(int placement);
 
@@ -769,6 +846,7 @@ private:
     void applyTaskbarContextMenu(bool on);
 
     void applyPetVisible(bool on);
+    void applyPetEmbeddedVisible(bool on);
 
     void applyHoverControlStyle(int style);
 
@@ -816,6 +894,7 @@ private:
                             const system_monitor::BatteryDeviceSample& sample);
     std::wstring batteryAlertSummary() const;
     std::vector<BatteryAlertDialogDevice> batteryAlertDialogDevices() const;
+    void applySongToastInteractive(bool interactive);
 
     // 前台窗口覆盖整块显示器（无边框全屏和独占全屏都命中）时视为全屏应用；
     // 桌面、任务栏等外壳窗口不算。
@@ -861,22 +940,43 @@ private:
     void applyAiTrackMatchEnabled(bool on);
     void applyAiSyllableTimingEnabled(bool on);
     void applyAiEasterEggsEnabled(bool on);
+    void applyAiPetChoreographyEnabled(bool on);
+    void applyAiPetRemarksEnabled(bool on);
+    void applyPetRemarkTone(int tone);
+    void applyPetRemarkFrequency(int frequency);
     // 返回含 API Key 的识别配置；未开启、未配置或读取凭据失败时返回空。
     // identifyFirst 为 true 时仅对前置识别列表中的播放器返回配置。
     std::optional<AiTrackMatchOptions> aiTrackMatchOptions(const SmtcSnapshot& snap,
                                                            bool identifyFirst);
+    std::wstring onlineLyricsCacheDir() const;
+    std::wstring coverCacheDir() const;
     std::wstring aiSecondaryCacheDir() const;
     std::wstring aiTrackMatchCacheDir() const;
     std::wstring aiSyllableTimingCacheDir() const;
     std::wstring aiEasterEggsCacheDir() const;
-    std::vector<cache_cleanup::FileRule> cacheFileRules(CacheKind kind);
-    void showCacheCleanupMenu();
-    std::vector<fluent::FluentMenuItem> cacheCleanupMenuItems() const;
-    void onCacheCleanupMenuCommand(int id);
+    std::wstring aiPetChoreographyCacheDir() const;
+    std::wstring aiPetRemarksCacheDir() const;
+    std::vector<cache_cleanup::FileRule> cacheFileRules(CacheCategory category) const;
+    cache_cleanup::LruPolicy cacheLruPolicy(CacheCategory category) const;
+    void initializeCacheGovernance();
+    void onCacheStartupEvictTimer();
+    void scheduleCacheEviction(CacheCategory category);
+    void scheduleCacheEvictionAll();
+    void scheduleCacheEvictionForGroup(bool mediaGroup, bool aiGroup);
+    void runPendingCacheEviction();
+    void onCacheEvictReady(std::unique_ptr<CacheEvictPayload> payload);
     void requestCacheUsage();
     void onCacheUsageReady(std::unique_ptr<CacheUsagePayload> payload);
-    void confirmCacheCleanup();
+    void clearCacheCategory(CacheCategory category);
+    void clearAllRenewableCaches();
+    void executeCacheCleanup(const std::array<bool, kCacheCategoryCount>& selection,
+                             std::optional<CacheCategory> singleCategory);
     void onCacheCleanupReady(std::unique_ptr<CacheCleanupPayload> payload);
+    void applyMediaCacheLimit(int optionIndex);
+    void applyAiCacheLimit(int optionIndex);
+    std::vector<SettingsCacheItem> buildSettingsCacheItems() const;
+    std::wstring cacheOverviewSummary() const;
+    bool hasAnyRenewableCacheData() const;
     void showAiTranslationStyleMenu();
     std::vector<fluent::FluentMenuItem> aiTranslationStyleMenuItems(int idBase) const;
     bool aiServiceConfigured() const;
@@ -896,6 +996,8 @@ private:
     bool alwaysAiTranslationApplies() const;
     // 当前歌曲该类辅助歌词应使用的版本：本首歌的选择优先，其次「始终使用 AI 翻译」，其余为接口内容。
     SecondaryVersion effectiveSecondaryVersion(AiSecondaryKind kind) const;
+    // 按功能解析生效的 AI 服务配置（含 API Key）；未配置或凭据读取失败时返回 false。
+    bool resolveAiServiceConfig(AiFeature feature, AiServiceConfig& out);
     // 让显示内容与 effectiveSecondaryVersion 一致：改回接口内容，或为正在显示的一类请求 AI 结果。
     void syncAiSecondary(bool userInitiated = false);
     // 模拟逐字与 AI 音节估算均开启且服务可用时为当前歌词请求估算，否则撤下已应用的结果。
@@ -903,13 +1005,21 @@ private:
     // AI 歌词彩蛋开启、服务可用、存在可显示彩蛋的活跃宿主且当前歌词有逐字或模拟逐字时间轴时请求判定；
     // 功能关闭或服务不可用时撤下已应用的结果。
     bool anyHostDisplaysLyricEasterEggs() const;
-    void syncAiEasterEggs();
+    // 伴听宠物与 AI 宠物编排开启、服务可用且存在会显示宠物的宿主（沉浸模式，或开启内嵌宠物的
+    // 横向标准任务栏）时，在歌词加载结束后请求编排；功能关闭或服务不可用时撤下已接收的结果。
+    bool anyHostShowsPet() const;
+    // 统一协调歌词彩蛋、宠物编排与宠物评论：清理已停用项，并将未尝试项按生效模型合并提交。
+    void syncAiSongAnalysis();
+    PetRemarkContext petRemarkContext() const;
     // 菜单中选择版本：「始终」生效时 AI 翻译版本写入设置，其余记为本首歌的选择；同时显示该类。
     void chooseSecondaryVersion(AiSecondaryKind kind, const SecondaryVersion& version);
     std::optional<fluent::FluentMenuItem> secondaryLyricMenuItem() const;
     std::wstring aiSecondaryStatusText() const;
     void editAiServiceField(int field);
-    void fetchAiModels();
+    void pickAiModel(AiFeature target);
+    void fetchAiModels(AiFeature target, bool forceRefresh = false);
+    void showAiModelMenu(AiFeature target);
+    void applyAiModel(AiFeature target, const std::wstring& model);
     void onAiModelListReady(std::unique_ptr<AiModelListPayload> payload);
     void resetAiServiceStatus();
     // 已打开的手动搜索窗口按当前 AI 开关与服务配置撤下预览、作废在途请求。
@@ -1110,6 +1220,11 @@ private:
     void launchIdleApp(const std::wstring& path);
     void onMenuCommand(int cmd, const wchar_t* source);
     void showRuntimeLog();
+    void exportDiagnosticBundle(bool includeCrashDumps = false);
+    void onDiagnosticExportPathReady(std::unique_ptr<DiagnosticExportPathPayload> payload);
+    void onDiagnosticExportFinished(std::unique_ptr<DiagnosticExportFinishedPayload> payload);
+    void syncDiagnosticExportBusy();
+    void syncCrashDumpSummary();
     void initializeRuntimeLogger();
     void setLogDirectory(const std::wstring& path);
     void setLogRetentionDays(int days);
@@ -1177,6 +1292,12 @@ private:
     void loadSettings();
     void saveSettings();
     void showSettingsError(const wchar_t* operation, const std::wstring& message);
+    void registerPowerAndSessionNotifications(HWND hwnd);
+    void unregisterPowerAndSessionNotifications(HWND hwnd);
+    void handlePowerBroadcast(WPARAM wp, LPARAM lp);
+    void handleSessionChange(WPARAM wp);
+    void syncDisplaySuspensionState(const wchar_t* reason);
+    void applyPowerSavingState(bool active, const wchar_t* reason);
     static LRESULT CALLBACK trayWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK appMessageWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);
     static LRESULT CALLBACK updatePromptWndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp);

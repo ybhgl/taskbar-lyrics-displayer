@@ -12,8 +12,9 @@ enum class LyricEffect {
     LongNoteGlow,
     Spotlight,
     PopIn,
+    LiquidFill,
 };
-constexpr int kLyricEffectCount = 9;
+constexpr int kLyricEffectCount = 10;
 constexpr uint32_t lyricEffectBit(LyricEffect effect) {
     return 1u << static_cast<unsigned>(effect);
 }

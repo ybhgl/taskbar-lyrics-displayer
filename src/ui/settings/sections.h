@@ -57,6 +57,8 @@ public:
     void updateFloatingCardRowsEnabled();
     // 「封面与背景」页：封面、歌曲信息、进度背景、任务栏内容背景与动态背景的可用态。
     void updateCoverBackgroundRowsEnabled();
+    // 「显示」页：伴听宠物的内嵌模式子开关只在总开关开启时可用。
+    void updatePetRowsEnabled();
     void updateBackgroundAdjustmentPresentation();
     void updateImmersiveRowsEnabled();
     void updateMediaControlRowsEnabled();

@@ -21,9 +21,9 @@ public:
     enum class Phase { Idle, Pending, Running };
     enum class Decision { Reset, Queued, Rebuild };
     Decision request(int previous, int next, int64_t position, uint64_t revision, bool animate,
-                     bool fromPrelude = false) {
-        // 前奏文案不是歌词行，但已具有可离场的布局；只接受显式声明的 -1 → 0。
-        const bool preludeToFirstLine = fromPrelude && previous == -1 && next == 0;
+                     bool fromPrelude = false, bool hideOutgoing = false) {
+        // 前奏文案或长前奏三点脉动结束后都从 -1 切到 0；显式声明时才允许发起首句过渡。
+        const bool preludeToFirstLine = (fromPrelude || hideOutgoing) && previous == -1 && next == 0;
         if (!animate || (previous < 0 && !preludeToFirstLine) || next < 0 ||
             static_cast<int64_t>(next) - previous > 1 ||
             static_cast<int64_t>(previous) - next > 1)
@@ -40,6 +40,7 @@ public:
         lyricTransitionKind_ = LyricTransitionKind::Line;
         lyricTransitionDirection_ = target.direction;
         lyricTransitionRevision_ = revision;
+        hideOutgoing_ = hideOutgoing;
         phase_ = Phase::Pending;
         return Decision::Rebuild;
     }
@@ -50,6 +51,7 @@ public:
         pending_.reset();
         lyricTransitionDirection_ = target_->direction;
         lyricTransitionRevision_ = revision;
+        hideOutgoing_ = false;
         phase_ = Phase::Pending;
         return true;
     }
@@ -65,6 +67,8 @@ public:
     void setDirection(int value) { lyricTransitionDirection_ = value; }
     bool outgoingDoubleLine() const { return outgoingDoubleLine_; }
     void setOutgoingDoubleLine(bool value) { outgoingDoubleLine_ = value; }
+    bool hideOutgoing() const { return hideOutgoing_; }
+    void setHideOutgoing(bool value) { hideOutgoing_ = value; }
     const std::optional<LyricTransitionTarget>& target() const { return target_; }
     const std::optional<LyricTransitionTarget>& pending() const { return pending_; }
     void setTarget(std::optional<LyricTransitionTarget> target) { target_ = std::move(target); }
@@ -79,6 +83,7 @@ private:
     uint64_t lyricTransitionRevision_ = 0;
     int lyricTransitionDirection_ = 1;
     bool outgoingDoubleLine_ = false;
+    bool hideOutgoing_ = false;
     std::optional<LyricTransitionTarget> target_;
     std::optional<LyricTransitionTarget> pending_;
 };

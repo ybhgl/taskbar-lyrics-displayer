@@ -161,18 +161,68 @@ LayoutMetrics horizontalLayout(const HorizontalLayoutInput& input) {
         m.leftW = input.albumCoverVisible ? input.coverSlotWidth : 0.0f;
     } else {
         // 压缩宽度下按比例分到的左侧栏可能比封面窄，至少保留封面槽，避免封面压进歌词区。
+        const float settledContentW =
+            input.settledWidth > 0.0f ? contentW + input.settledWidth - input.width : contentW;
+        const float songInfoW = input.leadingWidth > 0.0f ? input.leadingWidth
+                                                          : settledContentW * kLeftRatio;
         m.leftW = input.leadingOffset +
-                  (input.songInfoVisible ? std::max(contentW * kLeftRatio, input.coverSlotWidth)
-                                         : input.coverSlotWidth);
+                  (input.songInfoVisible
+                       ? std::max(std::min(contentW, songInfoW), input.coverSlotWidth)
+                       : input.coverSlotWidth);
     }
     m.rightW = std::max(1.0f, m.w - m.leftW - m.immersiveControlsW);
     return m;
 }
 
+namespace {
+// 竖向播放控件块的尺寸，布局与窗口长度计算共用。
+struct VerticalControlsMetrics {
+    float radius;
+    float transportPitch;
+    float volumeGap;
+    float auxPitch;
+    float baseHeight; // 不含进度按钮
+};
+
+VerticalControlsMetrics verticalControlsMetrics(float width, bool canSwitchSource) {
+    VerticalControlsMetrics m{};
+    m.radius = std::clamp(width * 0.23f, 6.0f, 9.0f);
+    const float diameter = m.radius * 2.0f;
+    // 与横向内嵌控件复用同一套视觉节奏：按钮中心间距约为 2.8r。
+    m.transportPitch = m.radius * 2.8f;
+    const float transportGap = std::max(kVerticalControlsGap, m.transportPitch - diameter);
+    // 音量与进度是独立的辅助操作，与上一首/播放/下一首之间留出更明显的层级间距。
+    m.volumeGap = transportGap + m.radius * 0.9f;
+    m.auxPitch = diameter + transportGap;
+    m.baseHeight = diameter * 4.0f + transportGap * 2.0f + m.volumeGap +
+                   (canSwitchSource ? m.auxPitch : 0.0f);
+    return m;
+}
+} // namespace
+
+float verticalPausedLength(float width, bool albumCoverVisible, bool showControls,
+                           bool canSwitchSource, float resourceHeight, bool canSeek) {
+    // 布局按严格大于判断可用空间，额外留出像素取整的余量。
+    constexpr float slack = 2.0f;
+    if (!showControls && resourceHeight <= 0.0f)
+        return albumCoverVisible ? width + 1.0f : 0.0f;
+    float length = (albumCoverVisible ? width - kCoverPadding : 0.0f) + kSongInfoLyricGap +
+                   kTextPadding + slack;
+    if (showControls) {
+        const auto controls = verticalControlsMetrics(width, canSwitchSource);
+        length += controls.baseHeight + (canSeek ? controls.auxPitch : 0.0f) +
+                  2.0f * kVerticalLyricGap;
+    }
+    if (resourceHeight > 0.0f)
+        length += resourceHeight + kVerticalLyricGap;
+    return length;
+}
+
 VerticalLayout verticalLayout(float width, float height, DisplayScene scene, bool albumCoverVisible,
                               bool showControls, bool canSwitchSource, float resourceHeight,
                               bool songInfoVisible, ResourcePlacement resourcePlacement,
-                              bool resourceOnly, bool canSeek, float baseLength) {
+                              bool resourceOnly, bool canSeek, float baseLength,
+                              bool lyricVisible) {
 
     VerticalLayout layout;
     layout.w = width;
@@ -181,7 +231,7 @@ VerticalLayout verticalLayout(float width, float height, DisplayScene scene, boo
         return layout;
 
     const bool playbackScene = scene != DisplayScene::Idle && scene != DisplayScene::NoPlayback;
-    if (resourceOnly && !playbackScene && resourceHeight > 0.0f) {
+    if (resourceOnly && (!playbackScene || !lyricVisible) && resourceHeight > 0.0f) {
         layout.lyricY = kTextPadding;
         layout.lyricBottom = layout.lyricY;
         const float contentBottom = height - kTextPadding;
@@ -244,16 +294,13 @@ VerticalLayout verticalLayout(float width, float height, DisplayScene scene, boo
     };
     layout.showControls = showControls && playbackScene;
     if (layout.showControls) {
-        layout.controlRadius = std::clamp(layout.w * 0.23f, 6.0f, 9.0f);
-        const float diameter = layout.controlRadius * 2.0f;
-        // 与横向内嵌控件复用同一套视觉节奏：按钮中心间距约为 2.8r。
-        const float transportPitch = layout.controlRadius * 2.8f;
-        const float transportGap = std::max(kVerticalControlsGap, transportPitch - diameter);
-        // 音量与进度是独立的辅助操作，与上一首/播放/下一首之间留出更明显的层级间距。
-        const float volumeGap = transportGap + layout.controlRadius * 0.9f;
-        const float auxPitch = diameter + transportGap;
-        const float baseBlockH = diameter * 4.0f + transportGap * 2.0f + volumeGap +
-                                 (canSwitchSource ? auxPitch : 0.0f);
+        const auto controls = verticalControlsMetrics(layout.w, canSwitchSource);
+        layout.controlRadius = controls.radius;
+        const float diameter = controls.radius * 2.0f;
+        const float transportPitch = controls.transportPitch;
+        const float volumeGap = controls.volumeGap;
+        const float auxPitch = controls.auxPitch;
+        const float baseBlockH = controls.baseHeight;
         bool includeProgress = canSeek;
         float blockH = baseBlockH + (includeProgress ? auxPitch : 0.0f);
         if (resourceHeight > 0.0f &&
@@ -295,10 +342,31 @@ VerticalLayout verticalLayout(float width, float height, DisplayScene scene, boo
             layout.showControls = false;
         }
     }
+    // 歌词显示时先保证歌词区长度，歌词隐藏后资源区只需放得下。
+    const float minLyricLength = lyricVisible ? 48.0f : 0.0f;
     if (!layout.showControls && layout.resources.bottom <= layout.resources.top &&
-        resourceHeight > 0.0f && resourceContentBottom - layout.lyricY >= 48.0f)
+        resourceHeight > 0.0f && resourceContentBottom - layout.lyricY >= minLyricLength)
         reserveResourceArea();
     return layout;
+}
+
+VerticalSongInfoColumns verticalSongInfoColumns(float width, float lyricFontSize,
+                                                float lyricEffectPadding, float infoFontSize) {
+    // 列内边距、列间距与翻译列一致，主歌词保持在原来的右侧位置。
+    constexpr float inset = 1.0f;
+    constexpr float columnGap = 3.0f;
+    VerticalSongInfoColumns result;
+    const float available = width - 2.0f * inset - columnGap;
+    const float minimumLyric = lyricFontSize + lyricEffectPadding;
+    const float minimumInfo = infoFontSize + 1.0f;
+    if (lyricFontSize <= 0.0f || infoFontSize <= 0.0f ||
+        available < minimumLyric + minimumInfo)
+        return result;
+    result.infoWidth = std::clamp(available * 0.46f, minimumInfo, available - minimumLyric);
+    result.infoX = inset;
+    result.lyricX = inset + result.infoWidth + columnGap;
+    result.lyricWidth = available - result.infoWidth;
+    return result;
 }
 
 float expandedSpectrumWidth(float hostWidth) {
@@ -341,12 +409,18 @@ PinnedInlineControlsLayout planPinnedInlineControls(const PinnedInlineControlsIn
         input.scene == DisplayScene::NoPlayback)
         return result;
 
-    const float effW = input.width - input.spectrumWidth;
+    // 尺寸动画期间按终点宽度选择控件档位，避免按钮随窗口宽度逐级变化。
+    const float effW =
+        (input.settledWidth > 0.0f ? input.settledWidth : input.width) - input.spectrumWidth;
     const float start = input.songInfoVisible ? kSongInfoLyricGap : kTextPadding;
-    const float minKeepFull = input.songInfoVisible ? 152.0f : input.coverSlotWidth + 91.2f;
-    const float minKeepCompactFull =
-        input.songInfoVisible ? 136.0f : input.coverSlotWidth + 78.0f;
-    const float minKeepCore3 = input.songInfoVisible ? 120.0f : input.coverSlotWidth + 68.0f;
+    float minKeepFull = input.songInfoVisible ? 152.0f : input.coverSlotWidth + 91.2f;
+    float minKeepCompactFull = input.songInfoVisible ? 136.0f : input.coverSlotWidth + 78.0f;
+    float minKeepCore3 = input.songInfoVisible ? 120.0f : input.coverSlotWidth + 68.0f;
+    if (!input.lyricVisible) {
+        minKeepFull = input.coverSlotWidth + (input.songInfoVisible ? kMinSongInfoWidth : 0.0f);
+        minKeepCompactFull = minKeepFull;
+        minKeepCore3 = minKeepFull;
+    }
 
     struct TierCandidate {
         PinnedInlineTier tier;
@@ -375,7 +449,7 @@ PinnedInlineControlsLayout planPinnedInlineControls(const PinnedInlineControlsIn
     const LayoutMetrics metrics = horizontalLayout(
         {input.width, input.height, input.scene, false, true, input.songInfoVisible,
          input.albumCoverVisible, chosen.slotWidth, input.spectrumWidth, 0.0f,
-         input.coverSlotWidth, input.leadingOffset});
+         input.coverSlotWidth, input.leadingOffset, input.leadingWidth, input.settledWidth});
     result.tier = chosen.tier;
     result.slotWidth = chosen.slotWidth;
     result.radius = chosen.radius;
@@ -413,11 +487,24 @@ PinnedInlineControlsLayout planPinnedInlineControls(const PinnedInlineControlsIn
     return result;
 }
 
+float inlineHoverControlsIdealWidth(float height, bool canRepeat, bool canSwitchSource,
+                                    bool canSeek) {
+    // 探测宽度足够大时半径只受高度限制，按钮组跨度加两侧半径与边距即所需宽度。
+    float centers[kInlineControlCount]{};
+    float cy = 0.0f;
+    float radius = 0.0f;
+    constexpr float probeWidth = 1000.0f;
+    layoutInlineHoverControls(0.0f, probeWidth, height, canRepeat, canSwitchSource, centers, cy,
+                              radius, canSeek);
+    const float last = canSwitchSource ? centers[kInlineSourceControl] : centers[4];
+    return last - centers[0] + 2.0f * radius + 2.0f * kInlineHoverMargin;
+}
+
 void layoutInlineHoverControls(float left, float width, float height, bool canRepeat,
                                bool canSwitchSource, float (&centers)[kInlineControlCount],
                                float& cy, float& radius, bool canSeek) {
     constexpr float pitch = 2.8f;
-    constexpr float margin = 6.0f;
+    constexpr float margin = kInlineHoverMargin;
     const float repeatExtra = canRepeat ? 0.3f : 0.0f;
     const float progressExtra = canSeek ? 0.3f : 0.0f;
     const float volumeExtra = (canRepeat || canSeek) ? 0.4f : 0.9f;

@@ -28,6 +28,10 @@ float easeOutCubic(float progress);
 void drawToggleSwitch(FluentDialogSurface::Painter& painter, const D2D1_RECT_F& rect, float on,
                       bool enabled, float hover, bool focused);
 
+// Win11 Fluent 风格圆角复选框（只绘制方框与对勾；标签文字由调用方按行宽排布）。
+void drawCheckBox(FluentDialogSurface::Painter& painter, const D2D1_RECT_F& boxRect, bool checked,
+                  bool enabled, float hover, bool pressed, bool focused);
+
 struct SegmentedState {
     int selected = -1;
     // 选中胶囊的位置，以选项序号为单位；小于 0 时停在 selected。

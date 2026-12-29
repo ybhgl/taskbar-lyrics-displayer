@@ -51,7 +51,7 @@ namespace {
 // 当前配置的显示器强制单行：竖排布局、歌词面板或小任务栏，开关显示为关闭并保留偏好。
 bool doubleLineForcedOff(const SettingsState& state) {
     return state.editingMonitorLayoutVertical || panelDoubleLineRestricted(state) ||
-           state.compactTaskbar;
+           state.compactTaskbar || state.editingMonitorSongInfoAbove;
 }
 
 // 歌词特效为全局配置：除极简模式与互斥规则外，只有星尘跟唱按当前配置显示器限制
@@ -61,7 +61,8 @@ bool lyricEffectRowEnabled(const SettingsState& state, int effect) {
         return false;
     if (static_cast<LyricEffect>(effect) != LyricEffect::Stardust)
         return true;
-    return !state.compactTaskbar && (doubleLineForcedOff(state) || !state.doubleLineLyrics);
+    return !state.compactTaskbar && !state.editingMonitorSongInfoAbove &&
+           (doubleLineForcedOff(state) || !state.doubleLineLyrics);
 }
 
 std::wstring lyricEffectCapsuleHint(const SettingsState& state) {
@@ -240,10 +241,23 @@ std::vector<Row> createLyricRows(const SettingsState& state) {
         40.0f, kRowTallH);
     simulateKaraoke.checked = state.simulateWordByWordLyrics;
     simulateKaraoke.enabled = !minimal;
+    Row& interlude = builder.addRow(
+        kIdInterludeIndicator, ControlKind::Toggle, L"长间奏指示器",
+        L"长前奏（保留前 3 秒歌名后）与长间奏期间显示进唱指示；极简模式下停用。",
+        40.0f, kRowTallH);
+    interlude.checked = state.interludeIndicator;
+    interlude.enabled = !minimal;
+    builder.addRadio(
+        kIdInterludeIndicatorStyle, L"指示器样式",
+        L"倒计时细条随剩余时间收束以提示开口；音量律动随音乐能量跳动，低渲染或无信号时退回柔和脉动。",
+        {L"呼吸点", L"倒计时细条", L"浮起音符", L"音量律动"},
+        std::clamp(state.interludeIndicatorStyle, 0, 3), !minimal && state.interludeIndicator,
+        kInterludeStyleRowH);
     builder.addHeader(L"歌词特效");
     const wchar_t* lyricEffectNames[kLyricEffectCount] = {L"星尘跟唱", L"跟唱流光", L"笔触下划线",
                                                           L"字间涟漪", L"逐字浮波", L"",
-                                                          L"长音辉光", L"唱词聚光", L"逐字弹入"};
+                                                          L"长音辉光", L"唱词聚光", L"逐字弹入",
+                                                          L"逐字液态填充"};
     const wchar_t* lyricEffectHints[kLyricEffectCount] = {
         kStardustHint,
         L"需要逐字歌词，作用于当前演唱行。",
@@ -253,7 +267,8 @@ std::vector<Row> createLyricRows(const SettingsState& state) {
         L"",
         L"需要逐字歌词，长音演唱时亮起柔光。",
         L"需要逐字歌词，柔光随演唱进度移动。",
-        L"仅横向逐字歌词，与逐字浮波互斥；竖向任务栏中暂停。"};
+        L"仅横向逐字歌词，与逐字浮波互斥；竖向任务栏中暂停。",
+        L"需要逐字歌词，已唱与未唱前沿以柔和倾斜液面羽化推进。"};
     for (int i = 0; i < kLyricEffectCount; ++i) {
         if (lyricEffectRetired(i))
             continue;
@@ -264,11 +279,12 @@ std::vector<Row> createLyricRows(const SettingsState& state) {
         effect.enabled = lyricEffectRowEnabled(state, i);
     }
     builder.addHeader(L"翻译与罗马音");
-    builder.addToggle(kIdSecondaryOn, L"开启翻译/罗马音", state.secondaryEnabled);
+    builder.addToggle(kIdSecondaryOn, L"开启翻译/罗马音", state.secondaryEnabled).enabled =
+        !state.editingMonitorSongInfoAbove;
     const std::wstring secondaryHint = secondaryTypeHint(state);
     builder.addRadio(kIdSecondaryType, L"辅助歌词类型", secondaryHint.c_str(), {L"翻译", L"罗马音"},
                      state.preferRomanization ? 1 : 0,
-                     state.secondaryEnabled &&
+                     state.secondaryEnabled && !state.editingMonitorSongInfoAbove &&
                          state.secondaryAvailability == SecondaryLyricAvailability::Available,
                      secondaryHint.empty() ? kRowH : kRowTallH);
     builder.addHeader(L"本地歌词");
@@ -331,6 +347,14 @@ void updateLyricRows(std::vector<Row>& rows, const SettingsState& s) {
         row->checked = s.simulateWordByWordLyrics;
         row->enabled = !minimal;
     }
+    if (auto* row = findRow(kIdInterludeIndicator)) {
+        row->checked = s.interludeIndicator;
+        row->enabled = !minimal;
+    }
+    if (auto* row = findRow(kIdInterludeIndicatorStyle)) {
+        row->selected = std::clamp(s.interludeIndicatorStyle, 0, 3);
+        row->enabled = !minimal && s.interludeIndicator;
+    }
     if (auto* row = findRow(kIdConvertTraditionalChinese))
         row->checked = s.convertTraditionalChinese;
     if (auto* row = findRow(kIdDoubleLine)) {
@@ -349,15 +373,17 @@ void updateLyricRows(std::vector<Row>& rows, const SettingsState& s) {
         // 按当前配置显示器的模式判断，竖排、沉浸与 Dock 等固定对齐的模式禁用，由应用层统一计算。
         row->enabled = s.editingMonitorAlignmentEditable;
     }
-    if (auto* row = findRow(kIdSecondaryOn))
+    if (auto* row = findRow(kIdSecondaryOn)) {
         row->checked = s.secondaryEnabled;
+        row->enabled = !s.editingMonitorSongInfoAbove;
+    }
     if (auto* row = findRow(kIdSecondaryType)) {
         row->hint = secondaryTypeHint(s);
         row->showHint = !row->hint.empty();
         row->minHeight = row->showHint ? kRowTallH : kRowH;
         row->height = row->minHeight;
         row->selected = s.preferRomanization ? 1 : 0;
-        row->enabled = s.secondaryEnabled &&
+        row->enabled = s.secondaryEnabled && !s.editingMonitorSongInfoAbove &&
                        s.secondaryAvailability == SecondaryLyricAvailability::Available;
     }
     if (auto* row = findRow(kIdCustomLocalLyricsEnabled))
@@ -450,6 +476,19 @@ bool handleLyricCommand(int id, Row& value, std::vector<Row>& rows, SettingsStat
         if (actions.onSimulateWordByWordLyrics)
             actions.onSimulateWordByWordLyrics(row->checked);
         break;
+    case kIdInterludeIndicator:
+        row->checked = !row->checked;
+        state.interludeIndicator = row->checked;
+        if (auto* style = findRow(kIdInterludeIndicatorStyle))
+            style->enabled = state.renderMode != kRenderModeMinimal && row->checked;
+        if (actions.onInterludeIndicator)
+            actions.onInterludeIndicator(row->checked);
+        break;
+    case kIdInterludeIndicatorStyle:
+        state.interludeIndicatorStyle = std::clamp(row->selected, 0, 3);
+        if (actions.onInterludeIndicatorStyle)
+            actions.onInterludeIndicatorStyle(state.interludeIndicatorStyle);
+        break;
     case kIdConvertTraditionalChinese:
         row->checked = !row->checked;
         state.convertTraditionalChinese = row->checked;
@@ -469,6 +508,7 @@ bool handleLyricCommand(int id, Row& value, std::vector<Row>& rows, SettingsStat
     case kIdLyricEffectFirst + 6:
     case kIdLyricEffectFirst + 7:
     case kIdLyricEffectFirst + 8:
+    case kIdLyricEffectFirst + 9:
         row->checked = !row->checked;
         state.lyricEffects = withLyricEffect(state.lyricEffects,
             static_cast<LyricEffect>(row->id - kIdLyricEffectFirst), row->checked);
@@ -492,7 +532,7 @@ bool handleLyricCommand(int id, Row& value, std::vector<Row>& rows, SettingsStat
         if (actions.onSecondaryEnabled)
             actions.onSecondaryEnabled(row->checked);
         if (auto* type = findRow(kIdSecondaryType))
-            type->enabled = row->checked &&
+            type->enabled = row->checked && !state.editingMonitorSongInfoAbove &&
                             state.secondaryAvailability == SecondaryLyricAvailability::Available;
         break;
     case kIdSecondaryType:

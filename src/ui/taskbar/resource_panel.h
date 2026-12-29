@@ -1,6 +1,7 @@
 #pragma once
 #include "model/display_types.h"
 #include "monitor/resource_monitor.h"
+#include "ui/taskbar/resource_icons.h"
 #include <d2d1_1.h>
 #include <dwrite.h>
 #include <algorithm>
@@ -18,7 +19,7 @@ public:
         dockResourceVisibility_ = value;
         if (!isValidDockResourceOrder(dockResourceVisibility_.order))
             dockResourceVisibility_.order = defaultDockResourceOrder();
-        if (!value.hideLabels)
+        if (!value.hideLabels())
             clearTransientLabels();
         metricHits_.clear();
         resetPage();
@@ -73,6 +74,7 @@ public:
 
 private:
     struct Reading {
+        resource_icon::Kind icon;
         DockResourceMetric metric;
         const wchar_t* label;
         const std::wstring& value;
@@ -92,6 +94,7 @@ private:
         std::wstring value;
         std::wstring label;
         std::wstring prefix;
+        std::optional<resource_icon::Kind> icon;
     };
     struct DockResourceRow {
         DockResourceCell left, right;
@@ -99,6 +102,7 @@ private:
     struct ColumnMetrics {
         std::vector<std::array<float, 2>> pageColumnWidths;
         std::array<float, 2> singleLineWidths{};
+        float iconSize = 11.0f;
         float verticalInlineWidth = 0.0f;
         float verticalStackedWidth = 0.0f;
         float verticalMinWidth = 0.0f;
@@ -110,6 +114,8 @@ private:
     ColumnMetrics measureColumnMetrics(IDWriteFactory* dwrite, IDWriteTextFormat* format) const;
     static std::wstring_view shortVerticalValue(std::wstring_view value);
     float columnGap() const;
+    float iconGap() const;
+    static float iconSizeForFont(float fontSize);
     static std::wstring formatResourcePercent(double percent);
     static std::wstring formatNetworkRate(uint64_t bytesPerSecond);
     static std::wstring formatFrequency(bool available, double gigahertz);
@@ -137,6 +143,7 @@ private:
     size_t dockResourcePage_ = 0;
     std::vector<std::array<float, 2>> resourcePageColumnWidths_{{76.0f, 100.0f}};
     std::array<float, 2> resourceSingleLineWidths_{};
+    float iconSize_ = 11.0f;
     float verticalInlineWidth_ = 0.0f;
     float verticalStackedWidth_ = 0.0f;
     float verticalMinWidth_ = 0.0f;

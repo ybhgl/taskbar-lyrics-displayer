@@ -75,7 +75,7 @@ void drawIdleQuoteBackground(const IdleQuoteBackgroundContext& ctx) {
             drawWithOpacity(warm, 0.22f + (i % 4) * 0.045f, [&] {
                 D2D1_MATRIX_3X2_F previous{};
                 rt->GetTransform(&previous);
-                rt->SetTransform(D2D1::Matrix3x2F::Rotation(angle, center));
+                rt->SetTransform(D2D1::Matrix3x2F::Rotation(angle, center) * previous);
                 rt->FillEllipse(D2D1::Ellipse(center, leaves[i].size, leaves[i].size * 0.46f),
                                 warm);
                 rt->DrawLine(D2D1::Point2F(x - leaves[i].size * 0.52f, y),

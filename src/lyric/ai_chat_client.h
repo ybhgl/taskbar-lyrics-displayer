@@ -18,10 +18,13 @@ inline constexpr long kDefaultRequestTimeoutMs = 120000;
 struct HttpResponse {
     CURLcode curlResult = CURLE_FAILED_INIT;
     long statusCode = 0;
+    // HTTP 响应头 Retry-After 解析出的退避毫秒数（仅处理数字秒数，未提供时为 0）。
+    int64_t retryAfterMs = 0;
     std::string body;
 };
 
 std::wstring trimmed(const std::wstring& value);
+std::string normalizeServiceKey(const std::wstring& baseUrl);
 std::string chatCompletionsUrl(const std::wstring& baseUrl);
 std::string modelsUrl(const std::wstring& baseUrl);
 

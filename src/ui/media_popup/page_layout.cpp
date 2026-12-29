@@ -121,6 +121,53 @@ IdleLayout IdlePageLayout::idleLayout(const IdlePresentation& content, float quo
     return layout;
 }
 
+float IdlePageLayout::contentHeight(const IdlePresentation& content, float quoteHeight) {
+    float bottom = 0.0f;
+    if (content.showText) {
+        bottom = kIdleQuoteTopDip + quoteHeight;
+        // 每日一言的来源可能晚于正文到达，始终预留来源行，避免加载完成时卡片变高。
+        if (content.showQuote || !content.source.empty())
+            bottom += kIdleQuoteSourceGapDip + kIdleQuoteSourceHeightDip;
+    }
+    auto includeTab = [&](IdleQuickTab tab, float progress) {
+        const IdlePageLayout page(progress, tab, false);
+        const float listTop = page.idleLayout(content, quoteHeight).listTop;
+        bottom = std::max(bottom, page.list(kPopupWidthDip, listTop, content, 0.0f).rect.bottom);
+    };
+    for (const float progress : {0.0f, 1.0f}) {
+        if (content.quickStartEnabled)
+            includeTab(IdleQuickTab::QuickStart, progress);
+        if (content.todayTasksEnabled)
+            includeTab(IdleQuickTab::TodayTasks, progress);
+    }
+    return bottom > 0.0f ? std::min(kIdlePopupHeightDip, bottom + kIdleContentBottomPaddingDip)
+                         : kIdlePopupHeightDip;
+}
+
+float IdlePageLayout::contentWidth(const IdlePresentation& content, float quoteWidth,
+                                   float sourceWidth) {
+    float width = kIdleMinWidthDip;
+    if (content.showText)
+        width = std::max(width, std::max(quoteWidth, sourceWidth) + 2.0f * kIdleListSideInsetDip);
+    if (content.quickStartEnabled) {
+        const std::size_t columns =
+            content.apps.empty()
+                ? 1
+                : std::min(content.apps.size(), kIdleQuickColumnCount);
+        const float grid = kIdleQuickCellSizeDip * static_cast<float>(columns) +
+                           kIdleQuickCellGapDip * static_cast<float>(columns - 1);
+        width = std::max(width, kIdleListSideInsetDip + grid + kIdleListRightReserveDip);
+    }
+    if (content.todayTasksEnabled)
+        width = std::max(width, kIdleTaskMinWidthDip);
+    if (content.quickStartEnabled && content.todayTasksEnabled) {
+        const float tabs = 22.0f + kIdleQuickTabWidthDip * 2.0f + kIdleQuickTabGapDip +
+                           kIdleListSideInsetDip;
+        width = std::max(width, tabs);
+    }
+    return std::min(kPopupWidthDip, width);
+}
+
 IdleListLayout IdlePageLayout::list(float w, float top, const IdlePresentation& listContent,
                                     float offset) const {
     // 收起时只展示第一排；展开时尽量扩大网格可视区，内容超出后在
@@ -166,10 +213,9 @@ IdleListLayout IdlePageLayout::list(float w, float top, const IdlePresentation& 
     return result;
 }
 
-MediaPageLayout mediaPageLayout(float w, float origin, bool hasDuration, bool hasArtist,
-                                bool petVisible) {
+MediaPageLayout mediaPageLayout(float w, float origin, bool hasDuration, bool hasArtist) {
     MediaPageLayout result;
-    // 无进度条时保持卡片 224 DIP 总高不变，将封面/文案/伴听宠物与底部按钮向中间收拢，
+    // 无进度条时保持卡片 224 DIP 总高不变，将封面/文案与底部按钮向中间收拢，
     // 让上（26 DIP）、中（28 DIP）、下（20 DIP）三段留白均衡自然。
     const float contentShiftY = hasDuration ? 0.0f : 16.0f;
     const float buttonBottomMargin = hasDuration ? 8.0f : 20.0f;
@@ -192,12 +238,11 @@ MediaPageLayout mediaPageLayout(float w, float origin, bool hasDuration, bool ha
     const float titleHeight = kMediaTitleBottomDip - kMediaTitleTopDip;
     const float titleTop = hasArtist ? (kMediaTitleTopDip + contentShiftY)
                                      : (coverTop + (kCoverSizeDip - titleHeight) * 0.5f);
-    const float textRight = w - mediaTextRightReserveDip(petVisible);
+    const float textRight = w - kPopupTextRightPaddingDip;
     result.title =
         D2D1::RectF(kPopupTextLeftDip, titleTop, textRight, titleTop + titleHeight);
     result.artist = D2D1::RectF(kPopupTextLeftDip, kMediaArtistTopDip + contentShiftY,
                                 textRight, kMediaArtistBottomDip + contentShiftY);
-    result.petTop = kMediaPetLaneTopDip + contentShiftY;
     result.track = D2D1::RectF(20.0f, 148.5f, std::max(21.0f, w - 20.0f), 151.5f);
     result.timeLeft = D2D1::RectF(20.0f, 128.0f, 92.0f, 144.0f);
     result.timeRight = D2D1::RectF(result.track.right - 72.0f, 128.0f, result.track.right, 144.0f);

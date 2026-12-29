@@ -16,7 +16,8 @@
 namespace lyric_detail {
 
 bool searchSodaSongs(CURL* curl, const std::wstring& title, const std::wstring& artist,
-                     std::vector<SodaSong>& out, const LyricRequest* request) {
+                     std::vector<SodaSong>& out, const LyricRequest* request,
+                     const std::atomic<bool>* cancel, long timeoutMs) {
     out.clear();
     if (!curl || isLyricShuttingDown())
         return false;
@@ -28,7 +29,8 @@ bool searchSodaSongs(CURL* curl, const std::wstring& title, const std::wstring& 
                                   std::string(escaped) + "&cursor=0&count=20&aid=386088";
     curl_free(escaped);
     std::string body;
-    if (!httpGet(curl, searchUrl, "https://music.douyin.com/", body, request, L"search"))
+    if (!httpGet(curl, searchUrl, "https://music.douyin.com/", body, request, L"search", nullptr,
+                 cancel, timeoutMs))
         return false;
     try {
         const auto root = nlohmann::json::parse(body, nullptr, false);
@@ -82,7 +84,8 @@ bool searchSodaSongs(CURL* curl, const std::wstring& title, const std::wstring& 
 }
 
 bool downloadSodaLyrics(CURL* curl, const SodaSong& song, int64_t playbackDurationMs,
-                        std::vector<LyricLine>& out, const LyricRequest* request) {
+                        std::vector<LyricLine>& out, const LyricRequest* request,
+                        const std::atomic<bool>* cancel, long timeoutMs) {
     out.clear();
     if (song.id.empty() || song.id.find_first_not_of("0123456789") != std::string::npos ||
         isLyricShuttingDown())
@@ -90,7 +93,8 @@ bool downloadSodaLyrics(CURL* curl, const SodaSong& song, int64_t playbackDurati
     const std::string url = "https://beta-luna.douyin.com/luna/h5/seo_track?track_id=" +
                             song.id + "&device_platform=web";
     std::string body;
-    if (!httpGet(curl, url, "https://music.douyin.com/", body, request, L"lyrics"))
+    if (!httpGet(curl, url, "https://music.douyin.com/", body, request, L"lyrics", nullptr,
+                 cancel, timeoutMs))
         return false;
     try {
         const auto detail = nlohmann::json::parse(body, nullptr, false);
@@ -143,22 +147,24 @@ bool downloadSodaLyrics(CURL* curl, const SodaSong& song, int64_t playbackDurati
 
 bool fetchSodaLyrics(const std::wstring& title, const std::wstring& artist,
                      int64_t durationMs, std::vector<LyricLine>& out, const LyricRequest& request,
-                     SongInfo& info) {
+                     SongInfo& info, const std::atomic<bool>* cancel, long timeoutMs) {
     out.clear();
     std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(), &curl_easy_cleanup);
-    if (!curl || request.cancelled())
+    if (!curl || request.cancelled() || (cancel && cancel->load()))
         return false;
     const MatchQuery query{title, artist, durationMs, extractVersionTags(title)};
+    const PreparedMatchQuery prepared = prepareMatchQuery(query);
     std::unordered_set<std::wstring> searched;
     std::unordered_set<std::string> attempted;
     for (const auto& variant : buildSearchVariants(query)) {
-        if (request.cancelled())
+        if (request.cancelled() || (cancel && cancel->load()))
             return false;
         if (!searched.insert(makeSearchQuery(variant)).second)
             continue;
         std::vector<SodaSong> songs;
         // 网络失败不是关键词不匹配，不继续增加搜索请求。
-        if (!searchSodaSongs(curl.get(), variant.title, variant.artist, songs, &request))
+        if (!searchSodaSongs(curl.get(), variant.title, variant.artist, songs, &request, cancel,
+                             timeoutMs))
             return false;
         std::vector<std::pair<int, const SodaSong*>> ranked;
         int bestScore = 0;
@@ -168,7 +174,8 @@ bool fetchSodaLyrics(const std::wstring& title, const std::wstring& artist,
                                            song.previewDurationMs, durationMs) > 0
                     ? song.previewDurationMs : song.durationMs;
             // 搜索可以简化关键词，录用仍用原始歌曲的版本、歌手和时长校验。
-            const int score = scoreCandidate(query, song.title, song.artist, matchedDurationMs);
+            const int score =
+                scoreCandidate(prepared, song.title, song.artist, matchedDurationMs);
             bestScore = std::max(bestScore, score);
             if (score >= kScoreThreshold && !attempted.contains(song.id))
                 ranked.emplace_back(score, &song);
@@ -179,17 +186,18 @@ bool fetchSodaLyrics(const std::wstring& title, const std::wstring& artist,
         std::stable_sort(ranked.begin(), ranked.end(),
                          [](const auto& a, const auto& b) { return a.first > b.first; });
         for (size_t i = 0; i < std::min<size_t>(ranked.size(), 3); ++i) {
-            if (request.cancelled())
+            if (request.cancelled() || (cancel && cancel->load()))
                 return false;
             attempted.insert(ranked[i].second->id);
-            if (downloadSodaLyrics(curl.get(), *ranked[i].second, durationMs, out, &request)) {
+            if (downloadSodaLyrics(curl.get(), *ranked[i].second, durationMs, out, &request,
+                                   cancel, timeoutMs)) {
                 info.matchedTitle = ranked[i].second->title;
                 info.matchedArtist = ranked[i].second->artist;
                 info.matchedDurationMs = ranked[i].second->durationMs;
                 info.sourceOffsetMs = -soda_lyrics::previewOffset(
                     ranked[i].second->durationMs, ranked[i].second->previewStartMs,
                     ranked[i].second->previewDurationMs, durationMs);
-                return !request.cancelled();
+                return !request.cancelled() && !(cancel && cancel->load());
             }
         }
     }

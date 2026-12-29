@@ -136,6 +136,11 @@ bool UiHangWatchdog::start(std::function<void(const UiHangInfo&)> onHang) {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = false;
+        paused_ = false;
+        shutdownArmed_ = false;
+        shutdownStartedMs_ = 0;
+        shutdownTimeoutMs_ = 0;
+        onShutdownTimeout_ = nullptr;
     }
     onHang_ = std::move(onHang);
     try {
@@ -147,10 +152,41 @@ bool UiHangWatchdog::start(std::function<void(const UiHangInfo&)> onHang) {
     return true;
 }
 
+void UiHangWatchdog::setPaused(bool paused) {
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        // 退出超时已武装时保持看门狗运行，避免息屏/锁屏状态下的退出绕过超时兜底。
+        const bool effectivePaused = paused && !shutdownArmed_;
+        if (paused_ == effectivePaused)
+            return;
+        paused_ = effectivePaused;
+    }
+    wake_.notify_all();
+}
+
+void UiHangWatchdog::armShutdownTimeout(std::chrono::milliseconds timeout,
+                                        std::function<void(ULONGLONG)> onTimeout) {
+    if (!onTimeout || timeout.count() <= 0)
+        return;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (shutdownArmed_)
+            return;
+        shutdownArmed_ = true;
+        shutdownStartedMs_ = GetTickCount64();
+        shutdownTimeoutMs_ = static_cast<ULONGLONG>(timeout.count());
+        onShutdownTimeout_ = std::move(onTimeout);
+        paused_ = false;
+    }
+    wake_.notify_all();
+}
+
 void UiHangWatchdog::stop() {
     {
         std::lock_guard<std::mutex> lock(mutex_);
         stopping_ = true;
+        paused_ = false;
+        shutdownArmed_ = false;
     }
     wake_.notify_all();
     if (worker_.joinable())
@@ -160,13 +196,46 @@ void UiHangWatchdog::stop() {
 void UiHangWatchdog::run() {
     ULONGLONG checkpoint = GetTickCount64();
     std::unique_lock<std::mutex> lock(mutex_);
-    while (!wake_.wait_for(lock, kProbeInterval, [this] { return stopping_; })) {
+    auto checkShutdownTimeoutLocked = [&]() -> bool {
+        if (!shutdownArmed_ || stopping_ || !onShutdownTimeout_)
+            return false;
+        const ULONGLONG elapsed = GetTickCount64() - shutdownStartedMs_;
+        if (elapsed < shutdownTimeoutMs_)
+            return false;
+        auto callback = onShutdownTimeout_;
+        shutdownArmed_ = false;
+        lock.unlock();
+        callback(elapsed);
+        return true;
+    };
+    for (;;) {
+        if (stopping_)
+            return;
+        if (checkShutdownTimeoutLocked())
+            return;
+        if (paused_) {
+            // 息屏/锁屏挂起期间完全休眠，避免每 2 秒向全部 UI 线程发 WM_NULL 造成待机唤醒。
+            wake_.wait(lock, [this] { return stopping_ || !paused_; });
+            if (stopping_)
+                return;
+            checkpoint = GetTickCount64();
+            {
+                Registry& reg = registry();
+                std::lock_guard<std::mutex> regLock(reg.mutex);
+                resetFailures(reg.entries);
+            }
+            continue;
+        }
+        if (wake_.wait_for(lock, kProbeInterval, [this] { return stopping_ || paused_; }))
+            continue;
+        if (checkShutdownTimeoutLocked())
+            return;
         lock.unlock();
         const bool resumed = advanceCheckpoint(checkpoint);
         const std::optional<UiHangInfo> hung =
             probeRegisteredWindows(checkpoint, resumed, [this] {
                 std::lock_guard<std::mutex> stopLock(mutex_);
-                return stopping_;
+                return stopping_ || paused_;
             });
         if (hung) {
             // 回调负责结束进程；即使返回也不再继续探测，避免重复处理同一次卡死。

@@ -24,6 +24,24 @@ void writeFile(const std::filesystem::path& path, size_t bytes) {
     file << std::string(bytes, 'x');
 }
 
+void setFileAgeSeconds(const std::filesystem::path& path, int64_t ageSeconds) {
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const uint64_t nowTicks =
+        (static_cast<uint64_t>(now.dwHighDateTime) << 32) | static_cast<uint64_t>(now.dwLowDateTime);
+    const uint64_t targetTicks = nowTicks - static_cast<uint64_t>(ageSeconds) * 10000000ull;
+    FILETIME target{};
+    target.dwLowDateTime = static_cast<DWORD>(targetTicks & 0xFFFFFFFFull);
+    target.dwHighDateTime = static_cast<DWORD>(targetTicks >> 32);
+    HANDLE handle = CreateFileW(path.c_str(), FILE_WRITE_ATTRIBUTES,
+                                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
+                                OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle != INVALID_HANDLE_VALUE) {
+        SetFileTime(handle, nullptr, nullptr, &target);
+        CloseHandle(handle);
+    }
+}
+
 void removeTestDirectory(const std::filesystem::path& dir) {
     std::error_code ec;
     std::filesystem::remove_all(dir, ec);
@@ -121,4 +139,91 @@ TEST_CASE("cache_cleanup.formats_bytes") {
     EXPECT_EQ(cache_cleanup::formatBytes(1536), std::wstring(L"1.5 KB"));
     EXPECT_EQ(cache_cleanup::formatBytes(5ull * 1024 * 1024), std::wstring(L"5.0 MB"));
     EXPECT_EQ(cache_cleanup::formatBytes(3ull * 1024 * 1024 * 1024), std::wstring(L"3.0 GB"));
+}
+
+TEST_CASE("cache_cleanup.evicts_oldest_files_to_low_watermark_and_respects_touch") {
+    const auto dir = makeTestDirectory(L"lru");
+    const auto oldest = dir / L"oldest.json";
+    const auto middle = dir / L"middle.json";
+    const auto newest = dir / L"newest.json";
+    const auto fresh = dir / L"fresh.json";
+    const auto staleTmp = dir / L"orphan.json.tmp.1.2.3";
+    writeFile(oldest, 100);
+    writeFile(middle, 100);
+    writeFile(newest, 100);
+    writeFile(fresh, 100);
+    writeFile(staleTmp, 50);
+
+    setFileAgeSeconds(oldest, 30000);
+    setFileAgeSeconds(middle, 20000);
+    setFileAgeSeconds(newest, 10000);
+    setFileAgeSeconds(staleTmp, 7200);
+
+    // 刷新 oldest 的访问时间，使其成为最近使用文件，转而优先淘汰 middle。
+    cache_cleanup::touchFileMtimeIfStale(oldest.wstring(), 6 * 3600);
+
+    cache_cleanup::LruPolicy policy;
+    policy.maxBytes = 350;
+    policy.lowWatermark = 0.6; // 目标压回 210 B，保留最近使用的 2 个文件
+    policy.graceSeconds = 60;
+    policy.staleTempSeconds = 3600;
+
+    const std::vector<cache_cleanup::FileRule> rules{{dir.wstring(), L"", L".json", L""}};
+    const cache_cleanup::EvictionResult res = cache_cleanup::evictLru(rules, policy);
+    EXPECT_EQ(res.removedTempFiles, 1u);
+    EXPECT_EQ(res.removedFiles, 2u);
+    EXPECT_EQ(res.removedBytes, 200u);
+    EXPECT_EQ(res.remainingFiles, 2u);
+    EXPECT_EQ(res.remainingBytes, 200u);
+    EXPECT_TRUE(std::filesystem::exists(oldest));
+    EXPECT_TRUE(std::filesystem::exists(fresh));
+    EXPECT_FALSE(std::filesystem::exists(middle));
+    EXPECT_FALSE(std::filesystem::exists(newest));
+    EXPECT_FALSE(std::filesystem::exists(staleTmp));
+    removeTestDirectory(dir);
+}
+
+TEST_CASE("cache_cleanup.evicts_by_file_count_and_priority_expiry") {
+    const auto dir = makeTestDirectory(L"count-expiry");
+    const auto f1 = dir / L"a.json";
+    const auto f2 = dir / L"b.json";
+    const auto f3 = dir / L"c.json";
+    writeFile(f1, 10);
+    writeFile(f2, 10);
+    writeFile(f3, 10);
+    setFileAgeSeconds(f1, 2000);
+    setFileAgeSeconds(f2, 5000);
+    setFileAgeSeconds(f3, 1000);
+
+    cache_cleanup::LruPolicy policy;
+    policy.maxFiles = 2;
+    policy.lowWatermark = 0.5; // 压回 1 个文件
+    policy.graceSeconds = 0;
+    policy.priorityExpireSeconds = 4000;
+
+    const std::vector<cache_cleanup::FileRule> rules{{dir.wstring(), L"", L".json", L""}};
+    const cache_cleanup::EvictionResult res = cache_cleanup::evictLru(rules, policy);
+    EXPECT_EQ(res.removedFiles, 2u);
+    EXPECT_EQ(res.remainingFiles, 1u);
+    EXPECT_TRUE(std::filesystem::exists(f3));
+    EXPECT_FALSE(std::filesystem::exists(f1));
+    EXPECT_FALSE(std::filesystem::exists(f2));
+    removeTestDirectory(dir);
+}
+
+TEST_CASE("cache_cleanup.atomic_write_notifies_observer") {
+    const auto dir = makeTestDirectory(L"observer");
+    std::wstring observedDir;
+    uint64_t observedBytes = 0;
+    cache_cleanup::setWriteObserver([&](const std::wstring& d, uint64_t bytes) {
+        observedDir = d;
+        observedBytes = bytes;
+    });
+    const auto path = dir / L"entry.json";
+    const bool ok = cache_cleanup::writeFileAtomic(path.wstring(), std::string_view("{\"ok\":true}"));
+    cache_cleanup::setWriteObserver({});
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(observedDir, dir.wstring());
+    EXPECT_EQ(observedBytes, 11u);
+    removeTestDirectory(dir);
 }

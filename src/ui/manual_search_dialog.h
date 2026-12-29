@@ -23,7 +23,8 @@ struct ManualSearchAiSettings {
 
 // 用户发起 AI 请求时读取的服务配置（含 API Key，只按值传递）与缓存目录。
 struct ManualSearchAiService {
-    AiServiceConfig service;
+    AiServiceConfig service;           // AI 翻译 / 罗马音使用
+    AiServiceConfig trackMatchService; // AI 填充（歌曲识别）使用；model 为空时回退 service
     std::wstring secondaryCacheDir;
     std::wstring trackMatchCacheDir;
 };

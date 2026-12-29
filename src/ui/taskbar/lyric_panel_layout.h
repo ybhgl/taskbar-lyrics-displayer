@@ -35,23 +35,51 @@ struct LyricPanelProjection {
 LyricPanelProjection projectLyricPanel(int contentWidth, int contentHeight, int pitchDeg,
                                        int yawDeg);
 
-// 歌词面板的滚动位置，以行号为单位。换行时从当前位置缓动到目标行，被打断时从当前位置
-// 重新起步；跨度过大（拖动进度、快速切行）或目标无效时直接跳到目标。
+// 歌词面板的滚动位置，以行号为单位。换行时使用解析二阶阻尼弹簧平滑过渡到目标行，
+// 被打断时继承当前位置与速度连续起步；被动跟随跨度过大时直接跳到目标，临时浏览与自动回弹则保持平滑。
 class LyricPanelScroll {
 public:
-    static constexpr float kDurationMs = 460.0f;
+    enum class Mode { Follow, Browse, SeekPending };
+
     static constexpr int kMaxAnimatedLines = 3;
+    static constexpr float kMaxReturnAnimatedLines = 12.0f;
+    static constexpr UINT kBrowseReturnMs = 3000;
+    static constexpr UINT kBrowseHoverExtendMs = 1000;
+    static constexpr UINT kSeekPendingTimeoutMs = 1500;
 
     void reset(int line);
     void retarget(int line, ULONGLONG now, bool animate);
+    // 滚轮临时浏览：以行号为目标连续步进并刷新自动回弹截止时间。
+    bool scrollBy(int deltaLines, int lineCount, ULONGLONG now, bool animate);
+    // 点击任意行发起跳转：将视图平滑对齐到目标行并短暂等待播放进度追上；点当前行直接恢复跟随。
+    bool beginSeekPending(int line, int currentFocusLine, int lineCount, ULONGLONG now,
+                          bool animate);
+    // 结束临时浏览或等待态，借阻尼弹簧平滑回弹到当前播放行。
+    bool returnToFollow(int focusLine, ULONGLONG now, bool animate);
+    // 同步当前播放行：浏览态保持用户位置，等待态在进度追上或超时后恢复跟随。返回是否刚退出手动/等待态。
+    bool syncFocus(int focusLine, ULONGLONG now, bool animate);
+    // 浏览态下主动移动指针瞄准行时，若距离回弹不足 minRemainingMs 则补足，返回新的剩余等待时长或 0。
+    UINT extendBrowseDeadline(ULONGLONG now, UINT minRemainingMs = kBrowseHoverExtendMs);
+    UINT remainingDeadlineMs(ULONGLONG now) const;
     float position(ULONGLONG now) const;
     bool animating(ULONGLONG now) const;
     int target() const { return target_; }
+    Mode mode() const { return mode_; }
+    bool browsing() const { return mode_ == Mode::Browse; }
+    bool seeking() const { return mode_ == Mode::SeekPending; }
+    bool manualActive() const { return mode_ != Mode::Follow; }
 
 private:
+    void evaluate(ULONGLONG now, float& pos, float& vel) const;
+    void retargetSmooth(int line, ULONGLONG now, bool animate, float maxSpan);
+
+    Mode mode_ = Mode::Follow;
     int target_ = -1;
     float from_ = -1.0f;
+    float velocity_ = 0.0f; // 行/秒
     ULONGLONG startMs_ = 0;
+    ULONGLONG deadlineMs_ = 0;
+    int seekBaselineFocus_ = -1;
 };
 
 // heights[i] 为第 firstLine + i 行的占位高度；offsets[i] 写入该行中心相对滚动位置的纵向偏移。
@@ -67,6 +95,9 @@ struct LyricPanelRowStyle {
 // distance 为行号与滚动位置之差的绝对值；越靠近焦点越大越清晰，接近可视区上下边缘时淡出。
 LyricPanelRowStyle lyricPanelRowStyle(float distance, float offsetY, float halfAreaHeight,
                                       float rowHeight);
+
+// 远离焦点行的景深模糊标准差（DIP）：焦点保护区内为 0，随后按距离与强度百分比平滑递增。
+float lyricPanelBlurSigma(float distance, int strengthPercent);
 
 // 扇形排列：各行绕同一圆心像指针一样展开，焦点行保持水平。圆心位于歌词区外侧，
 // 左对齐与居中时在左侧（播放推进时逆时针转动），右对齐时在右侧（顺时针转动）。
@@ -88,5 +119,36 @@ struct LyricPanelFanRow {
 
 // offsetY 为平行排列下该行中心相对焦点行的纵向偏移，按弧长换算为转角。
 LyricPanelFanRow lyricPanelFanRow(const LyricPanelFan& fan, float offsetY);
+
+struct LyricPanelLayoutParams {
+    float areaX = 0.0f;
+    float areaTop = 0.0f;
+    float areaWidth = 0.0f;
+    float areaHeight = 0.0f;
+    LyricAlignment alignment = LyricAlignment::Center;
+    bool fan = false;
+    int fanCurvature = 50;
+};
+
+struct LyricPanelRowGeometry {
+    int line = -1;
+    float rowCenter = 0.0f; // 平行排列下为 centerY + offset，扇形排列下为 centerY（绘制前再绕 pivot 旋转）
+    float height = 0.0f;    // 行占位高度（含行距）
+    float angleDeg = 0.0f;  // 平行排列为 0，扇形排列为绕 pivot 的转角
+    float distance = 0.0f;  // |line - position|
+    LyricPanelRowStyle style{};
+    bool visible = false;
+};
+
+// 绘制与命中测试共用的可见行几何计算，保证平行与扇形排列下所见即所点。
+void layoutLyricPanelRows(std::span<const float> heights, int firstLine, float position,
+                          const LyricPanelLayoutParams& params,
+                          std::span<LyricPanelRowGeometry> outRows,
+                          LyricPanelFan* outFan = nullptr);
+
+// 面板内容坐标（DIP，已还原 3D 倾斜）命中测试；返回命中的歌词行号，未命中返回 -1。
+int hitTestLyricPanelRow(std::span<const LyricPanelRowGeometry> rows,
+                         const LyricPanelLayoutParams& params, const LyricPanelFan& fan,
+                         float xDip, float yDip);
 
 } // namespace taskbar_detail

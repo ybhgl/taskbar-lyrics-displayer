@@ -36,6 +36,7 @@ public:
     // 只把命令放入发送队列，不等待写入管道；子进程被冻结时也不会阻塞调用线程。
     // 子进程未连接（启动前、重启间隙或已停止）或队列已满时返回 false，命令被丢弃。
     bool send(smtc_ipc::Writer& message);
+    SmtcHostDiagnostics diagnostics() const;
 
 private:
     void run();
@@ -49,10 +50,12 @@ private:
     std::atomic<bool> stopping_{false};
     HANDLE job_ = nullptr;
     HANDLE stopEvent_ = nullptr;
-    // process_ 由 stateMutex_ 保护；命令队列由 queueMutex_ 保护；
+    // process_ 与 diag_ 由 stateMutex_ 保护；命令队列由 queueMutex_ 保护；
     // writer_ 与 eventRead_ 只在读取线程使用。
-    std::mutex stateMutex_;
+    mutable std::mutex stateMutex_;
     HANDLE process_ = nullptr;
+    SmtcHostDiagnostics diag_;
+    std::atomic<uint64_t> commandOverflowCount_{0};
     std::mutex queueMutex_;
     std::condition_variable queueCv_;
     std::deque<std::vector<uint8_t>> queue_;

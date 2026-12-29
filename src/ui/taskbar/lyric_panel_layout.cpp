@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
+#include <vector>
 
 namespace taskbar_detail {
 namespace {
@@ -21,6 +23,21 @@ constexpr float kFanRadiusAtFullCurvature = 0.6f;
 // 超过该转角的行接近竖直，不再绘制。
 constexpr float kFanMaxAngleDeg = 80.0f;
 constexpr float kRadToDeg = 57.29577951f;
+
+// 物理弹簧滚动参数：接近临界阻尼的轻度欠阻尼，切行顺滑且几乎无多余回弹晃动。
+constexpr float kSpringOmega = 12.0f;       // 自然角频率（rad/s）
+constexpr float kSpringZeta = 0.90f;        // 阻尼比（< 1 欠阻尼）
+constexpr float kSpringMaxSeconds = 1.4f;   // 兜底上限时长，避免极小残差久不收敛
+constexpr float kSpringPosEpsilon = 0.002f; // 静止位置阈值（行）
+constexpr float kSpringVelEpsilon = 0.008f; // 静止速度阈值（行/秒）
+
+// 景深模糊参数：焦点保护区保持锐利，远离焦点后按距离平滑加深。
+constexpr float kBlurDeadZone = 0.35f;
+constexpr float kBlurFullDistance = 2.65f;
+constexpr float kBlurMinMaxSigma = 0.6f;
+constexpr float kBlurMaxSigma = 3.8f;
+constexpr float kPanelHitMinOpacity = 0.08f;
+constexpr float kPanelRowHoverPadX = 6.0f;
 
 D2D1_POINT_2F project(const D2D1_MATRIX_4X4_F& m, float x, float y) {
     const float px = x * m._11 + y * m._21 + m._41;
@@ -122,36 +139,203 @@ LyricPanelProjection projectLyricPanel(int contentWidth, int contentHeight, int 
 }
 
 void LyricPanelScroll::reset(int line) {
+    mode_ = Mode::Follow;
     target_ = line;
     from_ = static_cast<float>(line);
+    velocity_ = 0.0f;
     startMs_ = 0;
+    deadlineMs_ = 0;
+    seekBaselineFocus_ = -1;
+}
+
+void LyricPanelScroll::evaluate(ULONGLONG now, float& pos, float& vel) const {
+    const float target = static_cast<float>(target_);
+    if (startMs_ == 0 || now <= startMs_) {
+        pos = startMs_ == 0 ? target : from_;
+        vel = startMs_ == 0 ? 0.0f : velocity_;
+        return;
+    }
+    const float t = static_cast<float>(now - startMs_) * 0.001f;
+    if (t >= kSpringMaxSeconds) {
+        pos = target;
+        vel = 0.0f;
+        return;
+    }
+    const float x0 = from_ - target;
+    const float v0 = velocity_;
+    const float decay = kSpringZeta * kSpringOmega;
+    const float omegaD = kSpringOmega * std::sqrt(1.0f - kSpringZeta * kSpringZeta);
+    const float b = (v0 + decay * x0) / omegaD;
+    const float env = std::exp(-decay * t);
+    const float c = std::cos(omegaD * t);
+    const float s = std::sin(omegaD * t);
+    const float x = env * (x0 * c + b * s);
+    const float v = env * ((b * omegaD - x0 * decay) * c - (x0 * omegaD + b * decay) * s);
+    if (std::abs(x) < kSpringPosEpsilon && std::abs(v) < kSpringVelEpsilon) {
+        pos = target;
+        vel = 0.0f;
+        return;
+    }
+    pos = target + x;
+    vel = v;
+}
+
+void LyricPanelScroll::retargetSmooth(int line, ULONGLONG now, bool animate, float maxSpan) {
+    if (line < 0) {
+        target_ = line;
+        from_ = static_cast<float>(line);
+        velocity_ = 0.0f;
+        startMs_ = 0;
+        return;
+    }
+    if (line == target_)
+        return;
+    float current = static_cast<float>(target_);
+    float currentVel = 0.0f;
+    evaluate(now, current, currentVel);
+    if (!animate || target_ < 0) {
+        target_ = line;
+        from_ = static_cast<float>(line);
+        velocity_ = 0.0f;
+        startMs_ = 0;
+        return;
+    }
+    const float target = static_cast<float>(line);
+    const float diff = current - target;
+    if (maxSpan > 0.0f && std::abs(diff) > maxSpan) {
+        // 跨度过大时收敛起步距离，既保留平滑阻尼回弹感，也避免单帧扫过数十行触发布局重建。
+        current = target + (diff > 0.0f ? maxSpan : -maxSpan);
+        currentVel = std::clamp(currentVel, -12.0f, 12.0f);
+    } else {
+        currentVel = std::clamp(currentVel, -24.0f, 24.0f);
+    }
+    from_ = current;
+    velocity_ = currentVel;
+    target_ = line;
+    startMs_ = now;
 }
 
 void LyricPanelScroll::retarget(int line, ULONGLONG now, bool animate) {
     if (line == target_)
         return;
-    const float current = position(now);
+    float current = static_cast<float>(target_);
+    float currentVel = 0.0f;
+    evaluate(now, current, currentVel);
     if (!animate || target_ < 0 || line < 0 ||
         std::abs(static_cast<float>(line) - current) > static_cast<float>(kMaxAnimatedLines)) {
         reset(line);
         return;
     }
     from_ = current;
+    velocity_ = std::clamp(currentVel, -24.0f, 24.0f);
     target_ = line;
     startMs_ = now;
 }
 
+bool LyricPanelScroll::scrollBy(int deltaLines, int lineCount, ULONGLONG now, bool animate) {
+    if (lineCount <= 0 || deltaLines == 0)
+        return false;
+    const int maxLine = lineCount - 1;
+    // 前奏期间首次滚动直接从第 0 行起展开全曲，不跳过首句。
+    const int nextTarget =
+        (mode_ == Mode::Follow && target_ < 0)
+            ? 0
+            : std::clamp(std::clamp(target_, 0, maxLine) + deltaLines, 0, maxLine);
+    mode_ = Mode::Browse;
+    deadlineMs_ = now + kBrowseReturnMs;
+    seekBaselineFocus_ = -1;
+    retargetSmooth(nextTarget, now, animate, kMaxReturnAnimatedLines);
+    return true;
+}
+
+bool LyricPanelScroll::beginSeekPending(int line, int currentFocusLine, int lineCount,
+                                        ULONGLONG now, bool animate) {
+    if (lineCount <= 0 || line < 0 || line >= lineCount || line == currentFocusLine) {
+        returnToFollow(currentFocusLine, now, animate);
+        return false;
+    }
+    mode_ = Mode::SeekPending;
+    seekBaselineFocus_ = currentFocusLine;
+    deadlineMs_ = now + kSeekPendingTimeoutMs;
+    retargetSmooth(line, now, animate, kMaxReturnAnimatedLines);
+    return true;
+}
+
+bool LyricPanelScroll::returnToFollow(int focusLine, ULONGLONG now, bool animate) {
+    if (mode_ == Mode::Follow) {
+        retarget(focusLine, now, animate);
+        return false;
+    }
+    mode_ = Mode::Follow;
+    deadlineMs_ = 0;
+    seekBaselineFocus_ = -1;
+    if (focusLine < 0) {
+        reset(-1);
+        return true;
+    }
+    retargetSmooth(focusLine, now, animate, kMaxReturnAnimatedLines);
+    return true;
+}
+
+bool LyricPanelScroll::syncFocus(int focusLine, ULONGLONG now, bool animate) {
+    if (mode_ == Mode::Follow) {
+        retarget(focusLine, now, animate);
+        return false;
+    }
+    if (mode_ == Mode::Browse)
+        return false;
+    // 等待跳转态：播放进度切到目标行附近即确认成功并无缝切回跟随；超时未生效则回弹回真实当前句。
+    const bool seekArrived =
+        focusLine == target_ ||
+        (focusLine >= 0 && focusLine != seekBaselineFocus_ && std::abs(focusLine - target_) <= 1);
+    if (seekArrived) {
+        mode_ = Mode::Follow;
+        deadlineMs_ = 0;
+        seekBaselineFocus_ = -1;
+        retarget(focusLine, now, animate);
+        return true;
+    }
+    if (deadlineMs_ != 0 && now >= deadlineMs_) {
+        returnToFollow(focusLine, now, animate);
+        return true;
+    }
+    return false;
+}
+
+UINT LyricPanelScroll::extendBrowseDeadline(ULONGLONG now, UINT minRemainingMs) {
+    if (mode_ != Mode::Browse || minRemainingMs == 0)
+        return 0;
+    const ULONGLONG floorDeadline = now + minRemainingMs;
+    if (deadlineMs_ >= floorDeadline)
+        return 0;
+    deadlineMs_ = floorDeadline;
+    return minRemainingMs;
+}
+
+UINT LyricPanelScroll::remainingDeadlineMs(ULONGLONG now) const {
+    if (mode_ == Mode::Follow || deadlineMs_ == 0 || now >= deadlineMs_)
+        return 0;
+    return static_cast<UINT>(deadlineMs_ - now);
+}
+
 float LyricPanelScroll::position(ULONGLONG now) const {
-    if (!animating(now))
-        return static_cast<float>(target_);
-    const float t = std::clamp(static_cast<float>(now - startMs_) / kDurationMs, 0.0f, 1.0f);
-    const float eased = 1.0f - (1.0f - t) * (1.0f - t) * (1.0f - t);
-    return from_ + (static_cast<float>(target_) - from_) * eased;
+    float pos = static_cast<float>(target_);
+    float vel = 0.0f;
+    evaluate(now, pos, vel);
+    return pos;
 }
 
 bool LyricPanelScroll::animating(ULONGLONG now) const {
-    return startMs_ != 0 && now >= startMs_ &&
-           static_cast<float>(now - startMs_) < kDurationMs;
+    if (startMs_ == 0 || now < startMs_)
+        return false;
+    const float t = static_cast<float>(now - startMs_) * 0.001f;
+    if (t >= kSpringMaxSeconds)
+        return false;
+    float pos = static_cast<float>(target_);
+    float vel = 0.0f;
+    evaluate(now, pos, vel);
+    return std::abs(pos - static_cast<float>(target_)) >= kSpringPosEpsilon ||
+           std::abs(vel) >= kSpringVelEpsilon;
 }
 
 void lyricPanelRowOffsets(std::span<const float> heights, int firstLine, float position,
@@ -188,6 +372,20 @@ LyricPanelRowStyle lyricPanelRowStyle(float distance, float offsetY, float halfA
     return style;
 }
 
+float lyricPanelBlurSigma(float distance, int strengthPercent) {
+    if (distance <= kBlurDeadZone)
+        return 0.0f;
+    const float t = std::clamp((distance - kBlurDeadZone) / kBlurFullDistance, 0.0f, 1.0f);
+    const float curve = t * (0.65f + 0.35f * t);
+    const float strength =
+        static_cast<float>(
+            std::clamp(strengthPercent, kFloatingPanelDepthBlurMin, kFloatingPanelDepthBlurMax) -
+            kFloatingPanelDepthBlurMin) /
+        static_cast<float>(kFloatingPanelDepthBlurMax - kFloatingPanelDepthBlurMin);
+    const float maxSigma = kBlurMinMaxSigma + (kBlurMaxSigma - kBlurMinMaxSigma) * strength;
+    return curve * maxSigma;
+}
+
 LyricPanelFan lyricPanelFan(float areaX, float areaWidth, float centerY, LyricAlignment alignment,
                             int curvaturePercent) {
     LyricPanelFan fan;
@@ -215,6 +413,82 @@ LyricPanelFanRow lyricPanelFanRow(const LyricPanelFan& fan, float offsetY) {
     row.angleDeg = angleDeg * fan.direction;
     row.offsetY = fan.fadeRadius * std::sin(angle);
     return row;
+}
+
+void layoutLyricPanelRows(std::span<const float> heights, int firstLine, float position,
+                          const LyricPanelLayoutParams& params,
+                          std::span<LyricPanelRowGeometry> outRows, LyricPanelFan* outFan) {
+    const size_t count = std::min(heights.size(), outRows.size());
+    const float centerY = params.areaTop + params.areaHeight * 0.5f;
+    const LyricPanelFan fan = lyricPanelFan(params.areaX, params.areaWidth, centerY,
+                                            params.alignment, params.fanCurvature);
+    if (outFan)
+        *outFan = fan;
+    if (count == 0)
+        return;
+    std::vector<float> offsets(count);
+    lyricPanelRowOffsets(heights.first(count), firstLine, position, offsets);
+    const float halfAreaHeight = params.areaHeight * 0.5f;
+    for (size_t i = 0; i < count; ++i) {
+        LyricPanelRowGeometry& row = outRows[i];
+        row = {};
+        const int line = firstLine + static_cast<int>(i);
+        row.line = line;
+        row.height = heights[i];
+        row.distance = std::abs(static_cast<float>(line) - position);
+        float offset = offsets[i];
+        if (params.fan) {
+            const auto fanRow = lyricPanelFanRow(fan, offsets[i]);
+            if (!fanRow.visible)
+                continue;
+            offset = fanRow.offsetY;
+            row.rowCenter = centerY;
+            row.angleDeg = fanRow.angleDeg;
+        } else {
+            row.rowCenter = centerY + offset;
+            row.angleDeg = 0.0f;
+        }
+        row.style = lyricPanelRowStyle(row.distance, offset, halfAreaHeight, row.height);
+        row.visible = row.style.opacity > 0.01f;
+    }
+}
+
+int hitTestLyricPanelRow(std::span<const LyricPanelRowGeometry> rows,
+                         const LyricPanelLayoutParams& params, const LyricPanelFan& fan,
+                         float xDip, float yDip) {
+    if (rows.empty() || params.areaWidth <= 0.0f || params.areaHeight <= 0.0f)
+        return -1;
+    const float minX = params.areaX - kPanelRowHoverPadX;
+    const float maxX = params.areaX + params.areaWidth + kPanelRowHoverPadX;
+    if (xDip < minX || xDip > maxX || yDip < params.areaTop ||
+        yDip > params.areaTop + params.areaHeight)
+        return -1;
+    int bestLine = -1;
+    float bestDistance = (std::numeric_limits<float>::max)();
+    for (const auto& row : rows) {
+        if (!row.visible || row.line < 0 || row.style.opacity <= kPanelHitMinOpacity)
+            continue;
+        float localX = xDip;
+        float localY = yDip;
+        if (params.fan) {
+            const float rad = row.angleDeg / kRadToDeg;
+            const float c = std::cos(rad);
+            const float s = std::sin(rad);
+            const float dx = xDip - fan.pivot.x;
+            const float dy = yDip - fan.pivot.y;
+            // D2D 顺时针旋转矩阵的逆变换。
+            localX = fan.pivot.x + dx * c + dy * s;
+            localY = fan.pivot.y - dx * s + dy * c;
+        }
+        if (localX < minX || localX > maxX)
+            continue;
+        const float dyRow = std::abs(localY - row.rowCenter);
+        if (dyRow <= row.height * 0.5f && dyRow < bestDistance) {
+            bestDistance = dyRow;
+            bestLine = row.line;
+        }
+    }
+    return bestLine;
 }
 
 } // namespace taskbar_detail

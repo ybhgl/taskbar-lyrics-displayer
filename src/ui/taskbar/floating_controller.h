@@ -36,9 +36,10 @@ struct FloatingLayoutChange {
     bool invertBackgroundChanged = false;
     bool lockedChanged = false;
     bool topmostChanged = false;
-    // 歌词面板缩放改变字号；行数、倾斜角、头部显隐与行排列只改变几何。
+    // 歌词面板缩放改变字号；行数、倾斜角、头部显隐与行排列只改变几何；景深模糊只触发重绘。
     bool panelScaleChanged = false;
     bool panelGeometryChanged = false;
+    bool panelBlurChanged = false;
 };
 
 // 歌词面板内容区（未倾斜前，DIP，相对内容左上角）的分区。
