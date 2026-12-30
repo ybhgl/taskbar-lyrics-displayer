@@ -90,8 +90,8 @@ enum class InterludeIndicatorStyle {
     AudioPulse,
 };
 
-// 切歌弹窗停靠位置（按设置页 2 行 × 3 列顺序排列；默认中下）。
-enum class SongToastPosition {
+// 切歌弹窗与低电量提醒共用的停靠位置（按设置页 2 行 × 3 列顺序排列；默认中下）。
+enum class ToastPosition {
     TopLeft = 0,
     TopCenter = 1,
     TopRight = 2,

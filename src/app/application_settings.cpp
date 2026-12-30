@@ -1504,8 +1504,8 @@ void App::applySongToastFollowMouseMonitor(bool follow) {
 }
 
 void App::applySongToastPosition(int position) {
-    const int clamped = std::clamp(position, 0, static_cast<int>(SongToastPosition::BottomRight));
-    settings_.songToastPosition_ = static_cast<SongToastPosition>(clamped);
+    const int clamped = std::clamp(position, 0, static_cast<int>(ToastPosition::BottomRight));
+    settings_.songToastPosition_ = static_cast<ToastPosition>(clamped);
     if (songToast_)
         songToast_->setPosition(settings_.songToastPosition_);
     logSettingInt(L"song-toast-position", clamped);
@@ -1730,7 +1730,7 @@ void App::previewBatteryAlert() {
             return;
         toast->setEnabled(true);
         toast->setDurationSec(settings_.batteryAlertDurationSec_);
-        toast->setPlacementTop(settings_.batteryAlertTop_);
+        toast->setPosition(settings_.batteryAlertPosition_);
         toast->setFollowMouseMonitor(settings_.batteryAlertFollowMouseMonitor_);
         batteryAlertToast_ = std::move(toast);
     }
@@ -1741,10 +1741,11 @@ void App::previewBatteryAlert() {
 }
 
 void App::applyBatteryAlertPosition(int position) {
-    settings_.batteryAlertTop_ = position == 0;
+    const int clamped = std::clamp(position, 0, static_cast<int>(ToastPosition::BottomRight));
+    settings_.batteryAlertPosition_ = static_cast<ToastPosition>(clamped);
     if (batteryAlertToast_)
-        batteryAlertToast_->setPlacementTop(settings_.batteryAlertTop_);
-    logSettingInt(L"battery-alert-position", settings_.batteryAlertTop_ ? 0 : 1);
+        batteryAlertToast_->setPosition(settings_.batteryAlertPosition_);
+    logSettingInt(L"battery-alert-position", clamped);
     saveSettings();
 }
 
@@ -1996,7 +1997,7 @@ void App::notifyBatteryAlert(const battery_alert::AlertEvent& event,
             return;
         toast->setEnabled(true);
         toast->setDurationSec(settings_.batteryAlertDurationSec_);
-        toast->setPlacementTop(settings_.batteryAlertTop_);
+        toast->setPosition(settings_.batteryAlertPosition_);
         toast->setFollowMouseMonitor(settings_.batteryAlertFollowMouseMonitor_);
         batteryAlertToast_ = std::move(toast);
     }
@@ -3796,7 +3797,7 @@ SettingsState App::currentSettingsState() const {
     st.batteryAlertEnabled = settings_.batteryAlertEnabled_;
     st.batteryAlertDurationSec = settings_.batteryAlertDurationSec_;
     st.batteryAlertSkipFullscreen = settings_.batteryAlertSkipFullscreen_;
-    st.batteryAlertPosition = settings_.batteryAlertTop_ ? 0 : 1;
+    st.batteryAlertPosition = static_cast<int>(settings_.batteryAlertPosition_);
     st.batteryAlertFollowMouseMonitor = settings_.batteryAlertFollowMouseMonitor_;
     st.batteryAlertSummary = batteryAlertSummary();
     st.taskbarThemeMode = settings_.taskbarThemeMode_;

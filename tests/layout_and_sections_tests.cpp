@@ -917,6 +917,7 @@ TEST_CASE("settings_sections.battery_alert_popup_rows_and_commands") {
     sections.state.renderMode = 0;
     sections.state.batteryAlertEnabled = true;
     sections.state.batteryAlertSkipFullscreen = true;
+    sections.state.batteryAlertPosition = 4;
     sections.create();
 
     auto* toggle = sections.findRow(settings_ui::kIdBatteryAlert);
@@ -933,22 +934,32 @@ TEST_CASE("settings_sections.battery_alert_popup_rows_and_commands") {
         return;
     EXPECT_TRUE(toggle->enabled && devices->enabled && duration->enabled && skip->enabled &&
                 monitor->enabled && position->enabled && preview->enabled);
-    // 低电量提醒沿用切歌弹窗的说明行样式与位置卡片高度。
+    // 低电量提醒沿用切歌弹窗的说明行样式、六方位位置卡片与高度。
     EXPECT_EQ(skip->text, L"全屏应用时关闭弹窗");
     EXPECT_EQ(monitor->hint, L"弹窗出现时确定，之后不随鼠标移动。");
     EXPECT_EQ(position->height, settings_ui::kSongToastPositionRowH);
+    EXPECT_EQ(position->options.size(), 6u);
+    EXPECT_EQ(position->selected, 4);
+    EXPECT_EQ(position->options,
+              (std::vector<std::wstring>{L"左上", L"中上", L"右上", L"左下", L"中下", L"右下"}));
     EXPECT_EQ(preview->controlText, L"预览弹窗");
     EXPECT_TRUE(devices->nested && duration->nested && skip->nested);
 
     bool skipChanged = false;
     bool previewed = false;
+    int batteryPosition = -1;
     sections.actions.onBatteryAlertSkipFullscreen = [&](bool on) { skipChanged = !on; };
     sections.actions.onPreviewBatteryAlert = [&] { previewed = true; };
+    sections.actions.onBatteryAlertPosition = [&](int position) { batteryPosition = position; };
     sections.onCommand(settings_ui::kIdBatteryAlertSkipFullscreen);
     EXPECT_FALSE(sections.state.batteryAlertSkipFullscreen);
     EXPECT_TRUE(skipChanged);
     sections.onCommand(settings_ui::kIdBatteryAlertPreview);
     EXPECT_TRUE(previewed);
+    position->selected = 0;
+    sections.onCommand(settings_ui::kIdBatteryAlertPosition);
+    EXPECT_EQ(sections.state.batteryAlertPosition, 0);
+    EXPECT_EQ(batteryPosition, 0);
 
     auto updated = sections.state;
     updated.batteryAlertSkipFullscreen = true;

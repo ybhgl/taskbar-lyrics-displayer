@@ -739,9 +739,9 @@ void SettingsArtwork::drawCoverEffectArtwork(fluent::FluentDialogSurface::Painte
     drawLine(cartridge, point(0.75f, 0.70f), point(0.71f, 0.79f), std::max(1.5f, size * 0.07f));
 }
 
-void SettingsArtwork::drawSongToastPositionArtwork(fluent::FluentDialogSurface::Painter& painter,
+void SettingsArtwork::drawToastPositionArtwork(fluent::FluentDialogSurface::Painter& painter,
                                                    const D2D1_RECT_F& bounds,
-                                                   SongToastPosition position, bool enabled) {
+                                                   ToastPosition position, bool enabled) {
     const auto& p = painter.colors();
     const auto tone = [enabled](D2D1_COLOR_F color) {
         if (!enabled)
@@ -754,7 +754,7 @@ void SettingsArtwork::drawSongToastPositionArtwork(fluent::FluentDialogSurface::
             painter.target()->DrawLine(from, to, brush, stroke);
     };
 
-    // 用简化的屏幕框表示位置参照，按 6 个停靠方位摆放带微光边和进度条的示意弹窗。
+    // 用简化的屏幕框表示位置参照，按 6 个停靠方位摆放不带描边、带进度条的示意弹窗。
     const D2D1_RECT_F screen = D2D1::RectF(bounds.left + 1.0f, bounds.top + 1.0f,
                                            bounds.right - 1.0f, bounds.bottom - 1.0f);
     painter.fillRoundRect(tone(p.controlFill), screen, 7.0f);
@@ -765,13 +765,13 @@ void SettingsArtwork::drawSongToastPositionArtwork(fluent::FluentDialogSurface::
     drawLine(p.separator, D2D1::Point2F(screen.left + 10.0f, centerY),
              D2D1::Point2F(screen.right - 10.0f, centerY), 1.0f);
 
-    const bool top = position == SongToastPosition::TopLeft ||
-                     position == SongToastPosition::TopCenter ||
-                     position == SongToastPosition::TopRight;
-    const bool left = position == SongToastPosition::TopLeft ||
-                      position == SongToastPosition::BottomLeft;
-    const bool right = position == SongToastPosition::TopRight ||
-                       position == SongToastPosition::BottomRight;
+    const bool top = position == ToastPosition::TopLeft ||
+                     position == ToastPosition::TopCenter ||
+                     position == ToastPosition::TopRight;
+    const bool left = position == ToastPosition::TopLeft ||
+                      position == ToastPosition::BottomLeft;
+    const bool right = position == ToastPosition::TopRight ||
+                       position == ToastPosition::BottomRight;
 
     const float toastW = std::min(48.0f, std::max(32.0f, screenW * 0.56f));
     const float toastH = 18.0f;
@@ -787,7 +787,6 @@ void SettingsArtwork::drawSongToastPositionArtwork(fluent::FluentDialogSurface::
         D2D1::RectF(toastLeft, toastTop, toastLeft + toastW, toastTop + toastH);
     const float toastRadius = 4.0f;
     painter.fillRoundRect(tone(p.listSelected), toast, toastRadius);
-    painter.strokeRoundRect(tone(p.accent), toast, 1.0f, toastRadius);
 
     const float coverSize = toastH - 6.0f;
     const D2D1_RECT_F cover = D2D1::RectF(toast.left + 3.0f, toast.top + 2.5f,

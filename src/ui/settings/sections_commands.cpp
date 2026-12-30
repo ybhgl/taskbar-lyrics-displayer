@@ -943,7 +943,7 @@ void SettingsSections::handleCommand(int id, int option) {
             actions.onBatteryAlertSkipFullscreen(row->checked);
         break;
     case kIdBatteryAlertPosition:
-        state.batteryAlertPosition = std::clamp(row->selected, 0, 1);
+        state.batteryAlertPosition = std::clamp(row->selected, 0, 5);
         if (actions.onBatteryAlertPosition)
             actions.onBatteryAlertPosition(state.batteryAlertPosition);
         break;

@@ -140,13 +140,13 @@ struct AppSettings {
     bool songToastEnabled_ = false;
     int songToastDurationSec_ = 4;
     bool songToastSkipFullscreen_ = true; // 前台有全屏应用时不弹出
-    SongToastPosition songToastPosition_ = SongToastPosition::BottomCenter;
+    ToastPosition songToastPosition_ = ToastPosition::BottomCenter;
     bool songToastFollowMouseMonitor_ = false;
     // 低电量提醒：独立于切歌弹窗的显示偏好，按设备保存阈值与是否启用。
     bool batteryAlertEnabled_ = false;
     int batteryAlertDurationSec_ = 4;
     bool batteryAlertSkipFullscreen_ = true; // 前台有全屏应用时不弹出
-    bool batteryAlertTop_ = false; // true 中上，false 中下（默认）
+    ToastPosition batteryAlertPosition_ = ToastPosition::BottomCenter;
     bool batteryAlertFollowMouseMonitor_ = false;
     std::vector<battery_alert::DeviceRule> batteryAlertDevices_;
     bool songToastInteractive_ = false; // false 鼠标穿透（默认），true 允许悬停暂停与切歌控制

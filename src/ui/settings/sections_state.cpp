@@ -896,7 +896,7 @@ void SettingsSections::syncBatteryAlertRows(const SettingsState& s) {
     if (auto* row = findRow(kIdBatteryAlertSkipFullscreen))
         row->checked = s.batteryAlertSkipFullscreen;
     if (auto* row = findRow(kIdBatteryAlertPosition))
-        row->selected = std::clamp(s.batteryAlertPosition, 0, 1);
+        row->selected = std::clamp(s.batteryAlertPosition, 0, 5);
     if (auto* row = findRow(kIdBatteryAlertMonitor))
         row->selected = s.batteryAlertFollowMouseMonitor ? 1 : 0;
     if (auto* row = findRow(kIdBatteryAlertDevices))

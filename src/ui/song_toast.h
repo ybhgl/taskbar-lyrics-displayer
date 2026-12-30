@@ -10,7 +10,7 @@
 #include <windows.h>
 
 // 切歌时在所选显示器短暂弹出的圆角歌曲卡片。
-// 独立置顶窗口：圆角封面 + 两行标题与艺术家 + 底边倒计时进度条 + 专辑主色微光描边，
+// 独立置顶窗口：圆角封面 + 两行标题与艺术家 + 底边倒计时进度条，外观与低电量提醒一致；
 // 磨砂半透明背景并依据背后内容明暗自动切换文字颜色；默认鼠标穿透，开启交互模式后
 // 悬停暂停倒计时并在右侧显示上一首、播放/暂停与下一首按钮。
 // 窗口、设备链与绘制资源由专用 UI 线程拥有：创建与销毁同步等待，其余操作按值异步投递，
@@ -30,7 +30,7 @@ public:
     // 自动收起前的停留秒数（1~10）
     void setDurationSec(int seconds);
     // 目标显示器停靠位置：中上、中下与四个角落
-    void setPosition(SongToastPosition position);
+    void setPosition(ToastPosition position);
     void setFollowMouseMonitor(bool follow);
     void setCardTheme(const PopupCardTheme& theme);
     // true 允许悬停暂停倒计时并点击播放控制按钮，false 保持鼠标穿透

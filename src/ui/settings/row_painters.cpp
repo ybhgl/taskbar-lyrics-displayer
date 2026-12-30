@@ -240,7 +240,7 @@ void drawSongToastPositionRadio(fluent::FluentDialogSurface::Painter& painter,
     const float gridH = row.controlRect.bottom - row.controlRect.top;
     row.optionRects.clear();
     const size_t count = std::min<size_t>(
-        row.options.size(), static_cast<size_t>(SongToastPosition::BottomRight) + 1);
+        row.options.size(), static_cast<size_t>(ToastPosition::BottomRight) + 1);
     if (count == 0)
         return;
     const size_t columns = std::min<size_t>(count, 3);
@@ -270,8 +270,8 @@ void drawSongToastPositionRadio(fluent::FluentDialogSurface::Painter& painter,
         const D2D1_RECT_F artwork = D2D1::RectF(
             card.left + (cardW - artworkW) * 0.5f, card.top + 8.0f,
             card.left + (cardW + artworkW) * 0.5f, card.top + 58.0f);
-        ctx.artwork.drawSongToastPositionArtwork(painter, artwork,
-                                                 static_cast<SongToastPosition>(i), row.enabled);
+        ctx.artwork.drawToastPositionArtwork(painter, artwork,
+                                             static_cast<ToastPosition>(i), row.enabled);
 
         // 示意图先画，单选框最后画，避免位置指示被单选框遮住。
         drawRadioIndicator(painter, row, card, selected, hovered, pressed, 14.0f, 14.0f);

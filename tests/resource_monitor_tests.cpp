@@ -447,7 +447,7 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     EXPECT_FALSE(defaults.batteryAlertEnabled_);
     EXPECT_EQ(defaults.batteryAlertDurationSec_, 4);
     EXPECT_TRUE(defaults.batteryAlertSkipFullscreen_);
-    EXPECT_FALSE(defaults.batteryAlertTop_);
+    EXPECT_TRUE(defaults.batteryAlertPosition_ == ToastPosition::BottomCenter);
     EXPECT_FALSE(defaults.batteryAlertFollowMouseMonitor_);
     EXPECT_TRUE(defaults.batteryAlertDevices_.empty());
 
@@ -465,14 +465,26 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     EXPECT_FALSE(loaded.batteryAlertEnabled_);
     EXPECT_EQ(loaded.batteryAlertDurationSec_, 4);
     EXPECT_TRUE(loaded.batteryAlertSkipFullscreen_);
-    EXPECT_FALSE(loaded.batteryAlertTop_);
+    EXPECT_TRUE(loaded.batteryAlertPosition_ == ToastPosition::BottomCenter);
     EXPECT_TRUE(loaded.batteryAlertDevices_.empty());
+
+    // 旧配置仅有 top/bottom 两种位置值，分别迁移到中上/中下。
+    nlohmann::json legacyTop = defaults.toJson();
+    legacyTop["batteryAlertPosition"] = "top";
+    AppSettings loadedTop;
+    loadedTop.readJson(legacyTop, false, migrate);
+    EXPECT_TRUE(loadedTop.batteryAlertPosition_ == ToastPosition::TopCenter);
+    nlohmann::json legacyBottom = defaults.toJson();
+    legacyBottom["batteryAlertPosition"] = "bottom";
+    AppSettings loadedBottom;
+    loadedBottom.readJson(legacyBottom, false, migrate);
+    EXPECT_TRUE(loadedBottom.batteryAlertPosition_ == ToastPosition::BottomCenter);
 
     AppSettings custom;
     custom.batteryAlertEnabled_ = true;
     custom.batteryAlertDurationSec_ = 7;
     custom.batteryAlertSkipFullscreen_ = false;
-    custom.batteryAlertTop_ = true;
+    custom.batteryAlertPosition_ = ToastPosition::TopRight;
     custom.batteryAlertFollowMouseMonitor_ = true;
     custom.songToastSkipFullscreen_ = true;
     custom.batteryAlertDevices_ = {
@@ -486,7 +498,9 @@ TEST_CASE("battery_alert.settings_persistence_roundtrip") {
     EXPECT_EQ(restored.batteryAlertDurationSec_, 7);
     EXPECT_FALSE(restored.batteryAlertSkipFullscreen_);
     EXPECT_TRUE(restored.songToastSkipFullscreen_);
-    EXPECT_TRUE(restored.batteryAlertTop_);
+    EXPECT_TRUE(restored.batteryAlertPosition_ == ToastPosition::TopRight);
+    EXPECT_EQ(dumped.value("batteryAlertPosition", std::string()),
+              std::string("top-right"));
     EXPECT_TRUE(restored.batteryAlertFollowMouseMonitor_);
     EXPECT_EQ(restored.batteryAlertDevices_.size(), 2u);
     EXPECT_TRUE(restored.batteryAlertDevices_[0] ==

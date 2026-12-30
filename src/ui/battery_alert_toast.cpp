@@ -7,6 +7,7 @@
 #include "ui/card_background.h"
 #include "ui/card_material.h"
 #include "ui/fluent_theme.h"
+#include "ui/toast_position.h"
 #include "util/com_release.h"
 
 #include <dwrite.h>
@@ -173,7 +174,7 @@ struct BatteryAlertToast::Impl {
 
     bool enabled = false;
     int durationSec = 4;
-    bool placementTop = false; // true 中上，false 中下
+    ToastPosition position = ToastPosition::BottomCenter;
     bool followMouseMonitor = false;
     HMONITOR targetMonitor = nullptr;
     bool positioning = false;
@@ -181,7 +182,6 @@ struct BatteryAlertToast::Impl {
     bool entering = false;
     bool closing = false;
     ULONGLONG closeStartMs = 0;
-    float closeTravelPx = 0.0f;
     bool themeDirty = true;
     bool themeRefreshPending = false;
     bool materialNeedsApply = true;
@@ -256,7 +256,6 @@ struct BatteryAlertToast::Impl {
         deviceReleaseAt = 0;
         contentStartMs = 0;
         closeStartMs = 0;
-        closeTravelPx = 0.0f;
         themeRefreshPending = false;
         cardTimerRunning = false;
         cardTimerIntervalMs = 0;
@@ -524,9 +523,13 @@ struct BatteryAlertToast::Impl {
             static_cast<int>(std::lround((kBottomMarginDip - kShadowPaddingDip) * s));
         const RECT work = monitorInfo.rcWork;
         const int workWidth = static_cast<int>(work.right - work.left);
-        const int x = static_cast<int>(work.left) + (workWidth - widthPx) / 2;
-        const int y = placementTop ? static_cast<int>(work.top) + margin
-                                   : static_cast<int>(work.bottom) - margin - heightPx;
+        int x = static_cast<int>(work.left) + (workWidth - widthPx) / 2;
+        if (toast_position::isLeft(position))
+            x = static_cast<int>(work.left) + margin;
+        else if (toast_position::isRight(position))
+            x = static_cast<int>(work.right) - margin - widthPx;
+        const int y = toast_position::isTop(position) ? static_cast<int>(work.top) + margin
+                                                      : static_cast<int>(work.bottom) - margin - heightPx;
 
         cardScreenX = x;
         cardScreenY = y;
@@ -752,10 +755,13 @@ struct BatteryAlertToast::Impl {
             return;
         }
         // 窗口保持固定位置，只让 DirectComposition 根视觉滑入 + 淡入；
-        // 中上时从上方滑入，与中下方向相反。
+        // 中上/中下沿垂直方向进出，四角沿水平方向从屏幕外侧滑入。
         renderer.resetRoot();
-        const float travel = (placementTop ? -kEnterTravelDip : kEnterTravelDip) * scale();
-        if (clientAnimations && !renderer.animateRoot(0.0f, 0.0f, travel, 0.0f, 0.0f, 1.0f,
+        const D2D1_POINT_2F travelDip =
+            toast_position::travelVectorDip(position, kEnterTravelDip);
+        const float travelX = travelDip.x * scale();
+        const float travelY = travelDip.y * scale();
+        if (clientAnimations && !renderer.animateRoot(travelX, 0.0f, travelY, 0.0f, 0.0f, 1.0f,
                                                       static_cast<float>(kEnterAnimationMs) /
                                                           1000.0f)) {
             entering = false;
@@ -789,8 +795,11 @@ struct BatteryAlertToast::Impl {
         KillTimer(hwnd, kAutoHideTimer);
         entering = false;
         closing = true;
-        const float travel = (placementTop ? -kExitTravelDip : kExitTravelDip) * scale();
-        if (!renderer.animateRoot(0.0f, 0.0f, 0.0f, travel, 1.0f, 0.0f,
+        const D2D1_POINT_2F travelDip =
+            toast_position::travelVectorDip(position, kExitTravelDip);
+        const float travelX = travelDip.x * scale();
+        const float travelY = travelDip.y * scale();
+        if (!renderer.animateRoot(0.0f, travelX, 0.0f, travelY, 1.0f, 0.0f,
                                   static_cast<float>(kCloseAnimationMs) / 1000.0f) ||
             !renderer.commit() || !SetTimer(hwnd, kCloseTimer, kCloseAnimationMs, nullptr)) {
             hideWindowNow();
@@ -799,7 +808,6 @@ struct BatteryAlertToast::Impl {
             return;
         }
         closeStartMs = GetTickCount64();
-        closeTravelPx = travel;
         updateCardTimer();
     }
 
@@ -993,11 +1001,11 @@ void BatteryAlertToast::setDurationSec(int seconds) {
     post([this, seconds] { impl_->durationSec = std::clamp(seconds, 1, 10); });
 }
 
-void BatteryAlertToast::setPlacementTop(bool top) {
-    post([this, top] {
-        if (impl_->placementTop == top)
+void BatteryAlertToast::setPosition(ToastPosition position) {
+    post([this, position] {
+        if (impl_->position == position)
             return;
-        impl_->placementTop = top;
+        impl_->position = position;
         if (impl_->visible) {
             impl_->cardBackground.resetLayout();
             impl_->layoutAndPosition();

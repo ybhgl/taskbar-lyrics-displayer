@@ -66,6 +66,38 @@ LyricFontStyle fontStyleOf(const std::string& value) {
     return LyricFontStyle::Normal;
 }
 
+ToastPosition toastPositionFromConfig(const std::string& pos) {
+    if (pos == "top-left")
+        return ToastPosition::TopLeft;
+    if (pos == "top" || pos == "top-center")
+        return ToastPosition::TopCenter;
+    if (pos == "top-right")
+        return ToastPosition::TopRight;
+    if (pos == "bottom-left")
+        return ToastPosition::BottomLeft;
+    if (pos == "bottom-right")
+        return ToastPosition::BottomRight;
+    return ToastPosition::BottomCenter;
+}
+
+const char* toastPositionConfigName(ToastPosition position) {
+    switch (position) {
+    case ToastPosition::TopLeft:
+        return "top-left";
+    case ToastPosition::TopCenter:
+        return "top";
+    case ToastPosition::TopRight:
+        return "top-right";
+    case ToastPosition::BottomLeft:
+        return "bottom-left";
+    case ToastPosition::BottomRight:
+        return "bottom-right";
+    case ToastPosition::BottomCenter:
+    default:
+        return "bottom";
+    }
+}
+
 const char* fontStyleName(LyricFontStyle style) {
     switch (style) {
     case LyricFontStyle::Bold:
@@ -775,26 +807,13 @@ void AppSettings::readJson(const nlohmann::json& j, bool hasTickTickToken,
     songToastEnabled_ = j.value("songToast", false);
     songToastDurationSec_ = std::clamp(j.value("songToastDuration", 4), 1, 10);
     songToastSkipFullscreen_ = j.value("songToastSkipFullscreen", true);
-    {
-        const std::string pos = j.value("songToastPosition", std::string("bottom"));
-        if (pos == "top-left")
-            songToastPosition_ = SongToastPosition::TopLeft;
-        else if (pos == "top" || pos == "top-center")
-            songToastPosition_ = SongToastPosition::TopCenter;
-        else if (pos == "top-right")
-            songToastPosition_ = SongToastPosition::TopRight;
-        else if (pos == "bottom-left")
-            songToastPosition_ = SongToastPosition::BottomLeft;
-        else if (pos == "bottom-right")
-            songToastPosition_ = SongToastPosition::BottomRight;
-        else
-            songToastPosition_ = SongToastPosition::BottomCenter;
-    }
+    songToastPosition_ = toastPositionFromConfig(j.value("songToastPosition", std::string("bottom")));
     songToastFollowMouseMonitor_ = j.value("songToastFollowMouseMonitor", false);
     batteryAlertEnabled_ = j.value("batteryAlert", false);
     batteryAlertDurationSec_ = std::clamp(j.value("batteryAlertDuration", 4), 1, 10);
     batteryAlertSkipFullscreen_ = j.value("batteryAlertSkipFullscreen", true);
-    batteryAlertTop_ = j.value("batteryAlertPosition", std::string("bottom")) == "top";
+    batteryAlertPosition_ =
+        toastPositionFromConfig(j.value("batteryAlertPosition", std::string("bottom")));
     batteryAlertFollowMouseMonitor_ = j.value("batteryAlertFollowMouseMonitor", false);
     batteryAlertDevices_.clear();
     if (j.contains("batteryAlertDevices") && j["batteryAlertDevices"].is_array()) {
@@ -1332,36 +1351,12 @@ nlohmann::json AppSettings::toJson() const {
     j["songToast"] = songToastEnabled_;
     j["songToastDuration"] = songToastDurationSec_;
     j["songToastSkipFullscreen"] = songToastSkipFullscreen_;
-    {
-        const char* posName = "bottom";
-        switch (songToastPosition_) {
-        case SongToastPosition::TopLeft:
-            posName = "top-left";
-            break;
-        case SongToastPosition::TopCenter:
-            posName = "top";
-            break;
-        case SongToastPosition::TopRight:
-            posName = "top-right";
-            break;
-        case SongToastPosition::BottomLeft:
-            posName = "bottom-left";
-            break;
-        case SongToastPosition::BottomRight:
-            posName = "bottom-right";
-            break;
-        case SongToastPosition::BottomCenter:
-        default:
-            posName = "bottom";
-            break;
-        }
-        j["songToastPosition"] = posName;
-    }
+    j["songToastPosition"] = toastPositionConfigName(songToastPosition_);
     j["songToastFollowMouseMonitor"] = songToastFollowMouseMonitor_;
     j["batteryAlert"] = batteryAlertEnabled_;
     j["batteryAlertDuration"] = batteryAlertDurationSec_;
     j["batteryAlertSkipFullscreen"] = batteryAlertSkipFullscreen_;
-    j["batteryAlertPosition"] = batteryAlertTop_ ? "top" : "bottom";
+    j["batteryAlertPosition"] = toastPositionConfigName(batteryAlertPosition_);
     j["batteryAlertFollowMouseMonitor"] = batteryAlertFollowMouseMonitor_;
     nlohmann::json batteryAlertDevices = nlohmann::json::array();
     for (const auto& rule : batteryAlertDevices_) {

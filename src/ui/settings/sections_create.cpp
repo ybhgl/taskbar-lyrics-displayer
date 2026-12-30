@@ -7,6 +7,12 @@
 #include <algorithm>
 
 namespace settings_ui {
+namespace {
+std::vector<std::wstring> toastPositionOptions() {
+    return {L"左上", L"中上", L"右上", L"左下", L"中下", L"右下"};
+}
+} // namespace
+
 Row& SettingsSections::addRow(int page, int id, ControlKind kind, const wchar_t* text,
                               const wchar_t* hint, float controlW, float height) {
     return RowBuilder(rows[page]).addRow(id, kind, text, hint, controlW, height);
@@ -380,7 +386,7 @@ void SettingsSections::createResourceMonitorRows() {
              state.batteryAlertFollowMouseMonitor ? 1 : 0, !minimal && state.batteryAlertEnabled,
              kRowTallH);
     addRadio(kResourceMonitorPage, kIdBatteryAlertPosition, L"低电量提醒位置", nullptr,
-             {L"中上", L"中下"}, std::clamp(state.batteryAlertPosition, 0, 1),
+             toastPositionOptions(), std::clamp(state.batteryAlertPosition, 0, 5),
              !minimal && state.batteryAlertEnabled, kSongToastPositionRowH);
     addHeader(kResourceMonitorPage, L"效果预览");
     Row& batteryAlertPreview = addButton(
@@ -659,7 +665,7 @@ void SettingsSections::createSongToastRows() {
     addHeader(kSongToastPage, L"切歌弹窗");
     Row& songToast =
         addRow(kSongToastPage, kIdSongToast, ControlKind::Toggle, L"切歌时弹出歌曲信息",
-               L"在所选显示器短暂显示封面、标题和艺术家，附带底边倒计时与主色微光边框。",
+               L"在所选显示器短暂显示封面、标题和艺术家，附带底边倒计时。",
                40.0f, kRowTallH);
     songToast.checked = minimal ? false : state.songToastEnabled;
     songToast.enabled = !minimal;
@@ -685,9 +691,8 @@ void SettingsSections::createSongToastRows() {
              state.songToastFollowMouseMonitor ? 1 : 0, !minimal && state.songToastEnabled,
              kRowTallH);
     addRadio(kSongToastPage, kIdSongToastPosition, L"切歌弹窗位置", nullptr,
-             {L"左上", L"中上", L"右上", L"左下", L"中下", L"右下"},
-             std::clamp(state.songToastPosition, 0, 5), !minimal && state.songToastEnabled,
-             kSongToastPositionRowH);
+             toastPositionOptions(), std::clamp(state.songToastPosition, 0, 5),
+             !minimal && state.songToastEnabled, kSongToastPositionRowH);
     addHeader(kSongToastPage, L"效果预览");
     Row& songToastPreview =
         addButton(kSongToastPage, kIdSongToastPreview, L"预览切歌弹窗",

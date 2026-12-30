@@ -1,6 +1,7 @@
 #include "song_toast.h"
 #include "ui/font_sizes.h"
 #include "ui/taskbar/marquee.h"
+#include "ui/toast_position.h"
 
 #include "util/com_release.h"
 #include "graphics/color_contrast.h"
@@ -49,8 +50,8 @@ constexpr float kToastHeightDip = 64.0f;
 constexpr float kToastMinWidthDip = 248.0f;
 constexpr float kToastInteractiveMinWidthDip = 272.0f;
 constexpr float kToastMaxWidthDip = 336.0f;
-constexpr float kToastRadiusDip = 12.0f;
-constexpr float kShadowPaddingDip = 8.0f;
+constexpr float kToastRadiusDip = 10.0f;
+constexpr float kShadowPaddingDip = 12.0f;
 constexpr float kCoverSizeDip = 36.0f;
 constexpr float kCoverRadiusDip = 8.0f;
 constexpr float kCoverLeftDip = 10.0f;
@@ -81,28 +82,6 @@ PopupCardTheme defaultToastCardTheme() {
     return theme;
 }
 
-bool isTopPosition(SongToastPosition pos) {
-    return pos == SongToastPosition::TopLeft || pos == SongToastPosition::TopCenter ||
-           pos == SongToastPosition::TopRight;
-}
-
-bool isLeftPosition(SongToastPosition pos) {
-    return pos == SongToastPosition::TopLeft || pos == SongToastPosition::BottomLeft;
-}
-
-bool isRightPosition(SongToastPosition pos) {
-    return pos == SongToastPosition::TopRight || pos == SongToastPosition::BottomRight;
-}
-
-// 中上/中下沿垂直方向进出，四个角落沿水平方向从屏幕外侧微滑进出。
-D2D1_POINT_2F travelVectorDip(SongToastPosition pos, float distance) {
-    if (isLeftPosition(pos))
-        return D2D1::Point2F(-distance, 0.0f);
-    if (isRightPosition(pos))
-        return D2D1::Point2F(distance, 0.0f);
-    return D2D1::Point2F(0.0f, isTopPosition(pos) ? -distance : distance);
-}
-
 bool rectContains(const D2D1_RECT_F& rect, float x, float y) {
     return x >= rect.left && x <= rect.right && y >= rect.top && y <= rect.bottom;
 }
@@ -116,7 +95,7 @@ struct SongToast::Impl {
 
     bool enabled = false;
     int durationSec = 4;
-    SongToastPosition position = SongToastPosition::BottomCenter;
+    ToastPosition position = ToastPosition::BottomCenter;
     bool followMouseMonitor = false;
     bool interactive = false;
     std::function<void(MediaControl, uint64_t)> onControl;
@@ -165,7 +144,6 @@ struct SongToast::Impl {
     PopupCardTheme cardTheme = defaultToastCardTheme();
     card_ui::CardBackground cardBackground;
     ID2D1SolidColorBrush* brushBackground = nullptr;
-    ID2D1SolidColorBrush* brushStroke = nullptr;
     ID2D1SolidColorBrush* brushText = nullptr;
     ID2D1SolidColorBrush* brushSecondary = nullptr;
     ID2D1SolidColorBrush* brushControl = nullptr;
@@ -175,12 +153,6 @@ struct SongToast::Impl {
     ID2D1Layer* cardLayer = nullptr;
     ID2D1LinearGradientBrush* brushTextEdgeFadeStart = nullptr;
     ID2D1LinearGradientBrush* brushTextEdgeFadeEnd = nullptr;
-    ID2D1LinearGradientBrush* brushAccentStroke = nullptr;
-    bool accentStrokeValid = false;
-    COLORREF accentStrokeColor = 0;
-    bool accentStrokeDark = true;
-    int accentStrokeBgKey = -1;
-    float accentStrokeWidthDip = 0.0f;
     media_control::Geometry controlIcons{};
 
     IDWriteTextFormat* fmtTitle = nullptr;
@@ -487,7 +459,6 @@ struct SongToast::Impl {
         sourceIconDirty = true;
         lastPreferDarkText.reset();
         releaseCom(brushBackground);
-        releaseCom(brushStroke);
         releaseCom(brushText);
         releaseCom(brushSecondary);
         releaseCom(brushControl);
@@ -497,8 +468,6 @@ struct SongToast::Impl {
         releaseCom(cardLayer);
         releaseCom(brushTextEdgeFadeStart);
         releaseCom(brushTextEdgeFadeEnd);
-        releaseCom(brushAccentStroke);
-        accentStrokeValid = false;
         media_control::release(controlIcons);
         releaseCom(titleLayout);
         releaseCom(artistLayout);
@@ -543,11 +512,10 @@ struct SongToast::Impl {
     }
 
     void updateThemeBrushColors() {
-        if (!brushBackground || !brushStroke || !brushText || !brushSecondary || !brushControl)
+        if (!brushBackground || !brushText || !brushSecondary || !brushControl)
             return;
         const auto& p = fluent::palette(fluent::ThemeTarget::Window);
         brushBackground->SetColor(p.cardFillSolid);
-        brushStroke->SetColor(p.cardStroke);
         brushText->SetColor(p.text);
         brushSecondary->SetColor(p.textSecondary);
         brushControl->SetColor(p.controlFill);
@@ -656,49 +624,6 @@ struct SongToast::Impl {
         createBrush(taskbar_detail::kEdgeFadeStopsEnd, &brushTextEdgeFadeEnd);
     }
 
-    // 专辑主色微光主描边：封面侧高光平滑过渡至右侧柔和边框，按色/明暗/背景/宽缓存避免逐帧重建。
-    void ensureAccentStrokeBrush(ID2D1DeviceContext* rt, COLORREF color,
-                                 const graphics::BackdropContrastContext& backdropCtx,
-                                 bool dark, float widthDip) {
-        if (!rt)
-            return;
-        const int bgKey = static_cast<int>(std::lround(backdropCtx.luminance * 100.0f)) * 100 +
-                          static_cast<int>(std::lround(backdropCtx.spread * 20.0f));
-        if (brushAccentStroke && accentStrokeValid && accentStrokeColor == color &&
-            accentStrokeDark == dark && accentStrokeBgKey == bgKey &&
-            std::fabs(accentStrokeWidthDip - widthDip) < 0.1f)
-            return;
-        releaseCom(brushAccentStroke);
-        accentStrokeValid = false;
-        const D2D1_COLOR_F accent = graphics::adaptColorForBackdrop(
-            color, backdropCtx, graphics::ColorContrastRole::UiAccent, 1.0f);
-        D2D1_COLOR_F startColor = accent;
-        startColor.a = dark ? 0.72f : 0.62f;
-        D2D1_COLOR_F midColor = accent;
-        midColor.a = dark ? 0.42f : 0.34f;
-        D2D1_COLOR_F endColor = accent;
-        endColor.a = dark ? 0.22f : 0.18f;
-        const D2D1_GRADIENT_STOP stops[] = {
-            {0.0f, startColor},
-            {0.48f, midColor},
-            {1.0f, endColor},
-        };
-        ID2D1GradientStopCollection* collection = nullptr;
-        if (SUCCEEDED(rt->CreateGradientStopCollection(stops, _countof(stops), &collection)) &&
-            collection) {
-            const auto props = D2D1::LinearGradientBrushProperties(
-                D2D1::Point2F(0.0f, 0.0f), D2D1::Point2F(widthDip, kToastHeightDip));
-            if (SUCCEEDED(rt->CreateLinearGradientBrush(props, collection, &brushAccentStroke))) {
-                accentStrokeValid = true;
-                accentStrokeColor = color;
-                accentStrokeDark = dark;
-                accentStrokeBgKey = bgKey;
-                accentStrokeWidthDip = widthDip;
-            }
-            collection->Release();
-        }
-    }
-
     bool createResources() {
         if (!createTextFormats())
             return false;
@@ -711,7 +636,6 @@ struct SongToast::Impl {
 
         const auto& p = fluent::palette(fluent::ThemeTarget::Window);
         if (FAILED(rt->CreateSolidColorBrush(p.cardFillSolid, &brushBackground)) ||
-            FAILED(rt->CreateSolidColorBrush(p.cardStroke, &brushStroke)) ||
             FAILED(rt->CreateSolidColorBrush(p.text, &brushText)) ||
             FAILED(rt->CreateSolidColorBrush(p.textSecondary, &brushSecondary)) ||
             FAILED(rt->CreateSolidColorBrush(p.controlFill, &brushControl)) ||
@@ -826,12 +750,12 @@ struct SongToast::Impl {
         const RECT work = info.rcWork;
         const int workWidth = static_cast<int>(work.right - work.left);
         int x = static_cast<int>(work.left) + (workWidth - widthPx) / 2;
-        if (isLeftPosition(position))
+        if (toast_position::isLeft(position))
             x = static_cast<int>(work.left) + margin;
-        else if (isRightPosition(position))
+        else if (toast_position::isRight(position))
             x = static_cast<int>(work.right) - margin - widthPx;
-        const int y = isTopPosition(position) ? static_cast<int>(work.top) + margin
-                                              : static_cast<int>(work.bottom) - margin - heightPx;
+        const int y = toast_position::isTop(position) ? static_cast<int>(work.top) + margin
+                                                      : static_cast<int>(work.bottom) - margin - heightPx;
 
         cardScreenX = x;
         cardScreenY = y;
@@ -1090,39 +1014,6 @@ struct SongToast::Impl {
             }
             if (clipped)
                 rt->PopLayer();
-        }
-
-        // 专辑主色微光描边（无主色时回退中性边框）
-        if (media.hasDominantColor && brushAccent) {
-            const D2D1_COLOR_F glowBase = graphics::adaptColorForBackdrop(
-                media.dominantColor, toastBackdropCtx, graphics::ColorContrastRole::UiAccent,
-                1.0f);
-            D2D1_COLOR_F outerGlow = glowBase;
-            outerGlow.a = darkBackdrop ? 0.14f : 0.09f;
-            brushAccent->SetColor(outerGlow);
-            rt->DrawRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(-1.5f, -1.5f, w + 1.5f, h + 1.5f),
-                                  radius + 1.5f, radius + 1.5f),
-                brushAccent, 3.0f);
-
-            D2D1_COLOR_F innerGlow = glowBase;
-            innerGlow.a = darkBackdrop ? 0.24f : 0.16f;
-            brushAccent->SetColor(innerGlow);
-            rt->DrawRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(-0.5f, -0.5f, w + 0.5f, h + 0.5f),
-                                  radius + 0.5f, radius + 0.5f),
-                brushAccent, 1.5f);
-
-            ensureAccentStrokeBrush(rt, media.dominantColor, toastBackdropCtx, darkBackdrop, w);
-            ID2D1Brush* edgeBrush =
-                brushAccentStroke ? static_cast<ID2D1Brush*>(brushAccentStroke) : brushStroke;
-            rt->DrawRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), radius, radius),
-                edgeBrush, 1.0f);
-        } else if (brushStroke) {
-            rt->DrawRoundedRectangle(
-                D2D1::RoundedRect(D2D1::RectF(0.5f, 0.5f, w - 0.5f, h - 0.5f), radius, radius),
-                brushStroke, 1.0f);
         }
 
         const bool animateContent = contentStartMs != 0;
@@ -1402,7 +1293,7 @@ struct SongToast::Impl {
         // 窗口保持固定位置，只让 DirectComposition 根视觉滑入 + 淡入；
         // 中上/中下沿垂直方向进出，四角沿水平方向从屏幕外侧微滑入。
         renderer.resetRoot();
-        const D2D1_POINT_2F travelDip = travelVectorDip(position, kEnterTravelDip);
+        const D2D1_POINT_2F travelDip = toast_position::travelVectorDip(position, kEnterTravelDip);
         const float travelX = travelDip.x * scale();
         const float travelY = travelDip.y * scale();
         if (clientAnimations &&
@@ -1441,7 +1332,7 @@ struct SongToast::Impl {
         entering = false;
         closing = true;
         // 轻微偏移 + 淡出，方向与入场一致。
-        const D2D1_POINT_2F travelDip = travelVectorDip(position, kExitTravelDip);
+        const D2D1_POINT_2F travelDip = toast_position::travelVectorDip(position, kExitTravelDip);
         const float travelX = travelDip.x * scale();
         const float travelY = travelDip.y * scale();
         if (!renderer.animateRoot(0.0f, travelX, 0.0f, travelY, 1.0f, 0.0f,
@@ -1856,7 +1747,7 @@ void SongToast::setDurationSec(int seconds) {
     post([this, seconds] { impl_->durationSec = std::clamp(seconds, 1, 10); });
 }
 
-void SongToast::setPosition(SongToastPosition position) {
+void SongToast::setPosition(ToastPosition position) {
     post([this, position] {
         if (impl_->position == position)
             return;

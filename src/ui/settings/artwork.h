@@ -19,9 +19,9 @@ public:
                                        const D2D1_RECT_F& bounds, bool enabled);
     void drawCoverEffectArtwork(fluent::FluentDialogSurface::Painter& painter,
                                 const D2D1_RECT_F& bounds, AlbumCoverEffect effect, bool enabled);
-    void drawSongToastPositionArtwork(fluent::FluentDialogSurface::Painter& painter,
-                                      const D2D1_RECT_F& bounds, SongToastPosition position,
-                                      bool enabled);
+    void drawToastPositionArtwork(fluent::FluentDialogSurface::Painter& painter,
+                                  const D2D1_RECT_F& bounds, ToastPosition position,
+                                  bool enabled);
     void drawHoverControlStyleArtwork(fluent::FluentDialogSurface::Painter& painter,
                                       const D2D1_RECT_F& bounds, bool mediaCard, bool enabled);
     void drawIdleQuoteBackgroundArtwork(fluent::FluentDialogSurface::Painter& painter,

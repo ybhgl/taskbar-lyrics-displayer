@@ -167,14 +167,14 @@ struct SettingsState {
     bool songToastEnabled = false;    // 切歌时弹出歌曲信息卡片
     int songToastDurationSec = 4;     // 切歌弹窗停留秒数（1~10）
     bool songToastSkipFullscreen = true; // 前台有全屏应用时不弹出
-    int songToastPosition = static_cast<int>(SongToastPosition::BottomCenter); // 0 左上 1 中上 2 右上 3 左下 4 中下 5 右下
+    int songToastPosition = static_cast<int>(ToastPosition::BottomCenter); // 0 左上 1 中上 2 右上 3 左下 4 中下 5 右下
     bool songToastFollowMouseMonitor = false;
     bool songToastInteractive = false; // false 鼠标穿透，true 允许悬停暂停与切歌控制
     bool songToastPreviewAvailable = false;
     bool batteryAlertEnabled = false;    // 低电量提醒总开关
     int batteryAlertDurationSec = 4;     // 提醒弹窗停留秒数（1~10）
     bool batteryAlertSkipFullscreen = true; // 前台有全屏应用时不弹出
-    int batteryAlertPosition = 1;        // 0 中上 1 中下
+    int batteryAlertPosition = static_cast<int>(ToastPosition::BottomCenter); // 0 左上 1 中上 2 右上 3 左下 4 中下 5 右下
     bool batteryAlertFollowMouseMonitor = false;
     std::wstring batteryAlertSummary;    // 「提醒设备与阈值」按钮摘要
     fluent::ThemeMode taskbarThemeMode = fluent::ThemeMode::FollowSystem;
