@@ -362,19 +362,53 @@ adaptGradientEndpoints(const D2D1_COLOR_F& base, const BackdropContrastContext& 
     const float c = achromatic ? 0.0f : std::min(baseLch.c, maxChroma);
     const float h = achromatic ? 0.0f : baseLch.h;
 
-    // 在 Oklch 中沿亮度拉开温和的上下层次，再保证靠近背景那一端也达到略低于主目标的 Lc 底线。
-    const float bottomL = std::clamp(baseLch.l - 0.11f, 0.04f, 0.96f);
-    const float topL = std::clamp(baseLch.l + 0.11f, 0.04f, 0.98f);
-    const float weakEndLc = std::max(36.0f, spec.targetLc - 8.0f);
+    // 弱端底线比主色目标放宽约 20 Lc，确保可读的同时留出明显的上下层次。
+    const float weakEndLc = std::max(36.0f, spec.targetLc - 20.0f);
+    const float baseSignedLc = preferDark ? apcaContrast(base, bgY) : -apcaContrast(base, bgY);
 
-    D2D1_COLOR_F bottom = oklabToSrgbGamutMapped(oklchToOklab({bottomL, c, h}), base.a);
-    D2D1_COLOR_F top = oklabToSrgbGamutMapped(oklchToOklab({topL, c, h}), base.a);
+    // 按深浅极性非对称拉开两端明度并轻微调整彩度，使靠近背景的一端通透、远离背景的一端扎实。
+    float bottomL = 0.0f;
+    float topL = 0.0f;
+    float bottomC = 0.0f;
+    float topC = 0.0f;
     if (preferDark) {
-        // 浅底深字时，上端偏亮更容易发虚，对其加 APCA 下限保护。
-        top = solveOklchContrast({topL, c, h}, bgY, true, weakEndLc, maxChroma, base.a);
+        bottomL = std::max(std::min(baseLch.l, 0.14f), baseLch.l - 0.16f);
+        topL = std::min(0.96f, baseLch.l + 0.22f);
+        bottomC = achromatic ? 0.0f : std::min(maxChroma, c * 0.95f);
+        topC = achromatic ? 0.0f : std::min(maxChroma, c * 1.15f);
     } else {
-        // 深底浅字时，下端偏暗更容易融底，对其加 APCA 下限保护。
-        bottom = solveOklchContrast({bottomL, c, h}, bgY, false, weakEndLc, maxChroma, base.a);
+        bottomL = std::max(0.06f, baseLch.l - 0.20f);
+        topL = std::min(0.98f, baseLch.l + 0.18f);
+        bottomC = achromatic ? 0.0f : std::min(maxChroma, c * 1.15f);
+        topC = achromatic ? 0.0f : std::min(maxChroma, c * 0.92f);
+    }
+
+    D2D1_COLOR_F bottom = oklabToSrgbGamutMapped(oklchToOklab({bottomL, bottomC, h}), base.a);
+    D2D1_COLOR_F top = oklabToSrgbGamutMapped(oklchToOklab({topL, topC, h}), base.a);
+    // 仅当基色本身满足最低可读极性时约束弱端，避免浅底高亮自定义色被压暗造成渐变上下倒置。
+    if (baseSignedLc >= 36.0f) {
+        const float effectiveWeakLc =
+            baseSignedLc < weakEndLc ? std::max(30.0f, baseSignedLc - 12.0f) : weakEndLc;
+        if (preferDark) {
+            // 浅底深字时保护上端不发虚；若上端被压回导致跨度不足，适当补偿压深下端。
+            top = solveOklchContrast({topL, topC, h}, bgY, true, effectiveWeakLc, maxChroma,
+                                     base.a);
+            const float topGain = std::max(0.0f, oklabToOklch(srgbToOklab(top)).l - baseLch.l);
+            if (topGain < 0.16f) {
+                bottomL = std::max(std::min(baseLch.l, 0.10f), bottomL - (0.16f - topGain) * 0.5f);
+                bottom = oklabToSrgbGamutMapped(oklchToOklab({bottomL, bottomC, h}), base.a);
+            }
+        } else {
+            // 深底浅字时保护下端不融底；若下端被提回导致跨度不足，适当补偿提亮上端。
+            bottom = solveOklchContrast({bottomL, bottomC, h}, bgY, false, effectiveWeakLc,
+                                        maxChroma, base.a);
+            const float bottomGain =
+                std::max(0.0f, baseLch.l - oklabToOklch(srgbToOklab(bottom)).l);
+            if (bottomGain < 0.16f) {
+                topL = std::min(0.98f, topL + (0.16f - bottomGain) * 0.5f);
+                top = oklabToSrgbGamutMapped(oklchToOklab({topL, topC, h}), base.a);
+            }
+        }
     }
     return {bottom, top};
 }

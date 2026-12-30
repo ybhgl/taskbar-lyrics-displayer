@@ -9,6 +9,7 @@ using taskbar_detail::kTextPadding;
 using taskbar_detail::kVerticalLyricGap;
 namespace {
 constexpr float kLyricEdgeFadeDip = 14.0f;
+constexpr float kPlayedGradientVerticalInset = 0.15f; // 收紧渐变起止点至字形墨水区，避开行盒上下留白
 bool sameColorF(const D2D1_COLOR_F& a, const D2D1_COLOR_F& b) {
     return std::fabs(a.r - b.r) < 1e-4f && std::fabs(a.g - b.g) < 1e-4f &&
            std::fabs(a.b - b.b) < 1e-4f && std::fabs(a.a - b.a) < 1e-4f;
@@ -22,7 +23,9 @@ ID2D1Brush* LyricTextRenderer::playedBrush(const LyricTextDrawContext& context,
     const bool backdropChanged =
         std::fabs(playedGradientBgLuminance_ - context.backdropContrast.luminance) > 0.01f ||
         std::fabs(playedGradientBgSpread_ - context.backdropContrast.spread) > 0.02f ||
-        playedGradientOutline_ != context.backdropContrast.hasTextOutline;
+        playedGradientOutline_ != context.backdropContrast.hasTextOutline ||
+        playedGradientPreferDark_ != context.backdropContrast.preferDarkText ||
+        playedGradientLockPolarity_ != context.backdropContrast.lockPolarity;
     if (!playedGradientBrush_ || !playedGradientColorValid_ ||
         !sameColorF(playedGradientColor_, context.playedColor) || backdropChanged) {
         playedGradientBrush_.Reset();
@@ -47,6 +50,8 @@ ID2D1Brush* LyricTextRenderer::playedBrush(const LyricTextDrawContext& context,
         playedGradientBgLuminance_ = context.backdropContrast.luminance;
         playedGradientBgSpread_ = context.backdropContrast.spread;
         playedGradientOutline_ = context.backdropContrast.hasTextOutline;
+        playedGradientPreferDark_ = context.backdropContrast.preferDarkText;
+        playedGradientLockPolarity_ = context.backdropContrast.lockPolarity;
         playedGradientColorValid_ = true;
     }
     playedGradientBrush_->SetStartPoint(bottom);
@@ -365,8 +370,9 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
         }
         // 无逐字时间轴的演唱行及退场行也使用已播放色，预览与辅助歌词保持原色。
         if (fullGradient) {
-            auto* gradient = playedBrush(context, brush, D2D1::Point2F(0.0f, y + textH),
-                                         D2D1::Point2F(0.0f, y));
+            auto* gradient = playedBrush(
+                context, brush, D2D1::Point2F(0.0f, y + textH * (1.0f - kPlayedGradientVerticalInset)),
+                D2D1::Point2F(0.0f, y + textH * kPlayedGradientVerticalInset));
             const float previous = gradient->GetOpacity();
             if (fxBmp)
                 gradient->SetOpacity(previous * opacity);
@@ -376,8 +382,10 @@ void LyricTextRenderer::drawScrollingText(const LyricTextDrawContext& context,
         }
         // 逐字高亮层：液态填充使用带微倾角与柔波的 S 曲线羽化遮罩，其余走硬边界裁剪。
         if (karaokeBrush && karaokeX > 0.0f) {
-            auto* fillBrush = playedBrush(context, karaokeBrush, D2D1::Point2F(0.0f, y + textH),
-                                          D2D1::Point2F(0.0f, y));
+            auto* fillBrush = playedBrush(
+                context, karaokeBrush,
+                D2D1::Point2F(0.0f, y + textH * (1.0f - kPlayedGradientVerticalInset)),
+                D2D1::Point2F(0.0f, y + textH * kPlayedGradientVerticalInset));
             ID2D1LinearGradientBrush* liquidMask =
                 context.liquidFill && liquidLayer_.Get() && textW > 0.0f
                     ? ensureLiquidMaskBrush(context)
@@ -675,8 +683,12 @@ void LyricTextRenderer::drawVerticalScrollingText(
     auto drawPlayed = [&](float top, ID2D1Brush* solid) {
         // 旋转英文在原始横排坐标中设置画刷，随文字一起旋转。
         auto* gradient = rotated
-            ? playedBrush(context, solid, D2D1::Point2F(0.0f, textW), D2D1::Point2F(0.0f, 0.0f))
-            : playedBrush(context, solid, D2D1::Point2F(x, 0.0f), D2D1::Point2F(x + textW, 0.0f));
+            ? playedBrush(context, solid,
+                          D2D1::Point2F(0.0f, textW * (1.0f - kPlayedGradientVerticalInset)),
+                          D2D1::Point2F(0.0f, textW * kPlayedGradientVerticalInset))
+            : playedBrush(context, solid,
+                          D2D1::Point2F(x + textW * kPlayedGradientVerticalInset, 0.0f),
+                          D2D1::Point2F(x + textW * (1.0f - kPlayedGradientVerticalInset), 0.0f));
         const float previous = gradient->GetOpacity();
         if (fxBmp && fullGradient)
             gradient->SetOpacity(previous * opacity);
@@ -859,6 +871,8 @@ void LyricTextRenderer::createDeviceResources(ID2D1DeviceContext* target) {
 void LyricTextRenderer::discardDeviceResources() {
     textEffectsCache_.clear();
     playedGradientBrush_.Reset();
+    playedGradientPreferDark_.reset();
+    playedGradientLockPolarity_ = false;
     playedGradientColorValid_ = false;
     lyricEdgeFadeBrush_.Reset();
     lyricRightFadeBrush_.Reset();

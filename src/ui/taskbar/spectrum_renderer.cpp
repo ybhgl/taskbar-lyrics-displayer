@@ -84,11 +84,11 @@ void SpectrumRenderer::drawCluster(float x, float height, float width, int count
     });
 }
 bool SpectrumRenderer::backgroundWaveEnabled() const {
-    return context_.background && context_.style == SpectrumStyle::DreamyWave;
+    return isBackgroundWave(context_.background, context_.style);
 }
 
 bool SpectrumRenderer::integratedSpectrum() const {
-    return context_.style == SpectrumStyle::BottomBand;
+    return isIntegratedSpectrum(context_.style);
 }
 
 void SpectrumRenderer::resetSpectrumVisuals() {

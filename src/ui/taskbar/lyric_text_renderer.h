@@ -94,6 +94,8 @@ private:
     float playedGradientBgLuminance_ = -1.0f;
     float playedGradientBgSpread_ = -1.0f;
     bool playedGradientOutline_ = false;
+    std::optional<bool> playedGradientPreferDark_;
+    bool playedGradientLockPolarity_ = false;
     bool playedGradientColorValid_ = false;
     Microsoft::WRL::ComPtr<ID2D1LinearGradientBrush> lyricEdgeFadeBrush_, lyricRightFadeBrush_;
     Microsoft::WRL::ComPtr<ID2D1Layer> lyricEdgeFadeLayer_, lyricRightFadeLayer_;

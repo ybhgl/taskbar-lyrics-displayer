@@ -5246,13 +5246,11 @@ struct TaskbarHost::Impl : std::enable_shared_from_this<TaskbarHost::Impl> {
     void setFloatingCardAutoTextContrast(bool on) { mediaPopup.setAutoTextContrast(on); }
 
     bool backgroundWaveEnabled() const {
-        spectrum_.setContext(spectrumContext());
-        return spectrum_.backgroundWaveEnabled();
+        return SpectrumRenderer::isBackgroundWave(spectrumBackground_, spectrumStyle_);
     }
 
     bool integratedSpectrum() const {
-        spectrum_.setContext(spectrumContext());
-        return spectrum_.integratedSpectrum();
+        return SpectrumRenderer::isIntegratedSpectrum(spectrumStyle_);
     }
 
     void resetSpectrumVisuals() {

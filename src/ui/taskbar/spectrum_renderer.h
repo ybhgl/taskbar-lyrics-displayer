@@ -63,6 +63,12 @@ public:
     void updatePlayedColor(const D2D1_COLOR_F& color);
     void discardDeviceResources();
     void drawCluster(float x, float height, float width, int count);
+    static constexpr bool isBackgroundWave(bool background, SpectrumStyle style) noexcept {
+        return background && style == SpectrumStyle::DreamyWave;
+    }
+    static constexpr bool isIntegratedSpectrum(SpectrumStyle style) noexcept {
+        return style == SpectrumStyle::BottomBand;
+    }
     bool backgroundWaveEnabled() const;
     bool integratedSpectrum() const;
     void resetSpectrumVisuals();
