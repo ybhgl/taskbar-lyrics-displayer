@@ -11,7 +11,6 @@
 #include "ui/settings_icons.h"
 #include "ui/text_fit.h"
 #include "util/com_release.h"
-#include "util/process_elevation.h"
 
 #include <d2d1_1.h>
 #include <dwrite.h>
@@ -64,7 +63,6 @@ constexpr float kProcessHeaderGapDip = 6.0f;
 constexpr float kProcessListHeightDip = 216.0f;
 constexpr float kProcessRowHeightDip = 26.0f;
 constexpr float kProcessIconDip = 16.0f;
-constexpr float kElevateButtonHeightDip = 32.0f;
 constexpr float kPinButtonDip = 28.0f;
 constexpr float kCloseButtonDip = 46.0f;
 constexpr float kCompositionBarDip = 10.0f;
@@ -74,7 +72,7 @@ using resource_detail_ui::DetailKind;
 
 struct DetailHit {
     D2D1_RECT_F rect{};
-    int kind = -1; // 0 固定按钮，1 关闭按钮，2 分页签，3 可复制文本，4 管理员权限启动
+    int kind = -1; // 0 固定按钮，1 关闭按钮，2 分页签，3 可复制文本
     size_t index = 0;
     std::wstring copyText;
 };
@@ -117,7 +115,6 @@ struct DetailContent {
     std::vector<ProcessRowContent> processRows;
     std::wstring processHint;
     bool hasProcessList = false;
-    bool showElevateButton = false; // 非管理员查看网络详情时提供提权重启入口
     bool dualChart = false;
     float chartMax = 100.0f;
     const system_monitor::ResourceHistory* primaryHistory = nullptr;
@@ -289,6 +286,10 @@ struct ResourceDetailPopup::Impl {
     uint64_t closeStartMs = 0;
     float closeOffsetX = 0.0f;
     float closeOffsetY = 0.0f;
+    // 不同资源详情之间切换：滑出动画结束后切到 pendingMetric 并滑入。
+    bool contentSwitchPending = false;
+    DockResourceMetric pendingMetric = DockResourceMetric::Cpu;
+    std::wstring pendingPreferredDeviceId;
     int cardWidthPx_ = 0;
     int cardHeightPx_ = 0;
     bool outsidePollRunning = false;
@@ -319,7 +320,6 @@ struct ResourceDetailPopup::Impl {
     DetailContent content;
     std::wstring copiedValue;
     uint64_t copyNoticeUntilMs = 0;
-    std::function<void()> onElevatedStart;
 
     float dip(int px) const { return surface.dip(px); }
 
@@ -690,8 +690,6 @@ struct ResourceDetailPopup::Impl {
             out.title = L"网络";
             out.tabs = tabsForKind(kind);
             out.dualChart = true;
-            // 非管理员也能靠普通范围实时统计显示进程，但按进程流量需要管理员权限才完整。
-            out.showElevateButton = !process_elevation::isElevated();
             if (snapshot.networks.empty()) {
                 out.primaryHistory = &snapshot.downloadHistory;
                 out.secondaryHistory = &snapshot.uploadHistory;
@@ -942,8 +940,6 @@ struct ResourceDetailPopup::Impl {
         }
         if (content.hasProcessList)
             y += kStackGap + processBlockHeight();
-        if (content.showElevateButton)
-            y += kStackGap + kElevateButtonHeightDip;
         y += kPaddingBottom;
         return y;
     }
@@ -1591,18 +1587,6 @@ struct ResourceDetailPopup::Impl {
         rt->PopAxisAlignedClip();
     }
 
-    void drawElevateButton(ID2D1RenderTarget* rt, float left, float right, float top,
-                           IDWriteFactory* dwrite) {
-        const auto& brushes = surface.brushes();
-        const D2D1_RECT_F rect = D2D1::RectF(left, top, right, top + kElevateButtonHeightDip);
-        const bool hovered = hoverKind == 4;
-        brushes.accent->SetOpacity(hovered ? 1.0f : 0.86f);
-        rt->FillRoundedRectangle(D2D1::RoundedRect(rect, 6.0f, 6.0f), brushes.accent);
-        brushes.accent->SetOpacity(1.0f);
-        ui_text::draw(dwrite, rt, L"以管理员权限启动", fmtButton, rect, brushes.knob);
-        hits.push_back({rect, 4, 0});
-    }
-
     bool render() {
         if (!hwnd || closing || !ensureFormats())
             return false;
@@ -1757,10 +1741,6 @@ struct ResourceDetailPopup::Impl {
             drawProcessSection(rt, left, right, y, dwrite);
             y += processBlockHeight();
         }
-        if (content.showElevateButton) {
-            y += kStackGap;
-            drawElevateButton(rt, left, right, y, dwrite);
-        }
 
         (void)h;
         return surface.endDraw();
@@ -1860,6 +1840,10 @@ struct ResourceDetailPopup::Impl {
         KillTimer(hwnd, kAnimTimerId);
         outsidePollRunning = false;
         closing = false;
+        contentSwitchPending = false;
+        closeStartMs = 0;
+        closeOffsetX = 0.0f;
+        closeOffsetY = 0.0f;
         copyNoticeUntilMs = 0;
         copiedValue.clear();
         dragging = false;
@@ -1901,8 +1885,11 @@ struct ResourceDetailPopup::Impl {
             updateGlowTimer();
             return;
         }
-        if (closing)
+        if (closing) {
+            // 详情切换途中被要求真正收起：取消待切换，让当前滑出动画结束后隐藏。
+            contentSwitchPending = false;
             return;
+        }
         if (!surface.cardShadowEnabled()) {
             hideImmediate();
             return;
@@ -1981,12 +1968,38 @@ struct ResourceDetailPopup::Impl {
             return;
         const DetailKind nextKind = resource_detail_ui::detailKindForMetric(metric);
         const bool kindChanged = nextKind != kind;
-        kind = nextKind;
         anchorRect = rect;
         anchorPoint = point;
         anchorVertical = verticalTaskbar;
         anchorRight = popupOnRight;
         anchorSet = true;
+        anchorHover = true;
+        KillTimer(hwnd, kHideTimer);
+        if (closing && contentSwitchPending) {
+            // 切换滑出途中再次点击其他指标：只更新目标，滑出结束后直接切入最新内容。
+            pendingMetric = metric;
+            pendingPreferredDeviceId = preferredDeviceId;
+            return;
+        }
+        if (visible && !closing && kindChanged && surface.cardShadowEnabled()) {
+            // 不同资源详情之间切换：与资源悬停浮窗一致，整卡滑出后切换内容再滑入。
+            const float travel = cardTravelPx();
+            closeOffsetX = anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
+            closeOffsetY = verticalRevealOffset(travel);
+            if (surface.animateCardTo(closeOffsetX, closeOffsetY,
+                                      anchored_popup::Surface::kCloseAnimationMs)) {
+                closing = true;
+                contentSwitchPending = true;
+                pendingMetric = metric;
+                pendingPreferredDeviceId = preferredDeviceId;
+                closeStartMs = GetTickCount64();
+                SetTimer(hwnd, kAnimTimerId, anchored_popup::Surface::kCloseAnimationMs,
+                         nullptr);
+                updateGlowTimer();
+                return;
+            }
+        }
+        kind = nextKind;
         applyCardTheme();
         // 每次打开都按当前任务栏展示的设备（点击格带入的 ID）重新定位页签，
         // 同类型切换到另一台设备时也不会残留旧页签。
@@ -1998,8 +2011,6 @@ struct ResourceDetailPopup::Impl {
             tabScrollMax = 0.0f;
         }
         refreshContent();
-        anchorHover = true;
-        KillTimer(hwnd, kHideTimer);
         if (closing) {
             // 收起动画途中重新打开：从当前进度反向恢复。
             KillTimer(hwnd, kAnimTimerId);
@@ -2194,9 +2205,6 @@ struct ResourceDetailPopup::Impl {
                         SetTimer(hwnd, kCopyNoticeTimer, kCopyNoticeMs, nullptr);
                         render();
                     }
-                } else if (hit.kind == 4) {
-                    if (onElevatedStart)
-                        onElevatedStart();
                 }
                 return 0;
             }
@@ -2251,8 +2259,48 @@ struct ResourceDetailPopup::Impl {
                 }
             } else if (wp == kAnimTimerId) {
                 KillTimer(hwnd, kAnimTimerId);
-                if (closing)
-                    hideImmediate();
+                if (closing) {
+                    if (!contentSwitchPending || !visible) {
+                        hideImmediate();
+                    } else {
+                        // 旧内容已滑出：先撤掉旧画面再按新内容尺寸重排窗口，随后整卡滑入。
+                        contentSwitchPending = false;
+                        closing = false;
+                        closeOffsetX = 0.0f;
+                        closeOffsetY = 0.0f;
+                        const DetailKind nextKind =
+                            resource_detail_ui::detailKindForMetric(pendingMetric);
+                        const bool kindChanged = nextKind != kind;
+                        kind = nextKind;
+                        applyCardTheme();
+                        const size_t nextTab = resource_detail_ui::initialTabFor(
+                            kind, snapshot, selection, pendingPreferredDeviceId);
+                        if (kindChanged || activeTab != nextTab) {
+                            activeTab = nextTab;
+                            tabScrollOffset = 0.0f;
+                            tabScrollMax = 0.0f;
+                        }
+                        refreshContent();
+                        hoverKind = -1;
+                        hoverIndex = 0;
+                        surface.clearRootContent();
+                        placeAndSize();
+                        const float travel = cardTravelPx();
+                        const float fromX =
+                            anchorVertical ? (anchorRight ? -travel : travel) : 0.0f;
+                        const float fromY = verticalRevealOffset(travel);
+                        surface.setNextRevealAnimation(
+                            fromX, fromY, anchored_popup::Surface::kOpenAnimationMs);
+                        if (!render()) {
+                            hideImmediate();
+                            break;
+                        }
+                        updateGlowTimer();
+                        updateOutsidePoll();
+                        if (!anchorHover && !pinned)
+                            scheduleHide();
+                    }
+                }
             } else if (wp == kOutsidePollTimer) {
                 handleOutsidePoll();
             }
@@ -2420,9 +2468,4 @@ void ResourceDetailPopup::notifyAnchorHover(bool hover) {
     } else if (impl_->visible) {
         impl_->scheduleHide();
     }
-}
-
-void ResourceDetailPopup::setElevatedStartCallback(std::function<void()> cb) {
-    if (impl_)
-        impl_->onElevatedStart = std::move(cb);
 }

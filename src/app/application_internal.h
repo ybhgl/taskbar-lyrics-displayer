@@ -1165,9 +1165,6 @@ private:
 
     void restartApplication();
 
-    // 非管理员时通过 UAC 提权拉起新实例并退出当前实例；已在管理员权限下退化为普通重启。
-    void restartApplicationElevated();
-
     void requestQuit();
 
     void toggleTaskbar();

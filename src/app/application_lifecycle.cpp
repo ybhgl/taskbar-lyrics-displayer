@@ -54,22 +54,6 @@ DWORD launchRestartProcess(const std::wstring& executable, bool afterUiHang) {
     return ERROR_SUCCESS;
 }
 
-// 以管理员权限（UAC 提权）拉起等待当前进程退出的新实例；用户取消 UAC 时返回 ERROR_CANCELLED。
-DWORD launchElevatedRestartProcess(const std::wstring& executable) {
-    std::wstring parameters = L"--restart-parent " + std::to_wstring(GetCurrentProcessId());
-    SHELLEXECUTEINFOW info{};
-    info.cbSize = sizeof(info);
-    info.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI;
-    info.lpVerb = L"runas";
-    info.lpFile = executable.c_str();
-    info.lpParameters = parameters.c_str();
-    info.nShow = SW_SHOWNORMAL;
-    if (!ShellExecuteExW(&info))
-        return GetLastError();
-    if (info.hProcess)
-        CloseHandle(info.hProcess);
-    return ERROR_SUCCESS;
-}
 } // namespace
 
 App::~App() {
@@ -113,34 +97,6 @@ void App::restartApplication() {
         return;
     }
     runtimeLogger_.write(L"[lifecycle] restart requested");
-    requestQuit();
-}
-
-void App::restartApplicationElevated() {
-    if (shutdownRequested_)
-        return;
-    if (process_elevation::isElevated()) {
-        restartApplication();
-        return;
-    }
-    const std::wstring executable = currentExecutablePath();
-    if (executable.empty()) {
-        message_dialog::showModal(GetModuleHandleW(nullptr), trayHwnd, L"以管理员权限启动",
-                                  L"无法获取应用路径，重启失败。", L"确定");
-        return;
-    }
-    const DWORD error = launchElevatedRestartProcess(executable);
-    if (error == ERROR_CANCELLED) {
-        runtimeLogger_.write(L"[lifecycle] elevated restart cancelled");
-        return;
-    }
-    if (error != ERROR_SUCCESS) {
-        runtimeLogger_.writef(L"[lifecycle] elevated restart failed error=%lu", error);
-        message_dialog::showModal(GetModuleHandleW(nullptr), trayHwnd, L"以管理员权限启动",
-                                  L"无法以管理员权限启动应用，重启失败。", L"确定");
-        return;
-    }
-    runtimeLogger_.write(L"[lifecycle] elevated restart requested");
     requestQuit();
 }
 

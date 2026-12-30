@@ -729,7 +729,6 @@ void App::configureTaskbarHostCallbacks(TaskbarHost* host, bool primary) {
             applyTaskbarViewModeForMonitor(host->monitorDeviceName(), 0);
     });
     host->setDockQuickAppsCallback([this](POINT pt) { showDockQuickApps(pt); });
-    host->setElevatedRestartCallback([this] { restartApplicationElevated(); });
     host->setResourceHardwareCatalogCallback([this](const ResourceHardwareCatalog& catalog) {
         if (catalog == resourceHardwareCatalog_)
             return;

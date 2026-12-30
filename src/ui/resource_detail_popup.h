@@ -38,8 +38,6 @@ public:
     bool isPinned() const;
     bool holdsPointer(POINT screenPoint) const;
     void notifyAnchorHover(bool hover);
-    // 非管理员时网络详情卡片显示「以管理员权限启动」按钮，点击后回主线程触发提权重启。
-    void setElevatedStartCallback(std::function<void()> cb);
 
 private:
     struct Impl;
