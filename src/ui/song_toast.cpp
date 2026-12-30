@@ -1048,6 +1048,7 @@ struct SongToast::Impl {
         cardBackground.syncCaptureExclusion(hwnd);
         cardBackground.prepare(hwnd, rt, cardRect, w, h, radius);
         applyCardTextColors();
+        buildTextLayouts();
         if (coverDirty)
             decodeCover();
         if (sourceIconDirty)
